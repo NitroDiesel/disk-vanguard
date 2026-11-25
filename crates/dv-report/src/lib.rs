@@ -418,6 +418,77 @@ fn ata_traffic(d: &Detected) -> (Option<u128>, Option<u128>) {
     (pick(&[242, 234]), pick(&[241, 246, 233, 249]))
 }
 
+/// The attribute history file of a drive, inside [`data_dir`].
+pub fn attr_history_path(d: &Detected) -> std::path::PathBuf {
+    data_dir().join(dv_history::attr_file_name(&d.drive.identity.model, &d.drive.identity.serial))
+}
+
+/// NVMe health-log fields as numbered in the attribute history (sensors follow as 17 + sensor number).
+pub const NVME_FIELDS: [&str; 17] = [
+    "Critical warning",
+    "Composite temperature",
+    "Available spare",
+    "Available spare threshold",
+    "Percentage used",
+    "Data units read",
+    "Data units written",
+    "Host read commands",
+    "Host write commands",
+    "Controller busy time",
+    "Power cycles",
+    "Power on hours",
+    "Unsafe shutdowns",
+    "Media and data integrity errors",
+    "Error information log entries",
+    "Warning temperature time",
+    "Critical temperature time",
+];
+
+/// Every attribute of `d` at `time_s`, for the attribute history. `None` when the drive reports none.
+pub fn attr_snapshot(d: &Detected, time_s: u64) -> Option<dv_history::AttrSnapshot> {
+    use dv_history::{AttrKind, AttrSnapshot, AttrValue};
+    let sat = |v: u128| u64::try_from(v).unwrap_or(u64::MAX);
+    let (kind, values): (AttrKind, Vec<AttrValue>) = match &d.drive.smart {
+        SmartSource::Ata(s) => (AttrKind::Ata, s.iter().map(|a| AttrValue { id: a.id, current: a.current, raw: a.raw48() }).collect()),
+        SmartSource::Nvme(h) => {
+            let fields = [
+                u64::from(h.critical_warning),
+                h.temperature_c().map_or(0, |c| u64::try_from(c).unwrap_or(0)),
+                u64::from(h.available_spare),
+                u64::from(h.available_spare_threshold),
+                u64::from(h.percentage_used),
+                sat(h.data_units_read),
+                sat(h.data_units_written),
+                sat(h.host_read_commands),
+                sat(h.host_write_commands),
+                sat(h.controller_busy_minutes),
+                sat(h.power_cycles),
+                sat(h.power_on_hours),
+                sat(h.unsafe_shutdowns),
+                sat(h.media_errors),
+                sat(h.error_log_entries),
+                u64::from(h.warning_temp_minutes),
+                u64::from(h.critical_temp_minutes),
+            ];
+            let mut v: Vec<AttrValue> = fields.iter().enumerate().map(|(i, x)| AttrValue { id: i as u8 + 1, current: 0, raw: *x }).collect();
+            for (i, k) in h.temp_sensors_k.iter().enumerate().filter(|(_, k)| **k != 0) {
+                v.push(AttrValue { id: 18 + i as u8, current: 0, raw: u64::from(*k).saturating_sub(273) });
+            }
+            (AttrKind::Nvme, v)
+        }
+        _ => return None,
+    };
+    (!values.is_empty()).then_some(AttrSnapshot { seq: 0, time_s, kind, values })
+}
+
+/// Appends one attribute snapshot of `d` to its attribute history.
+pub fn record_attributes(d: &Detected, time_s: u64) -> std::io::Result<()> {
+    let Some(s) = attr_snapshot(d, time_s) else { return Ok(()) };
+    let mut ring = dv_history::AttrRing::open(&attr_history_path(d), dv_history::ATTR_CAPACITY)?;
+    ring.append(s)?;
+    ring.sync()
+}
+
 /// Problem counter tracked over time: reallocated + pending + offline uncorrectable (ATA), media errors (NVMe),
 /// uncorrected errors (SCSI).
 pub fn problems(d: &dv_core::Drive) -> u32 {

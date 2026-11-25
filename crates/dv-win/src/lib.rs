@@ -27,6 +27,7 @@ pub mod enumerate;
 pub mod handle;
 pub mod id;
 pub mod nvme;
+pub mod pcie;
 pub mod present;
 pub mod probe;
 pub mod csmi;

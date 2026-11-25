@@ -70,7 +70,9 @@ pub struct FsBench {
 }
 
 /// One rescan: drives, per-host NAS errors, mounted volumes.
-type Scan = (Vec<Detected>, Vec<String>, Vec<dv_detect::Volume>);
+/// One scan: drives, per-host errors, volumes, and the PCIe link of each drive that has one (index, negotiated,
+/// supported).
+type Scan = (Vec<Detected>, Vec<String>, Vec<dv_detect::Volume>, Vec<(u32, String, String)>);
 
 #[derive(Debug)]
 pub struct App {
@@ -84,6 +86,13 @@ pub struct App {
     pub smart_sel: Option<u8>,
     /// Temperature chart: 0 recent samples, 1 daily average, 2 daily maximum, 3 daily minimum.
     pub temp_chart: u8,
+    /// History of the attribute selected on the S.M.A.R.T. page: (drive and scan, attribute id, (time, normalized,
+    /// raw) per sample). Loaded on selection and after each scan, then dropped with the next selection.
+    pub attr_cache: Option<(String, u8, Vec<AttrPoint>)>,
+    /// Chart the normalized value instead of the raw value (ATA).
+    pub attr_normalized: bool,
+    /// PCIe link per drive index from the last scan: (index, negotiated, highest supported).
+    pub links: Vec<(u32, String, String)>,
     /// Volume shown instead of the disk pages, after a click on its card.
     pub volume_sel: Option<usize>,
     /// Alert delivery (saved in the settings file): on/off, webhook URL, command.
@@ -222,6 +231,9 @@ impl App {
             dark,
             smart_sel: None,
             temp_chart: 0,
+            attr_cache: None,
+            attr_normalized: false,
+            links: Vec::new(),
             volume_sel: None,
             alerts: AlertConfig::load(),
             alert_msg: Arc::new(Mutex::new(None)),
@@ -278,7 +290,8 @@ impl App {
                 }
             }
             record_history(&drives, &alerts);
-            let _ = tx.send((drives, errors, dv_detect::volumes()));
+            let links = drives.iter().filter(|d| d.via != "ssh").filter_map(|d| dv_detect::pcie_link(d).map(|(c, m)| (d.index, c, m))).collect();
+            let _ = tx.send((drives, errors, dv_detect::volumes(), links));
             ctx.request_repaint();
         });
         self.loading = Some(rx);
@@ -286,9 +299,10 @@ impl App {
 
     fn poll_loading(&mut self) {
         if let Some(rx) = &self.loading
-            && let Ok((d, errors, vols)) = rx.try_recv() {
+            && let Ok((d, errors, vols, links)) = rx.try_recv() {
                 self.remote_errors = errors;
                 self.volumes = vols;
+                self.links = links;
                 self.drives = d;
                 self.loading = None;
                 self.last_scan = Some(Instant::now());
@@ -303,6 +317,9 @@ impl App {
 /// Shortest gap between two history samples of one drive written by the desktop app. `dvg watch` may write to the
 /// same files; the gap keeps the two from crowding the ring.
 const HISTORY_GAP_S: u64 = 240;
+
+/// One sample of an attribute: (time, normalized value, raw value).
+pub type AttrPoint = (u64, u8, u64);
 
 /// Where alerts go when a drive gets worse.
 #[derive(Clone, Debug, Default)]
@@ -367,6 +384,7 @@ fn record_history(drives: &[dv_detect::Detected], alerts: &AlertConfig) {
         let prev = ring.last().ok().flatten();
         let cur = dv_report::history_record(d, &r, now);
         let _ = ring.append(cur).and_then(|_| ring.sync());
+        let _ = dv_report::record_attributes(d, now);
         if alerts.enabled
             && let Some(p) = prev
         {
@@ -448,9 +466,12 @@ fn main() -> Result<(), String> {
         _ => load_setting("theme").as_deref() == Some("dark"),
     };
     let volume = args.iter().position(|a| a == "--volume").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<usize>().ok());
+    // `--field N` selects row N (NVMe) or attribute N (ATA) on the S.M.A.R.T. page, for captures.
+    let field = args.iter().position(|a| a == "--field").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<u8>().ok());
     soft::run(options, move |ctx| {
         let mut app = App::new(ctx, tab, selected, run, capture, confirm, dark);
         app.volume_sel = volume;
+        app.smart_sel = field;
         app
     })
 }

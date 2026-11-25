@@ -102,6 +102,20 @@ The Overview page:
 
 ## Log
 
+- **2026-11-26, attribute history and drive details:**
+  - **Attribute history.** A second bounded ring per drive (`<model>_<serial>.dva`, 2048 snapshots, about 650 KB)
+    keeps every ATA attribute (id, normalized, raw) or every NVMe health field and sensor at each sample. The app and
+    `dvg watch` write it next to the summary history. `dv-history` now has one generic ring (`RingFile<C: Codec>`)
+    for both kinds. On the S.M.A.R.T. page every attribute and field gets a history chart; ATA can chart the raw or
+    the normalized value.
+  - **PCIe link.** `dv_win::pcie` reads the negotiated and highest supported link of the PCI Express controller
+    behind a disk, through Configuration Manager; Linux reads sysfs. Shown on the Information page (PCIe 3.0 x4 on
+    both NVMe drives here).
+  - **Drive details.** `dv_core::ssd_db` is our own small table of popular SSD families (form factor, controller,
+    NAND cell type, layers and maker, DRAM cache), written from the makers' published specifications. Values are
+    short fields, not sentences. Hard Disk Sentinel's own database is not used.
+  - Captures: `--field N` preselects a row on the S.M.A.R.T. page.
+
 - **2026-11-26, after the goal was cleared:**
   - **Your own temperature limits** per drive, set on the Temperature page. They are stored with the drive's
     adjustments (`dv_core::adjust::TEMP_WARNING_C` / `TEMP_CRITICAL_C`) and used everywhere through

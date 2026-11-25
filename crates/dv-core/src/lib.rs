@@ -20,6 +20,7 @@ pub mod model;
 pub mod perf;
 pub mod power;
 pub mod rawfmt;
+pub mod ssd_db;
 pub mod temp;
 
 mod fmath;

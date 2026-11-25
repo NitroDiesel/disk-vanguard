@@ -302,6 +302,57 @@ mod platform {
     }
 }
 
+/// The PCI Express link of a drive's controller, as text ("PCIe 3.0 x4"): (negotiated, highest supported). `None` for
+/// drives not attached through PCI Express. Read-only: Configuration Manager on Windows, sysfs on Linux.
+pub fn pcie_link(d: &Detected) -> Option<(String, String)> {
+    #[cfg(windows)]
+    {
+        let (cur, max) = dv_win::pcie::disk_link(d.index)?;
+        Some((dv_win::pcie::link_text(cur), dv_win::pcie::link_text(max)))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // /dev/nvme0n1 -> /sys/block/nvme0n1/device (the controller) -> device (its PCI function).
+        let name = std::path::Path::new(&d.path).file_name()?.to_str()?;
+        let pci = std::path::Path::new("/sys/block").join(name).join("device/device");
+        let read = |f: &str| std::fs::read_to_string(pci.join(f)).ok().map(|s| s.trim().to_string());
+        let link = |speed: Option<String>, width: Option<String>| Some(linux_link_text(&speed?, &width?)?);
+        Some((link(read("current_link_speed"), read("current_link_width"))?, link(read("max_link_speed"), read("max_link_width"))?))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = d;
+        None
+    }
+}
+
+/// "8.0 GT/s PCIe" and "4" from sysfs as "PCIe 3.0 x4".
+#[cfg(any(test, target_os = "linux"))]
+fn linux_link_text(speed: &str, width: &str) -> Option<String> {
+    let gts: f32 = speed.split_whitespace().next()?.parse().ok()?;
+    let version = match gts {
+        x if x < 3.0 => "1.0",
+        x if x < 6.0 => "2.0",
+        x if x < 12.0 => "3.0",
+        x if x < 24.0 => "4.0",
+        x if x < 48.0 => "5.0",
+        _ => "6.0",
+    };
+    let lanes: u32 = width.trim().parse().ok().filter(|l| *l > 0)?;
+    Some(format!("PCIe {version} x{lanes}"))
+}
+
+#[cfg(test)]
+mod pcie_tests {
+    #[test]
+    fn linux_sysfs_link_text() {
+        assert_eq!(super::linux_link_text("8.0 GT/s PCIe", "4").as_deref(), Some("PCIe 3.0 x4"));
+        assert_eq!(super::linux_link_text("16.0 GT/s PCIe", "2").as_deref(), Some("PCIe 4.0 x2"));
+        assert_eq!(super::linux_link_text("Unknown", "4"), None);
+        assert_eq!(super::linux_link_text("8.0 GT/s PCIe", "0"), None);
+    }
+}
+
 /// A mounted volume, for the partitions list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {

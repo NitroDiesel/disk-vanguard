@@ -92,16 +92,56 @@ pub fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-/// An open history ring file.
+/// How one kind of record is stored in a ring file: its magic, its size, and its encoding.
+pub trait Codec {
+    const MAGIC: &'static [u8; 8];
+    const RECORD: usize;
+    type Item: Clone;
+    fn seq(item: &Self::Item) -> u64;
+    fn set_seq(item: &mut Self::Item, seq: u64);
+    /// Writes the record into `out` (`RECORD` bytes), including its CRC.
+    fn encode(item: &Self::Item, out: &mut [u8]);
+    /// `None` for an empty, torn or corrupt slot.
+    fn decode(b: &[u8]) -> Option<Self::Item>;
+}
+
+/// The summary history: one [`Record`] per sample.
 #[derive(Debug)]
-pub struct Ring {
+pub struct Summary;
+
+impl Codec for Summary {
+    const MAGIC: &'static [u8; 8] = MAGIC;
+    const RECORD: usize = RECORD;
+    type Item = Record;
+    fn seq(r: &Record) -> u64 {
+        r.seq
+    }
+    fn set_seq(r: &mut Record, seq: u64) {
+        r.seq = seq;
+    }
+    fn encode(r: &Record, out: &mut [u8]) {
+        out.copy_from_slice(&r.encode());
+    }
+    fn decode(b: &[u8]) -> Option<Record> {
+        Record::decode(b.try_into().ok()?)
+    }
+}
+
+/// The summary history ring of a drive.
+pub type Ring = RingFile<Summary>;
+
+/// An open ring file of `C` records.
+#[derive(Debug)]
+pub struct RingFile<C: Codec> {
     file: File,
     path: PathBuf,
     capacity: u32,
     next_seq: u64,
+    buf: Vec<u8>,
+    _codec: std::marker::PhantomData<C>,
 }
 
-impl Ring {
+impl<C: Codec> RingFile<C> {
     /// Opens or creates the ring at `path`. An existing file with a different capacity keeps its own capacity.
     pub fn open(path: &Path, capacity: u32) -> io::Result<Self> {
         let capacity = capacity.max(2);
@@ -110,27 +150,27 @@ impl Ring {
         let capacity = if len >= HEADER as u64 {
             let mut h = [0u8; HEADER];
             file.read_exact(&mut h)?;
-            if &h[0..8] != MAGIC {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "not a Disk Vanguard history file"));
+            if &h[0..8] != C::MAGIC {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not a Disk Vanguard history file of this kind"));
             }
             let rs = u32::from_le_bytes([h[12], h[13], h[14], h[15]]) as usize;
-            if rs != RECORD {
+            if rs != C::RECORD {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported history record size"));
             }
             u32::from_le_bytes([h[16], h[17], h[18], h[19]]).max(2)
         } else {
             let mut h = [0u8; HEADER];
-            h[0..8].copy_from_slice(MAGIC);
+            h[0..8].copy_from_slice(C::MAGIC);
             h[8..12].copy_from_slice(&VERSION.to_le_bytes());
-            h[12..16].copy_from_slice(&(RECORD as u32).to_le_bytes());
+            h[12..16].copy_from_slice(&(C::RECORD as u32).to_le_bytes());
             h[16..20].copy_from_slice(&capacity.to_le_bytes());
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&h)?;
-            file.set_len((HEADER + capacity as usize * RECORD) as u64)?;
+            file.set_len((HEADER + capacity as usize * C::RECORD) as u64)?;
             file.sync_all()?;
             capacity
         };
-        let mut ring = Self { file, path: path.to_path_buf(), capacity, next_seq: 1 };
+        let mut ring = Self { file, path: path.to_path_buf(), capacity, next_seq: 1, buf: vec![0; C::RECORD], _codec: std::marker::PhantomData };
         ring.next_seq = ring.scan_max_seq()? + 1;
         Ok(ring)
     }
@@ -143,14 +183,13 @@ impl Ring {
     }
 
     fn slot_offset(&self, seq: u64) -> u64 {
-        HEADER as u64 + ((seq - 1) % u64::from(self.capacity)) * RECORD as u64
+        HEADER as u64 + ((seq - 1) % u64::from(self.capacity)) * C::RECORD as u64
     }
 
-    fn read_slot(&mut self, slot: u64) -> io::Result<Option<Record>> {
-        let mut b = [0u8; RECORD];
-        self.file.seek(SeekFrom::Start(HEADER as u64 + slot * RECORD as u64))?;
-        match self.file.read_exact(&mut b) {
-            Ok(()) => Ok(Record::decode(&b)),
+    fn read_slot(&mut self, slot: u64) -> io::Result<Option<C::Item>> {
+        self.file.seek(SeekFrom::Start(HEADER as u64 + slot * C::RECORD as u64))?;
+        match self.file.read_exact(&mut self.buf) {
+            Ok(()) => Ok(C::decode(&self.buf)),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
             Err(e) => Err(e),
         }
@@ -160,20 +199,22 @@ impl Ring {
         let mut max = 0;
         for s in 0..u64::from(self.capacity) {
             if let Some(r) = self.read_slot(s)? {
-                max = max.max(r.seq);
+                max = max.max(C::seq(&r));
             }
         }
         Ok(max)
     }
 
-    /// Appends a record (its `seq` is assigned here) with one positioned write. Returns the sequence number.
-    pub fn append(&mut self, mut r: Record) -> io::Result<u64> {
-        r.seq = self.next_seq;
-        let off = self.slot_offset(r.seq);
+    /// Appends a record (its sequence number is assigned here) with one positioned write. Returns the number.
+    pub fn append(&mut self, mut r: C::Item) -> io::Result<u64> {
+        let seq = self.next_seq;
+        C::set_seq(&mut r, seq);
+        let off = self.slot_offset(seq);
+        C::encode(&r, &mut self.buf);
         self.file.seek(SeekFrom::Start(off))?;
-        self.file.write_all(&r.encode())?;
+        self.file.write_all(&self.buf)?;
         self.next_seq += 1;
-        Ok(r.seq)
+        Ok(seq)
     }
 
     /// Flushes to stable storage (call at most every few minutes; the OS cache absorbs the rest).
@@ -182,26 +223,132 @@ impl Ring {
     }
 
     /// All valid records, oldest first. Corrupt or torn slots are skipped.
-    pub fn read_all(&mut self) -> io::Result<Vec<Record>> {
+    pub fn read_all(&mut self) -> io::Result<Vec<C::Item>> {
         let mut v = Vec::with_capacity(self.capacity as usize);
         for s in 0..u64::from(self.capacity) {
             if let Some(r) = self.read_slot(s)? {
                 v.push(r);
             }
         }
-        v.sort_by_key(|r| r.seq);
+        v.sort_by_key(|r| C::seq(r));
         Ok(v)
     }
 
     /// The newest valid record.
-    pub fn last(&mut self) -> io::Result<Option<Record>> {
+    pub fn last(&mut self) -> io::Result<Option<C::Item>> {
         if self.next_seq <= 1 {
             return Ok(None);
         }
         let seq = self.next_seq - 1;
         let slot = (seq - 1) % u64::from(self.capacity);
-        Ok(self.read_slot(slot)?.filter(|r| r.seq == seq))
+        Ok(self.read_slot(slot)?.filter(|r| C::seq(r) == seq))
     }
+}
+
+// ------------------------------------------------------------------------------------------------ attribute history
+
+/// Attribute values kept per snapshot.
+pub const ATTR_SLOTS: usize = 30;
+/// Snapshot record size: seq u64, time_s u64, kind u8, count u8, reserved [2], 30 × (id u8, current u8, raw u64),
+/// crc32 u32 over the bytes before it.
+pub const ATTR_RECORD: usize = 20 + ATTR_SLOTS * 10 + 4;
+/// Default capacity of an attribute history: 2048 × 324 B ≈ 648 KiB.
+pub const ATTR_CAPACITY: u32 = 2048;
+
+/// What the ids in a snapshot refer to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttrKind {
+    /// ATA S.M.A.R.T. attribute ids.
+    #[default]
+    Ata,
+    /// NVMe health-log fields, numbered by the caller.
+    Nvme,
+}
+
+/// One attribute value in a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AttrValue {
+    pub id: u8,
+    /// Normalized value (ATA); 0 for NVMe.
+    pub current: u8,
+    pub raw: u64,
+}
+
+/// Every attribute of a drive at one moment.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttrSnapshot {
+    pub seq: u64,
+    pub time_s: u64,
+    pub kind: AttrKind,
+    pub values: Vec<AttrValue>,
+}
+
+/// The attribute history: one [`AttrSnapshot`] per sample.
+#[derive(Debug)]
+pub struct Attributes;
+
+impl Codec for Attributes {
+    const MAGIC: &'static [u8; 8] = b"DVGATTR1";
+    const RECORD: usize = ATTR_RECORD;
+    type Item = AttrSnapshot;
+    fn seq(s: &AttrSnapshot) -> u64 {
+        s.seq
+    }
+    fn set_seq(s: &mut AttrSnapshot, seq: u64) {
+        s.seq = seq;
+    }
+    fn encode(s: &AttrSnapshot, b: &mut [u8]) {
+        b.fill(0);
+        b[0..8].copy_from_slice(&s.seq.to_le_bytes());
+        b[8..16].copy_from_slice(&s.time_s.to_le_bytes());
+        b[16] = match s.kind {
+            AttrKind::Ata => 0,
+            AttrKind::Nvme => 1,
+        };
+        let n = s.values.len().min(ATTR_SLOTS);
+        b[17] = n as u8;
+        for (i, v) in s.values.iter().take(n).enumerate() {
+            let o = 20 + i * 10;
+            b[o] = v.id;
+            b[o + 1] = v.current;
+            b[o + 2..o + 10].copy_from_slice(&v.raw.to_le_bytes());
+        }
+        let end = ATTR_RECORD - 4;
+        let c = crc32(&b[..end]);
+        b[end..].copy_from_slice(&c.to_le_bytes());
+    }
+    fn decode(b: &[u8]) -> Option<AttrSnapshot> {
+        let end = ATTR_RECORD - 4;
+        if b.len() != ATTR_RECORD || crc32(&b[..end]) != u32::from_le_bytes(b[end..].try_into().ok()?) {
+            return None;
+        }
+        let seq = u64::from_le_bytes(b[0..8].try_into().ok()?);
+        if seq == 0 {
+            return None;
+        }
+        let kind = match b[16] {
+            0 => AttrKind::Ata,
+            1 => AttrKind::Nvme,
+            _ => return None,
+        };
+        let n = usize::from(b[17]).min(ATTR_SLOTS);
+        let values = (0..n)
+            .map(|i| {
+                let o = 20 + i * 10;
+                AttrValue { id: b[o], current: b[o + 1], raw: u64::from_le_bytes(b[o + 2..o + 10].try_into().unwrap_or([0; 8])) }
+            })
+            .collect();
+        Some(AttrSnapshot { seq, time_s: u64::from_le_bytes(b[8..16].try_into().ok()?), kind, values })
+    }
+}
+
+/// The attribute history ring of a drive.
+pub type AttrRing = RingFile<Attributes>;
+
+/// File name for a drive's attribute history: `<model>_<serial>.dva`.
+pub fn attr_file_name(model: &str, serial: &str) -> String {
+    let f = file_name(model, serial);
+    format!("{}.dva", f.strip_suffix(".dvh").unwrap_or(&f))
 }
 
 /// File name for a drive's history: `<model>_<serial>.dvh` with unsafe characters replaced.
@@ -273,5 +420,28 @@ mod tests {
         let r = Record { seq: 5, time_s: 1, health: None, temp_c: None, ..Default::default() };
         assert_eq!(Record::decode(&r.encode()), Some(r));
         assert_eq!(file_name(" WDC PC SN530 ", "2102AB000000"), "WDC_PC_SN530_2102AB000000.dvh");
+    }
+
+    #[test]
+    fn attribute_snapshots_round_trip_and_wrap() {
+        let p = tmp("attrs");
+        let mut r = AttrRing::open(&p, 3).unwrap();
+        for i in 1..=4u64 {
+            let values = vec![AttrValue { id: 5, current: 100, raw: i }, AttrValue { id: 194, current: 60, raw: 40 + i }];
+            r.append(AttrSnapshot { time_s: i * 60, kind: AttrKind::Ata, values, ..Default::default() }).unwrap();
+        }
+        let all = r.read_all().unwrap();
+        assert_eq!(all.iter().map(|s| s.seq).collect::<Vec<_>>(), vec![2, 3, 4]);
+        assert_eq!(all[2].values[1], AttrValue { id: 194, current: 60, raw: 44 });
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), (HEADER + 3 * ATTR_RECORD) as u64);
+        drop(r);
+        // A summary ring cannot open an attribute file, and the reverse.
+        assert!(Ring::open(&p, 3).is_err());
+        let q = tmp("attrs-summary");
+        Ring::open(&q, 3).unwrap();
+        assert!(AttrRing::open(&q, 3).is_err());
+        std::fs::remove_file(&p).ok();
+        std::fs::remove_file(&q).ok();
+        assert_eq!(attr_file_name("WDC X", "SN1"), "WDC_X_SN1.dva");
     }
 }

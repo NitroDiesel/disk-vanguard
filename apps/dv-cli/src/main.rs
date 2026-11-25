@@ -476,6 +476,9 @@ fn watch(args: &[String]) -> ExitCode {
             };
             let prev = ring.last().ok().flatten();
             let _ = ring.append(cur).and_then(|_| ring.sync());
+            if let Err(e) = dv_report::record_attributes(&d, cur.time_s) {
+                eprintln!("attribute history: {e}");
+            }
             let events = prev.map(|p| dv_report::notify::changes(&p, &cur, t.state)).unwrap_or_default();
             let when = now_s();
             println!(

@@ -1042,6 +1042,15 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                         }
                     });
                     ui.add_space(6.0);
+                    let pts = attr_points(app, d, a.id);
+                    ui.checkbox(&mut app.attr_normalized, "Chart the normalized value instead of the raw value");
+                    let series: Vec<(u64, f32)> = pts.iter().map(|(t, cur, raw)| (*t, if app.attr_normalized { f32::from(*cur) } else { *raw as f32 })).collect();
+                    let what = if app.attr_normalized { "normalized value" } else { "raw value" };
+                    history_chart(ui, &format!("{}: {what}", d.drive.attribute_name(a.id)), &series, p().accent);
+                    if pts.len() < 2 {
+                        ui.label(small("The chart fills as the app or the background monitor takes samples (every few minutes while open).", p().muted));
+                    }
+                    ui.add_space(6.0);
                     adjust_controls(app, ui, d, u16::from(a.id), a.raw48() & 0xFFFF_FFFF);
                 });
             } else {
@@ -1051,39 +1060,40 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
         SmartSource::Nvme(h) => {
             // Fields the history file keeps can be charted: (pick, unit).
             type Pick = fn(&dv_history::Record) -> Option<f32>;
-            type Row = (String, String, Option<(Pick, &'static str)>);
+            // (label, value, summary-history pick, attribute-history field id)
+            type Row = (String, String, Option<(Pick, &'static str)>, u8);
             let temp: Pick = |r| r.temp_c.map(f32::from);
             let hours: Pick = |r| Some(r.power_on_hours as f32);
             let read: Pick = |r| (r.read_mb > 0).then(|| r.read_mb as f32 / 1e6);
             let written: Pick = |r| (r.written_mb > 0).then(|| r.written_mb as f32 / 1e6);
             let errors: Pick = |r| Some(r.problems as f32);
             let mut rows: Vec<Row> = vec![
-                ("Critical warning".into(), format!("0x{:02X}", h.critical_warning), None),
-                ("Composite temperature".into(), h.temperature_c().map(|x| format!("{x} °C")).unwrap_or_else(|| "—".into()), Some((temp, "°C"))),
-                ("Available spare".into(), format!("{} %", h.available_spare), None),
-                ("Available spare threshold".into(), format!("{} %", h.available_spare_threshold), None),
-                ("Percentage used".into(), format!("{} %", h.percentage_used), None),
-                ("Data units read".into(), format!("{} ({})", grouped(h.data_units_read as u64), tb(h.bytes_read())), Some((read, "TB"))),
-                ("Data units written".into(), format!("{} ({})", grouped(h.data_units_written as u64), tb(h.bytes_written())), Some((written, "TB"))),
-                ("Host read commands".into(), grouped(h.host_read_commands as u64), None),
-                ("Host write commands".into(), grouped(h.host_write_commands as u64), None),
-                ("Controller busy time".into(), format!("{} min", grouped(h.controller_busy_minutes as u64)), None),
-                ("Power cycles".into(), grouped(h.power_cycles as u64), None),
-                ("Power on hours".into(), grouped(h.power_on_hours as u64), Some((hours, "h"))),
-                ("Unsafe shutdowns".into(), grouped(h.unsafe_shutdowns as u64), None),
-                ("Media and data integrity errors".into(), grouped(h.media_errors as u64), Some((errors, ""))),
-                ("Error information log entries".into(), grouped(h.error_log_entries as u64), None),
-                ("Warning temperature time".into(), format!("{} min", grouped(u64::from(h.warning_temp_minutes))), None),
-                ("Critical temperature time".into(), format!("{} min", grouped(u64::from(h.critical_temp_minutes))), None),
+                ("Critical warning".into(), format!("0x{:02X}", h.critical_warning), None, 1),
+                ("Composite temperature".into(), h.temperature_c().map(|x| format!("{x} °C")).unwrap_or_else(|| "—".into()), Some((temp, "°C")), 2),
+                ("Available spare".into(), format!("{} %", h.available_spare), None, 3),
+                ("Available spare threshold".into(), format!("{} %", h.available_spare_threshold), None, 4),
+                ("Percentage used".into(), format!("{} %", h.percentage_used), None, 5),
+                ("Data units read".into(), format!("{} ({})", grouped(h.data_units_read as u64), tb(h.bytes_read())), Some((read, "TB")), 6),
+                ("Data units written".into(), format!("{} ({})", grouped(h.data_units_written as u64), tb(h.bytes_written())), Some((written, "TB")), 7),
+                ("Host read commands".into(), grouped(h.host_read_commands as u64), None, 8),
+                ("Host write commands".into(), grouped(h.host_write_commands as u64), None, 9),
+                ("Controller busy time".into(), format!("{} min", grouped(h.controller_busy_minutes as u64)), None, 10),
+                ("Power cycles".into(), grouped(h.power_cycles as u64), None, 11),
+                ("Power on hours".into(), grouped(h.power_on_hours as u64), Some((hours, "h")), 12),
+                ("Unsafe shutdowns".into(), grouped(h.unsafe_shutdowns as u64), None, 13),
+                ("Media and data integrity errors".into(), grouped(h.media_errors as u64), Some((errors, "")), 14),
+                ("Error information log entries".into(), grouped(h.error_log_entries as u64), None, 15),
+                ("Warning temperature time".into(), format!("{} min", grouped(u64::from(h.warning_temp_minutes))), None, 16),
+                ("Critical temperature time".into(), format!("{} min", grouped(u64::from(h.critical_temp_minutes))), None, 17),
             ];
             for (i, k) in h.temp_sensors_k.iter().enumerate().filter(|(_, k)| **k != 0) {
-                rows.push((format!("Temperature sensor {}", i + 1), format!("{} °C ({k} K)", i32::from(*k) - 273), None));
+                rows.push((format!("Temperature sensor {}", i + 1), format!("{} °C ({k} K)", i32::from(*k) - 273), None, 18 + i as u8));
             }
             egui::Grid::new("nvme").num_columns(2).striped(true).spacing([32.0, 5.0]).min_col_width(240.0).show(ui, |ui| {
                 ui.label(t::medium("NVMe health log field", 12.0).color(p().text2));
                 ui.label(t::medium("Value", 12.0).color(p().text2));
                 ui.end_row();
-                for (i, (k, v, _)) in rows.iter().enumerate() {
+                for (i, (k, v, _, _)) in rows.iter().enumerate() {
                     if ui.selectable_label(app.smart_sel == Some(i as u8), k.as_str()).clicked() {
                         app.smart_sel = Some(i as u8);
                     }
@@ -1092,20 +1102,23 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                 }
             });
             ui.add_space(8.0);
-            match app.smart_sel.and_then(|i| rows.get(usize::from(i))) {
-                Some((k, _, Some((pick, unit)))) => {
-                    let recs = history_records(app, d);
-                    let (vals, labels) = series(&recs, *pick);
-                    let top = nice_max(vals.iter().copied().fold(0.0, f32::max));
-                    ui.label(t::medium(if unit.is_empty() { format!("{k}: history") } else { format!("{k}: history ({unit})") }, 12.5).color(p().text2));
-                    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 180.0, &vals, top, p().accent, &labels));
+            match app.smart_sel.and_then(|i| rows.get(usize::from(i))).cloned() {
+                Some((k, _, pick, id)) => {
+                    let pts: Vec<(u64, f32)> = attr_points(app, d, id).iter().map(|(t, _, raw)| (*t, *raw as f32)).collect();
+                    if pts.len() < 2
+                        && let Some((pick, unit)) = pick
+                    {
+                        // Older samples from the summary history, recorded before attribute snapshots existed.
+                        let recs = history_records(app, d);
+                        let older: Vec<(u64, f32)> = recs.iter().filter_map(|r| pick(r).map(|v| (r.time_s, v))).collect();
+                        history_chart(ui, &if unit.is_empty() { format!("{k}: history") } else { format!("{k}: history ({unit})") }, &older, p().accent);
+                    } else {
+                        history_chart(ui, &format!("{k}: history"), &pts, p().accent);
+                    }
                     if k == "Media and data integrity errors" {
                         ui.add_space(6.0);
                         adjust_controls(app, ui, d, dv_core::adjust::NVME_MEDIA_ERRORS, u64::try_from(h.media_errors).unwrap_or(u64::MAX));
                     }
-                }
-                Some((k, _, None)) => {
-                    ui.label(small(format!("{k} is not kept in the history file. The history keeps temperature, power-on hours, data read and written, and media errors."), p().muted));
                 }
                 None => {
                     ui.label(small("Select a field to see its history.", p().muted));
@@ -1119,6 +1132,45 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
             ui.label(RichText::new("No S.M.A.R.T. data. Run Disk Vanguard as Administrator or root.").color(p().warn));
         }
     }
+}
+
+/// History of one attribute of the selected drive, from its attribute history file: (time, normalized, raw).
+fn attr_points(app: &mut App, d: &Detected, id: u8) -> Vec<(u64, u8, u64)> {
+    let key = format!("{}|{}", dv_report::drive_key(d), app.last_scan_text);
+    if app.attr_cache.as_ref().is_none_or(|(k, i, _)| *k != key || *i != id) {
+        let path = dv_report::attr_history_path(d);
+        let snaps = if path.exists() { dv_history::AttrRing::open(&path, dv_history::ATTR_CAPACITY).and_then(|mut r| r.read_all()).unwrap_or_default() } else { Vec::new() };
+        let pts = snaps.iter().filter_map(|s| s.values.iter().find(|v| v.id == id).map(|v| (s.time_s, v.current, v.raw))).collect();
+        app.attr_cache = Some((key, id, pts));
+    }
+    app.attr_cache.as_ref().map(|c| c.2.clone()).unwrap_or_default()
+}
+
+/// Chart labels for sample times: the time of day when the samples span less than two days, the date otherwise.
+fn time_labels(times: &[u64]) -> Vec<String> {
+    let offset = i64::from(dv_detect::utc_offset_seconds());
+    let short = times.last().zip(times.first()).is_some_and(|(l, f)| l - f < 2 * 86_400);
+    times
+        .iter()
+        .map(|t| {
+            let local = *t as i64 + offset;
+            if short {
+                let s = local.rem_euclid(86_400);
+                format!("{:02}:{:02}", s / 3600, s / 60 % 60)
+            } else {
+                let (_, m, dd) = civil(local.div_euclid(86_400));
+                format!("{dd}/{m}")
+            }
+        })
+        .collect()
+}
+
+/// A titled history chart of `(time, value)` points.
+fn history_chart(ui: &mut Ui, title: &str, pts: &[(u64, f32)], color: Color32) {
+    let vals: Vec<f32> = pts.iter().map(|p| p.1).collect();
+    let labels = time_labels(&pts.iter().map(|p| p.0).collect::<Vec<_>>());
+    ui.label(t::medium(title, 12.5).color(p().text2));
+    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 180.0, &vals, nice_max(vals.iter().copied().fold(0.0, f32::max)), color, &labels));
 }
 
 /// "Count in health" and offset controls for one attribute (`key`), whose counter currently reads `count`.
@@ -1261,6 +1313,30 @@ fn information(app: &mut App, ui: &mut Ui, d: &Detected) {
                 ("Power cycles", d.drive.power_cycles.map(grouped).unwrap_or_else(|| "—".into())),
             ],
         );
+        let known = dv_core::ssd_db::lookup(&id.model);
+        let form = known.map(|k| k.form_factor).filter(|f| !f.is_empty()).or_else(|| dv_core::ssd_db::form_factor_from_model(&id.model));
+        let mut disk_rows: Vec<(&str, String)> = Vec::new();
+        if let Some(f) = form {
+            disk_rows.push(("Form factor", f.to_string()));
+        }
+        if let Some(k) = known {
+            if !k.controller.is_empty() {
+                disk_rows.push(("SSD controller", k.controller.to_string()));
+            }
+            let nand = k.nand_text();
+            if !nand.is_empty() {
+                disk_rows.push(("NAND type", nand));
+            }
+            if let Some(dram) = k.dram {
+                disk_rows.push(("DRAM cache", if dram { "Yes".into() } else { "No".into() }));
+            }
+        }
+        if let Some((_, cur, _)) = app.links.iter().find(|l| l.0 == d.index) {
+            disk_rows.push(("Disk interface", cur.clone()));
+        }
+        if !disk_rows.is_empty() {
+            info_section(ui, "Disk information", &disk_rows);
+        }
         if !vols.is_empty() {
             let rows: Vec<(&str, String)> = vols
                 .iter()
@@ -1269,7 +1345,7 @@ fn information(app: &mut App, ui: &mut Ui, d: &Detected) {
             info_section(ui, "Volumes on this disk", &rows);
         }
         if let Some(nv) = d.drive.nvme.as_deref() {
-            nvme_sections(app, ui, nv);
+            nvme_sections(app, ui, nv, d.index);
         }
         if !d.notes.is_empty() {
             let rows: Vec<(&str, String)> = d.notes.iter().map(|n| ("Note", n.clone())).collect();
@@ -1373,7 +1449,7 @@ fn pie(pt: &egui::Painter, c: egui::Pos2, r: f32, frac: f32, a: Color32, b: Colo
     pt.circle_stroke(c, r, Stroke::new(1.0, p().border));
 }
 
-fn nvme_sections(app: &mut App, ui: &mut Ui, nv: &dv_core::NvmeIdentify) {
+fn nvme_sections(app: &mut App, ui: &mut Ui, nv: &dv_core::NvmeIdentify, index: u32) {
     let c = &nv.controller;
     let (maj, min, ter) = c.version_triple();
     let vendor = |v: u16| format!("0x{v:04X}{}", pci_vendor(v).map(|n| format!(" ({n})")).unwrap_or_default());
@@ -1388,6 +1464,10 @@ fn nvme_sections(app: &mut App, ui: &mut Ui, nv: &dv_core::NvmeIdentify) {
         ("Warning composite temperature", kelvin(c.wctemp_k)),
         ("Critical composite temperature", kelvin(c.cctemp_k)),
     ];
+    if let Some((_, cur, max)) = app.links.iter().find(|l| l.0 == index) {
+        rows.push(("Highest supported link", max.clone()));
+        rows.push(("Negotiated link", cur.clone()));
+    }
     if let Some(x) = &c.details {
         let pow2 = |n: u8| 1u64.checked_shl(u32::from(n)).unwrap_or(0);
         rows.extend([

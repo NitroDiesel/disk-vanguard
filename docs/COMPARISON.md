@@ -30,7 +30,8 @@ page shows where it already does that, and where those mature tools are still ah
 | Volume benchmark, reads and writes | ✅ Standard, Peak and Real-world presets, any custom SEQ/RND QnTn profile | — | ✅ | — |
 | Mixed read/write test, best-of-N runs | ✅ R70/W30 (any ratio in the CLI), 1–9 runs | — | ✅ | — |
 | Benchmark a network share | ✅ | — | ✅ | — |
-| History and lifetime estimate | ✅ ring file, trend fit | ◐ graphs | — | — |
+| History and lifetime estimate | ✅ ring file, trend fit; a chart for every ATA attribute and NVMe field | ◐ graphs | — | — |
+| Controller, NAND type, form factor, PCIe link | ✅ PCIe link read from the system; controller and NAND from a built-in table of popular SSDs | — | — | ◐ PCIe link via smartctl |
 | Alerts | ✅ webhook (Slack/Discord/Teams/ntfy) and custom command, from the desktop app or the background monitor, with a log of past changes per disk | ✅ mail, sound, event log | — | — |
 | Daily data written / read charts | ✅ NVMe and SATA SSDs | — | — | — |
 | Boot-time background monitor | ✅ scheduled task / systemd | ✅ resident tray | — | — |
