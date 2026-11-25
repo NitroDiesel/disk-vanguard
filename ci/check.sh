@@ -29,6 +29,15 @@ echo "== linux type-check"
 # dv-gui needs the Linux windowing libraries (wayland/x11 via pkg-config), so it is checked on a Linux host.
 cargo check --quiet --workspace --exclude dv-gui --target x86_64-unknown-linux-gnu
 
+echo "== macOS / FreeBSD type-check (smartmontools-backed detection; skipped when the target is not installed)"
+for t in x86_64-apple-darwin x86_64-unknown-freebsd; do
+  if rustup target list --installed | grep -q "$t"; then
+    cargo check --quiet --workspace --exclude dv-gui --target "$t"
+  else
+    echo "   (skipped $t: rustup target add $t)"
+  fi
+done
+
 echo "== pre-OS (UEFI) edition"
 # Needs: rustup target add x86_64-unknown-uefi. Read-only, no_std; reuses dv-proto, dv-core, dv-safety, dv-transport.
 (cd preos/dv-uefi && cargo clippy --quiet --release -- -D warnings)

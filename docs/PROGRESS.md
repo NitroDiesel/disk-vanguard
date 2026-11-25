@@ -52,7 +52,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | CSMI (Intel RST, AMD RAID SATA members), RST NVMe | ◐ | Unit tests only |
 | Hardware RAID (StorCLI/PERCCLI, SSACLI) | ◐ | Sample tool output only |
 | NAS over SSH (CLI, watch, desktop list) | ◐ | Sample smartctl output only |
-| macOS and BSD (through smartmontools) | ◐ | Builds; not run |
+| macOS and BSD (through smartmontools) | ◐ | Type-checks for x86_64-apple-darwin and x86_64-unknown-freebsd in CI; not run |
 | Explainable health, temperature limits | ✅ | |
 | Vendor attribute names and raw decoding | ✅ | 29 SSD families built in. The smartmontools drive database is read natively when installed: 792 entries parse, every pattern compiles, about 6 ms per lookup |
 | Surface scan, raw benchmark | ✅ | Windows and Linux VM |
