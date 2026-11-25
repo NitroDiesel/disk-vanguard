@@ -25,6 +25,8 @@ pub struct IdentifyController {
     pub number_of_namespaces: u32,
     /// Device self-test supported (OACS bit 4).
     pub self_test: bool,
+    /// Dataset Management (deallocate, the NVMe form of TRIM) supported: ONCS bit 2. False when the buffer ends before ONCS.
+    pub dsm: bool,
 }
 
 impl IdentifyController {
@@ -50,6 +52,7 @@ impl IdentifyController {
             tnvmcap: le_n(b, 280, 16),
             number_of_namespaces: le32(b, 516),
             self_test: oacs & (1 << 4) != 0,
+            dsm: b.len() >= 522 && le16(b, 520) & (1 << 2) != 0,
         })
     }
 
@@ -146,6 +149,17 @@ mod tests {
         let mut b = controller();
         b[256..258].copy_from_slice(&0x0007u16.to_le_bytes());
         assert!(!IdentifyController::parse(&b).unwrap().self_test);
+    }
+
+    #[test]
+    fn dsm_follows_oncs_bit2_and_needs_the_field() {
+        let mut b = controller();
+        b[520..522].copy_from_slice(&0x0004u16.to_le_bytes());
+        assert!(IdentifyController::parse(&b).unwrap().dsm);
+        b[520..522].copy_from_slice(&0x0003u16.to_le_bytes());
+        assert!(!IdentifyController::parse(&b).unwrap().dsm);
+        // A buffer that ends before ONCS reports no support rather than reading past the end.
+        assert!(!IdentifyController::parse(&b[..520]).unwrap().dsm);
     }
 
     #[test]

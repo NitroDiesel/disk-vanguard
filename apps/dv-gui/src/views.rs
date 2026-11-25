@@ -256,7 +256,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     let r = egui::Panel::bottom("status").frame(egui::Frame::new().fill(p().window).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 4 })).show(ui, |ui| {
         ui.horizontal(|ui| {
             match app.last_scan {
-                Some(s) => ui.label(small(format!("Status last updated: {} s ago", s.elapsed().as_secs()), p().text2)),
+                Some(s) => ui.label(small(format!("Status last updated: {}", app.last_scan_text), p().text2)).on_hover_text(format!("{} s ago", s.elapsed().as_secs())),
                 None => ui.label(small("Detecting disks…", p().text2)),
             };
             if let Some(e) = &app.exported {
@@ -585,6 +585,13 @@ fn explanation(d: &Detected, r: &HealthReport) -> (Vec<String>, String) {
     if !basis.is_empty() {
         lines.push(format!("Health is determined from {}: {}.", if ssd { "SSD-specific values" } else { "these values" }, basis.join(", ")));
     }
+    if ssd {
+        match d.drive.identity.trim {
+            Some(true) => lines.push("The drive supports TRIM, which lets the operating system tell it which blocks are free. Keep TRIM enabled to preserve write speed and endurance.".into()),
+            Some(false) => lines.push("The drive does not report TRIM support, so write speed may fall as it fills.".into()),
+            None => {}
+        }
+    }
     let advice = match r.status() {
         Some(Status::Good) if r.reasons.is_empty() => "No action is needed.",
         Some(Status::Good) => "No action is needed now. New problems found by later scans will be listed here.",
@@ -593,6 +600,21 @@ fn explanation(d: &Detected, r: &HealthReport) -> (Vec<String>, String) {
         None => "",
     };
     (lines, advice.into())
+}
+
+/// One-line free-text note about a disk (where it sits, what it holds), saved in the settings file when editing ends.
+fn comment_row(app: &mut App, ui: &mut Ui, id: u64) {
+    let key = format!("comment.{id:016x}");
+    let text = app.comments.entry(id).or_insert_with(|| crate::load_setting(&key).unwrap_or_default());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Comment:").color(p().text2));
+        let r = ui.add(egui::TextEdit::singleline(text).hint_text("Add a note about this disk").desired_width(ui.available_width()));
+        if r.lost_focus() {
+            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+            *text = clean.trim().to_string();
+            crate::save_setting(&key, text);
+        }
+    });
 }
 
 /// For SSDs: total data written by the host (NVMe health log, or the vendor lifetime-writes attribute decoded to bytes).
@@ -673,6 +695,8 @@ fn overview(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
             }
         });
     });
+    ui.add_space(6.0);
+    comment_row(app, ui, d.drive.id.0);
     ui.add_space(6.0);
     ui.label(t::medium("Health (%)", 12.5).color(p().text2));
     let (vals, labels) = series(&recs, |r| r.health.map(f32::from));
@@ -934,6 +958,15 @@ fn series(recs: &[dv_history::Record], f: impl Fn(&dv_history::Record) -> Option
         }
     }
     (v, l)
+}
+
+/// The current local date and time as "YYYY-MM-DD HH:MM:SS".
+pub fn local_now_text() -> String {
+    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let t = utc + i64::from(dv_detect::utc_offset_seconds());
+    let (y, m, d) = civil(t.div_euclid(86_400));
+    let s = t.rem_euclid(86_400);
+    format!("{y}-{m:02}-{d:02} {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
 /// Days since 1970-01-01 to (year, month, day) (proleptic Gregorian, Howard Hinnant's algorithm).

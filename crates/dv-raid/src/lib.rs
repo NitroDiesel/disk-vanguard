@@ -44,6 +44,7 @@ impl Member {
             bus: BusKind::Scsi,
             media: if self.ssd { MediaKind::Ssd } else { MediaKind::Hdd },
             rpm: None,
+            trim: None,
         };
         let h = ScsiHealth {
             ie_asc: (self.smart_alert || self.predictive_failures.unwrap_or(0) > 0).then_some(0x5D),

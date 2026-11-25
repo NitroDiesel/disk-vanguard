@@ -3,6 +3,7 @@
 //! carries a SAFETY comment.
 #![cfg(target_os = "linux")]
 
+pub mod clock;
 pub mod raw;
 pub mod volumes;
 

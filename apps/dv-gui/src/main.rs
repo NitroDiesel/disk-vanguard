@@ -79,6 +79,10 @@ pub struct App {
     /// Selected ATA attribute id on the S.M.A.R.T. page.
     pub smart_sel: Option<u8>,
     last_scan: Option<Instant>,
+    /// Local wall-clock time of the last scan, formatted once for the status bar.
+    pub last_scan_text: String,
+    /// Per-disk comments shown on the Overview page, keyed by device id; loaded from the settings file on first use.
+    pub comments: std::collections::HashMap<u64, String>,
     selected: usize,
     tab: Tab,
     test: Arc<Mutex<TestState>>,
@@ -204,6 +208,8 @@ impl App {
             dark,
             smart_sel: None,
             last_scan: None,
+            last_scan_text: String::new(),
+            comments: std::collections::HashMap::new(),
             selected,
             tab,
             test: Arc::new(Mutex::new(TestState::default())),
@@ -265,6 +271,7 @@ impl App {
                 self.drives = d;
                 self.loading = None;
                 self.last_scan = Some(Instant::now());
+                self.last_scan_text = views::local_now_text();
                 self.selected = self.selected.min(self.drives.len().saturating_sub(1));
                 self.history = None;
                 self.anim_start = Instant::now();

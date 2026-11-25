@@ -14,6 +14,16 @@ pub use read::{read_ata, read_nvme, read_scsi, ReadError};
 pub use writer::{open_writer, SectorIo, Writer};
 use dv_core::Drive;
 
+/// Seconds east of UTC on this machine right now, for showing timestamps in local time. 0 when unknown.
+pub fn utc_offset_seconds() -> i32 {
+    #[cfg(windows)]
+    return dv_win::clock::utc_offset_seconds();
+    #[cfg(target_os = "linux")]
+    return dv_linux::clock::utc_offset_seconds();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
 /// One drive found on this machine.
 #[derive(Debug, Clone)]
 pub struct Detected {
@@ -63,6 +73,7 @@ mod platform {
             bus: bus_kind(d.bus_type),
             media: if d.bus_type == BusType::Nvme { MediaKind::Nvme } else { MediaKind::Unknown },
             rpm: None,
+            trim: None,
         };
         Drive::new(identity, SmartSource::None)
     }
@@ -223,6 +234,7 @@ mod platform {
                             _ => MediaKind::Unknown,
                         },
                         rpm: None,
+                        trim: None,
                     };
                     ("sysfs", Drive::new(identity, SmartSource::None))
                 });
@@ -331,6 +343,7 @@ pub fn detect_remote(target: &str, sudo: bool, host_pos: u32) -> Result<Vec<Dete
                         bus: dv_core::BusKind::Unknown,
                         media: dv_core::MediaKind::Unknown,
                         rpm: None,
+                        trim: None,
                     };
                     Detected { index, path, via: "ssh", drive: Drive::new(identity, dv_core::SmartSource::None), notes: vec![e] }
                 }

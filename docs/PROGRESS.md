@@ -88,16 +88,23 @@ The Overview page:
 - An explanation box tinted by status: green when the drive is good, yellow for a warning, red when critical.
   - For an SSD the box names the SSD values the score is based on.
   - It ends with the advice in bold.
+  - For an SSD, the box also says whether the drive supports TRIM (ATA IDENTIFY word 169, NVMe ONCS bit 2).
 - Power-on time and estimated remaining lifetime. SSDs show **lifetime writes**; HDDs show the start/stop count.
+- A per-disk comment line, saved in the settings file under `comment.<device id>`.
 - The health chart.
+- The status bar shows the local date and time of the last scan.
 
 Still open on the UI:
-- A per-drive comment line.
-- An absolute "last updated" date and time in the status bar.
-- TRIM status in the SSD explanation.
+- Whether the operating system has TRIM enabled. Today the note reports only the drive's own support.
+- The date labels on the health and temperature charts are in UTC.
 
 ## Log
 
+- **2026-11-25, later:**
+  - The drive model has a TRIM-support field, read from ATA IDENTIFY, NVMe ONCS and smartctl JSON.
+  - The Overview page states TRIM support for SSDs, and has a per-disk comment line.
+  - The status bar shows the local date and time of the last scan. `dv_detect::utc_offset_seconds` gives the
+    offset on Windows and Linux.
 - **2026-11-25:** The Overview page is SSD-aware. The note box is tinted by status, names the SSD values health is
   based on, and SSDs show lifetime writes instead of the start/stop count. Screenshots were recaptured. This file
   and the agent notes were added.

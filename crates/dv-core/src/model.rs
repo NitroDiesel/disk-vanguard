@@ -67,6 +67,8 @@ pub struct Identity {
     pub media: MediaKind,
     /// Nominal rotation speed for `MediaKind::Hdd`, when reported.
     pub rpm: Option<u16>,
+    /// Whether the drive supports TRIM (ATA DATA SET MANAGEMENT, NVMe Dataset Management); `None` when unknown.
+    pub trim: Option<bool>,
 }
 
 impl Identity {
@@ -85,6 +87,7 @@ impl Identity {
             bus: if id.sata_gen.is_some() { BusKind::Sata } else { BusKind::Ata },
             media,
             rpm,
+            trim: Some(id.trim),
         }
     }
 
@@ -103,6 +106,7 @@ impl Identity {
             bus: BusKind::Nvme,
             media: MediaKind::Nvme,
             rpm: None,
+            trim: Some(c.dsm),
         }
     }
 
@@ -122,6 +126,7 @@ impl Identity {
             bus: BusKind::Scsi,
             media: MediaKind::Unknown,
             rpm: None,
+            trim: None,
         }
     }
 
@@ -296,6 +301,7 @@ pub(crate) mod testutil {
             bus,
             media,
             rpm: if media == MediaKind::Hdd { Some(7200) } else { None },
+            trim: None,
         }
     }
 
@@ -389,6 +395,7 @@ mod tests {
         };
         let i = Identity::from_ata(&id);
         assert_eq!(i.media, MediaKind::Ssd);
+        assert_eq!(i.trim, Some(true));
         assert_eq!(i.bus, BusKind::Sata);
         assert_eq!(i.capacity_bytes, 512_000);
         let mut id2 = id;
@@ -438,6 +445,7 @@ mod tests {
             tnvmcap: 0,
             number_of_namespaces: 1,
             self_test: false,
+            dsm: false,
         };
         let ns = IdentifyNamespace { size_blocks: 100, capacity_blocks: 100, utilization_blocks: 0, block_size: 512 };
         assert_eq!(Identity::from_nvme(&c, Some(&ns)).capacity_bytes, 51_200);

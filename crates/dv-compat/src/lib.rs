@@ -152,6 +152,7 @@ pub fn parse(json: &str) -> Result<Drive, String> {
         },
         media,
         rpm: rpm.filter(|r| *r > 1).map(|r| r.min(u64::from(u16::MAX)) as u16),
+        trim: v.get("trim").and_then(|t| t.get("supported")).and_then(Value::as_bool),
     };
     let smart = if let Some(n) = v.get("nvme_smart_health_information_log") {
         let g = |k: &str| u(n, &[k]).unwrap_or(0);

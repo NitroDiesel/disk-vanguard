@@ -22,6 +22,7 @@
 mod wire;
 
 pub mod ata;
+pub mod clock;
 pub mod enumerate;
 pub mod handle;
 pub mod id;

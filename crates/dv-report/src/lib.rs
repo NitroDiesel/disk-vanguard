@@ -294,7 +294,7 @@ mod tests {
     use dv_core::{BusKind, Drive, Identity, MediaKind};
 
     fn sample() -> Vec<Detected> {
-        let id = Identity { model: "Test <SSD>".into(), serial: "SN\"1".into(), firmware: "1.0".into(), capacity_bytes: 500_000_000_000, bus: BusKind::Nvme, media: MediaKind::Nvme, rpm: None };
+        let id = Identity { model: "Test <SSD>".into(), serial: "SN\"1".into(), firmware: "1.0".into(), capacity_bytes: 500_000_000_000, bus: BusKind::Nvme, media: MediaKind::Nvme, rpm: None, trim: None };
         vec![Detected { index: 0, path: "test".into(), via: "fixture", drive: Drive::new(id, SmartSource::None), notes: vec![] }]
     }
 
