@@ -587,7 +587,11 @@ fn explanation(d: &Detected, r: &HealthReport) -> (Vec<String>, String) {
     }
     if ssd {
         match d.drive.identity.trim {
-            Some(true) => lines.push("The drive supports TRIM, which lets the operating system tell it which blocks are free. Keep TRIM enabled to preserve write speed and endurance.".into()),
+            Some(true) => lines.push(match os_trim() {
+                Some(false) => "The drive supports TRIM, but Windows has it turned off (DisableDeleteNotify = 1). Turn it on with \"fsutil behavior set DisableDeleteNotify 0\" to preserve write speed and endurance.".into(),
+                Some(true) => "The drive supports TRIM, and Windows has it turned on, so free blocks are reported to the drive.".into(),
+                None => "The drive supports TRIM, which lets the operating system tell it which blocks are free. Keep TRIM enabled to preserve write speed and endurance.".into(),
+            }),
             Some(false) => lines.push("The drive does not report TRIM support, so write speed may fall as it fills.".into()),
             None => {}
         }
@@ -949,15 +953,22 @@ fn history_records(app: &mut App, d: &Detected) -> Vec<dv_history::Record> {
 fn series(recs: &[dv_history::Record], f: impl Fn(&dv_history::Record) -> Option<f32>) -> (Vec<f32>, Vec<String>) {
     let mut v = Vec::new();
     let mut l = Vec::new();
+    // Date labels in local time.
+    let offset = i64::from(dv_detect::utc_offset_seconds());
     for r in recs {
         if let Some(x) = f(r) {
             v.push(x);
-            let days = r.time_s / 86_400;
-            let (_, m, d) = civil(days as i64);
+            let (_, m, d) = civil((r.time_s as i64 + offset).div_euclid(86_400));
             l.push(format!("{d}/{m}"));
         }
     }
     (v, l)
+}
+
+/// The OS TRIM setting, read once per run.
+fn os_trim() -> Option<bool> {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *V.get_or_init(dv_detect::os_trim_enabled)
 }
 
 /// The current local date and time as "YYYY-MM-DD HH:MM:SS".

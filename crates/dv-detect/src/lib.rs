@@ -24,6 +24,15 @@ pub fn utc_offset_seconds() -> i32 {
     0
 }
 
+/// Whether the operating system sends TRIM to SSDs. Known on Windows (the NTFS delete-notification setting); `None`
+/// elsewhere, where TRIM is set per mount or by a periodic fstrim.
+pub fn os_trim_enabled() -> Option<bool> {
+    #[cfg(windows)]
+    return dv_win::clock::os_trim_enabled();
+    #[cfg(not(windows))]
+    None
+}
+
 /// One drive found on this machine.
 #[derive(Debug, Clone)]
 pub struct Detected {

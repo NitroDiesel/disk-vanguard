@@ -94,12 +94,16 @@ The Overview page:
 - The health chart.
 - The status bar shows the local date and time of the last scan.
 
+- On Windows the TRIM line also says whether the OS sends TRIM (the NTFS `DisableDeleteNotification` setting). Chart
+  dates are in local time.
+
 Still open on the UI:
-- Whether the operating system has TRIM enabled. Today the note reports only the drive's own support.
-- The date labels on the health and temperature charts are in UTC.
+- Linux TRIM status. It is set per mount (`discard`) or by a periodic fstrim, so it is not shown yet.
 
 ## Log
 
+- **2026-11-25, latest:** The Windows TRIM setting is shown in the SSD note (`dv_detect::os_trim_enabled`). History
+  chart dates are in local time.
 - **2026-11-25, later:**
   - The drive model has a TRIM-support field, read from ATA IDENTIFY, NVMe ONCS and smartctl JSON.
   - The Overview page states TRIM support for SSDs, and has a per-disk comment line.
