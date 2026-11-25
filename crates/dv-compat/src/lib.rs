@@ -18,6 +18,7 @@ use dv_proto::ata::smart_data::{Attribute, SmartData};
 use dv_proto::nvme::health::HealthLog;
 use serde_json::Value;
 
+pub mod drivedb;
 pub mod remote;
 
 /// Options Disk Vanguard is allowed to pass. Anything else is rejected before a process is started.

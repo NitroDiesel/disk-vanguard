@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 dv-core.workspace = true
 dv-proto.workspace = true
+regex-lite = "0.1"
 serde_json = "1"
 
 [lints]

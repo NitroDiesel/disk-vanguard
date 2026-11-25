@@ -43,6 +43,20 @@ Use `--sudo` when the host allows only root to run smartctl; it runs `sudo -n`, 
 History files (`*.dvh`) live in `$DVG_DATA`. If that is not set, they live in `%ProgramData%\DiskVanguard` on Windows
 and in `$XDG_DATA_HOME/disk-vanguard` (or `~/.local/share/disk-vanguard`) on Linux.
 
+## Drive database
+
+When smartmontools is installed, Disk Vanguard reads its drive database (`drivedb.h`, plus your own
+`smart_drivedb.h` or `drivedb-add.h` additions) during detection. It does not run smartctl for this. For each ATA
+drive it finds in the database, it uses:
+
+- the model family, shown by `dvg info`;
+- the model's own attribute names;
+- the unit of the power-on counter;
+- any firmware warnings, which are added to the drive's notes.
+
+The database is read from the standard install locations. Set `DVG_DRIVEDB` to the path of one file to use that file
+instead. Nothing is kept in memory after detection.
+
 ## Exit codes
 
 | Code | Meaning |

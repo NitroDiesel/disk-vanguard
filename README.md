@@ -27,7 +27,7 @@ evidence behind a verdict:
 - **Safe by construction.** Commands are classified as read-only, state-changing or destructive. Anything that is not
   read-only needs a capability token, and the only way to mint one is to type the drive's serial number. Surface scans
   and benchmarks are read-only.
-- **Light.** The CLI is about 0.55 MB. The background monitor runs in about 4 MB of RAM. History is a fixed-size,
+- **Light.** The CLI is about 0.65 MB. The background monitor runs in about 4 MB of RAM. History is a fixed-size,
   checksummed ring file per drive, so it never grows.
 
 ## Screenshots
@@ -54,7 +54,7 @@ A classic disk-utility layout. Disk cards with health and temperature bars sit o
 | Area | What you get |
 |---|---|
 | **Detection** | SATA/PATA (ATA pass-through, SMART IOCTL), SAS/SCSI, NVMe (inbox Windows driver, Linux admin ioctl), USB SATA (SAT-12/16), USB NVMe (JMicron JMS583, ASMedia ASM236x, Realtek RTL92xx), legacy USB-ATA bridges (JMicron JM203xx, Cypress, Sunplus, I-O DATA, Logitec, Prolific), NAS and Linux servers over SSH, SATA members of Intel RST and AMD RAID volumes (CSMI), NVMe members of Intel RST/VROC volumes, hardware RAID members through StorCLI/PERCCLI or SSACLI when installed, and an optional extended compatibility backend for anything else |
-| **Attributes** | Vendor attribute names for 29 SSD families (Samsung, Crucial/Micron, Intel/Solidigm, Kingston, SanDisk, WD, Seagate, SK hynix, Kioxia, …), and generic names for the rest. Raw values are decoded next to the raw number: Seagate packed error counters, temperature min/max, lifetime writes in bytes, and power-on time in the drive family's own unit |
+| **Attributes** | Vendor attribute names for 29 SSD families (Samsung, Crucial/Micron, Intel/Solidigm, Kingston, SanDisk, WD, Seagate, SK hynix, Kioxia, …), and generic names for the rest. Raw values are decoded next to the raw number: Seagate packed error counters, temperature min/max, lifetime writes in bytes, and power-on time in the drive family's own unit. With smartmontools installed, the drive database adds per-model names, the model family and firmware warnings for thousands of hard disks and SSDs |
 | **Health** | Explainable 0–100 score from reallocated/pending/uncorrectable sectors, CRC errors, spin retries, NVMe spare/wear/media errors/thermal throttling, SCSI failure prediction and wear |
 | **Temperature** | Per-drive warning and critical limits (the drive's own WCTEMP/CCTEMP where reported), time above the limits, sensor list |
 | **Diagnostics** | Read-only surface scan (quick 1 % or full), with a latency-bucket map and an unreadable-LBA list. Raw-device read benchmark (SEQ1M and RND4K, Q1T1). Volume benchmark with reads and writes, also on network shares: Standard, Peak and Real-world presets, custom profiles, a mixed R70/W30 test and best-of-N runs. Surface repair (rewrites only unreadable sectors), refresh (read, write back, verify) and verified overwrite, all behind the typed serial and refused on the system disk. ATA, NVMe and SCSI self-tests (short, extended, abort) behind serial confirmation, with status and result log |

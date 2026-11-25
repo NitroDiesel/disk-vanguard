@@ -335,7 +335,7 @@ pub fn detect_remote(target: &str, sudo: bool, host_pos: u32) -> Result<Vec<Dete
     if devs.is_empty() {
         return Err(format!("{} reported no disks (try sudo)", r.host()));
     }
-    Ok(devs
+    let mut v: Vec<Detected> = devs
         .iter()
         .enumerate()
         .map(|(i, dev)| {
@@ -358,7 +358,32 @@ pub fn detect_remote(target: &str, sudo: bool, host_pos: u32) -> Result<Vec<Dete
                 }
             }
         })
-        .collect())
+        .collect();
+    apply_drivedb(&mut v);
+    Ok(v)
+}
+
+/// Adds per-model names, family, power-on unit and firmware warnings from an installed smartmontools drive database
+/// to the ATA drives in `v`. The database is loaded only when there is an ATA drive, and dropped on return.
+pub fn apply_drivedb(v: &mut [Detected]) {
+    if !v.iter().any(|d| matches!(d.drive.smart, dv_core::SmartSource::Ata(_))) {
+        return;
+    }
+    if let Some(db) = dv_compat::drivedb::DriveDb::load() {
+        apply_drivedb_with(v, &db);
+    }
+}
+
+/// [`apply_drivedb`] with a database already loaded.
+pub fn apply_drivedb_with(v: &mut [Detected], db: &dv_compat::drivedb::DriveDb) {
+    for d in v.iter_mut().filter(|d| matches!(d.drive.smart, dv_core::SmartSource::Ata(_)) && d.drive.db.is_none()) {
+        if let Some(m) = db.lookup(&d.drive.identity.model, &d.drive.identity.firmware, d.drive.is_ssd()) {
+            if !m.info.warning.is_empty() {
+                d.notes.push(format!("Drive database warning: {}", m.info.warning));
+            }
+            d.drive.set_db(m.info, m.power_on);
+        }
+    }
 }
 
 /// Finds every drive and reads its identity and health (read-only). Hardware RAID members reported by an
@@ -368,5 +393,48 @@ pub fn detect_all() -> Vec<Detected> {
     for (i, m) in dv_raid::scan().into_iter().enumerate() {
         v.push(Detected { index: 1000 + i as u32, path: m.location.clone(), via: m.tool, drive: m.to_drive(), notes: vec![format!("RAID member, state {}", m.state)] });
     }
+    apply_drivedb(&mut v);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dv_core::{BusKind, Identity, MediaKind, SmartSource};
+    use dv_proto::ata::smart_data::SmartData;
+
+    fn ata_drive(model: &str, fw: &str) -> Drive {
+        // Attribute 9 (power-on) with raw 600 and attribute 240 with raw 5.
+        let mut b = [0u8; 512];
+        b[2] = 9;
+        b[7..9].copy_from_slice(&600u16.to_le_bytes());
+        b[14] = 240;
+        b[19] = 5;
+        let smart = SmartSource::Ata(SmartData::parse(&b, None).unwrap());
+        let id = Identity { model: model.into(), serial: "FAKE1".into(), firmware: fw.into(), capacity_bytes: 1, bus: BusKind::Sata, media: MediaKind::Hdd, rpm: Some(7200), trim: Some(false) };
+        Drive::new(id, smart)
+    }
+
+    #[test]
+    fn drive_database_names_units_and_warnings_apply_to_ata_drives() {
+        let db = dv_compat::drivedb::DriveDb::parse(
+            r#"x[] = {
+  { "Example Family", "EXAMPLE HD[0-9]+", "", "Firmware X1 can lose data.", "-v 9,minutes -v 240,raw48,Head_Flying_Hours,HDD" },
+};"#,
+        );
+        let mut v = vec![
+            Detected { index: 0, path: "a".into(), via: "ata-pt", drive: ata_drive("EXAMPLE HD500", "X1"), notes: Vec::new() },
+            Detected { index: 1, path: "b".into(), via: "ata-pt", drive: ata_drive("OTHER DISK", "X1"), notes: Vec::new() },
+        ];
+        assert_eq!(v[0].drive.power_on_hours, Some(600));
+        apply_drivedb_with(&mut v, &db);
+
+        let d = &v[0];
+        assert_eq!(d.drive.db.as_ref().unwrap().family, "Example Family");
+        assert_eq!(d.drive.attribute_name(240), "Head Flying Hours");
+        assert_eq!(d.drive.power_on_hours, Some(10), "600 minutes");
+        assert!(d.notes.iter().any(|n| n.contains("can lose data")));
+        assert!(v[1].drive.db.is_none());
+        assert_eq!(v[1].drive.power_on_hours, Some(600));
+    }
 }

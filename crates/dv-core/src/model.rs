@@ -165,6 +165,17 @@ pub enum SmartSource {
     None,
 }
 
+/// Per-model knowledge from an external drive database (for example an installed smartmontools `drivedb.h`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DbInfo {
+    /// Model family, e.g. "Seagate BarraCuda 3.5".
+    pub family: alloc::string::String,
+    /// Known firmware problems for this model, empty when none.
+    pub warning: alloc::string::String,
+    /// Attribute names specific to this model, readable form ("Head Flying Hours").
+    pub names: alloc::vec::Vec<(u8, alloc::string::String)>,
+}
+
 /// A monitored drive and the values derived from its payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drive {
@@ -179,11 +190,17 @@ pub struct Drive {
     pub nvme_wctemp_k: u16,
     pub nvme_cctemp_k: u16,
     power_on_unit: PowerOnUnit,
+    /// Drive-database match, boxed so drives without one stay small.
+    pub db: Option<alloc::boxed::Box<DbInfo>>,
 }
 
 impl Drive {
-    /// Name of ATA attribute `id` for this drive: vendor family first (SSDs), then common meanings.
-    pub fn attribute_name(&self, id: u8) -> &'static str {
+    /// Name of ATA attribute `id` for this drive: the drive database's per-model name, then the vendor family
+    /// (SSDs), then common meanings.
+    pub fn attribute_name(&self, id: u8) -> &str {
+        if let Some(n) = self.db.as_ref().and_then(|db| db.names.iter().find(|(i, _)| *i == id)) {
+            return &n.1;
+        }
         crate::attr::attribute_name_for(&self.identity.model, self.identity.media == MediaKind::Ssd, id)
     }
 
@@ -210,6 +227,7 @@ impl Drive {
             nvme_wctemp_k: 0,
             nvme_cctemp_k: 0,
             power_on_unit,
+            db: None,
         };
         d.refresh();
         d
@@ -227,6 +245,15 @@ impl Drive {
         self.power_on_unit = unit;
         self.refresh();
         self
+    }
+
+    /// Attaches drive-database knowledge; `power_on` replaces the power-on-time unit when the database names one.
+    pub fn set_db(&mut self, info: DbInfo, power_on: Option<PowerOnUnit>) {
+        self.db = Some(alloc::boxed::Box::new(info));
+        if let Some(u) = power_on {
+            self.power_on_unit = u;
+            self.refresh();
+        }
     }
 
     pub fn power_on_unit(&self) -> PowerOnUnit {

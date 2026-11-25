@@ -153,6 +153,9 @@ fn info(d: &Detected) -> String {
     let _ = writeln!(o, "  Model      {}", id.model);
     let _ = writeln!(o, "  Serial     {}", id.serial);
     let _ = writeln!(o, "  Firmware   {}", id.firmware);
+    if let Some(db) = &d.drive.db {
+        let _ = writeln!(o, "  Family     {}", db.family);
+    }
     let _ = writeln!(o, "  Capacity   {} ({} bytes)", gb(id.capacity_bytes), id.capacity_bytes);
     let _ = writeln!(o, "  Bus/media  {:?} / {:?}{}", id.bus, id.media, id.rpm.map(|r| format!(", {r} rpm")).unwrap_or_default());
     match r.health {

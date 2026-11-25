@@ -899,6 +899,7 @@ fn information(app: &mut App, ui: &mut Ui, d: &Detected) {
         ("Transport used", d.via.to_string()),
         ("Device path", d.path.clone()),
         ("Disk number", d.index.to_string()),
+        ("Model family", d.drive.db.as_ref().map(|db| format!("{} (smartmontools drive database)", db.family)).unwrap_or_else(|| "—".into())),
         ("Attribute set", d.drive.attribute_family().map(|f| f.name.to_string()).unwrap_or_else(|| "generic".into())),
         ("Power on time", power_on_text(d.drive.power_on_hours)),
         ("Power cycles", d.drive.power_cycles.map(grouped).unwrap_or_else(|| "—".into())),

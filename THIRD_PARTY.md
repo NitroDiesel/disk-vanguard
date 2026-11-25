@@ -41,7 +41,8 @@ Disk Vanguard starts these only when the user has installed them, as separate pr
 read-only arguments:
 
 - **smartmontools** (GPL-2.0). This is the "extended compatibility backend", used only for devices that the native
-  engine cannot read.
+  engine cannot read. When smartmontools is installed, Disk Vanguard also reads its drive database file
+  (`drivedb.h`) as data at run time. The database is never copied into this repository or the binaries.
 - **Broadcom StorCLI / Dell PERCCLI** and **HPE SSACLI**. These are vendor RAID tools, under the vendor's licence.
 - **curl**, which ships with Windows 10 1803+ and with Linux distributions. It is used to post webhook alerts.
 

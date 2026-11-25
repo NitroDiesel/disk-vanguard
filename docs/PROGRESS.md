@@ -54,7 +54,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | NAS over SSH (CLI, watch, desktop list) | ◐ | Sample smartctl output only |
 | macOS and BSD (through smartmontools) | ◐ | Builds; not run |
 | Explainable health, temperature limits | ✅ | |
-| Vendor attribute names and raw decoding | ✅ | 29 SSD families; HDD names are generic |
+| Vendor attribute names and raw decoding | ✅ | 29 SSD families built in. The smartmontools drive database is read natively when installed: 792 entries parse, every pattern compiles, about 6 ms per lookup |
 | Surface scan, raw benchmark | ✅ | Windows and Linux VM |
 | Volume benchmark (presets, mix, best-of-N, network shares) | ✅ | |
 | Self-tests (ATA, NVMe, SCSI) | ◐ | Encoders tested; started on real hardware only with consent |
@@ -102,6 +102,14 @@ Still open on the UI:
 
 ## Log
 
+- **2026-11-26:** Native drive-database support (`dv-compat::drivedb`). An installed smartmontools `drivedb.h` is
+  parsed at detection and gives ATA drives:
+  - their model family;
+  - per-model attribute names;
+  - the power-on unit;
+  - firmware warnings.
+
+  The database is not shipped and is dropped after detection. The CLI grows by about 60 KB (regex-lite).
 - **2026-11-25, latest:** The Windows TRIM setting is shown in the SSD note (`dv_detect::os_trim_enabled`). History
   chart dates are in local time.
 - **2026-11-25, later:**

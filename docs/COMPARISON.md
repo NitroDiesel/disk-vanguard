@@ -36,7 +36,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Scriptable CLI with JSON | ✅ `dvg` | — | — | ◐ smartctl itself |
 | Default-deny command safety gate | ✅ | — | — | — |
 | Memory-safe implementation | ✅ Rust, `unsafe` only in FFI crates | — C++ | — C++ | — C++ |
-| Vendor attribute names | ◐ 29 SSD vendor families; generic names for HDDs | ✅ | — | ✅ smartmontools drivedb, per model |
+| Vendor attribute names | ✅ 29 SSD vendor families built in. Per-model names, family, power-on unit and firmware warnings for every drive in the smartmontools drive database, read natively when smartmontools is installed | ✅ | — | ✅ smartmontools drivedb, per model |
 | Raw-value decoding (packed Seagate counters, temperature min/max, lifetime writes in bytes, power-on units) | ✅ shown next to the raw value | ◐ | — | ✅ drivedb |
 | NAS disks in the desktop app | ✅ add hosts in the fleet rail | — | — | — |
 | Pre-OS (bootable) edition | ◐ UEFI app (`preos/dv-uefi`, read-only NVMe and SATA health), run under OVMF UEFI firmware in QEMU; not yet run on a physical machine | — | — | — |
@@ -45,7 +45,7 @@ page shows where it already does that, and where those mature tools are still ah
 
 | | Disk Vanguard |
 |---|---|
-| CLI binary | ~0.55 MB |
+| CLI binary | ~0.65 MB |
 | GUI binary (fonts and icons embedded) | ~5.9 MB |
 | `dvg watch` background monitor | ~4 MB working set, ~0.7 MB private |
 | History per drive | fixed 192 KiB, never grows |
@@ -69,6 +69,6 @@ Samsung 970 EVO Plus, `dvg benchfs`, 256 MiB test file, 5 s per profile:
 - **CrystalDiskMark** has a long track record, and its scores are the reference people quote. Disk Vanguard now
   covers its presets, custom profiles, mixed test and repeated runs, but its numbers have been compared on one machine
   only.
-- **GSmartControl**, through smartmontools, runs on more operating systems, and its drivedb names and decodes
-  attributes for thousands of individual hard-disk models. Disk Vanguard decodes the common vendor formats; for the
-  long tail it can use smartmontools as its optional extended compatibility backend.
+- **GSmartControl**, through smartmontools, runs on more operating systems, and decodes more raw-value formats per
+  model. Disk Vanguard reads the same drive database natively for names, families, power-on units and firmware
+  warnings when smartmontools is installed. Without it, hard disks get generic attribute names.
