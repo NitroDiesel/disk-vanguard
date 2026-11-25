@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod soft;
 mod theme;
 mod views;
 
@@ -11,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dv_detect::Detected;
-use eframe::egui;
 
 /// Which page of the selected drive is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -199,8 +199,8 @@ pub fn save_remotes(r: &[RemoteHost]) -> Result<(), String> {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, tab: Tab, selected: usize, pending_run: Option<&'static str>, capture: Option<capture::Capture>, pending_confirm: Option<dv_detect::SelfTest>, dark: bool) -> Self {
-        theme::apply(&cc.egui_ctx, dark);
+    fn new(ctx: &egui::Context, tab: Tab, selected: usize, pending_run: Option<&'static str>, capture: Option<capture::Capture>, pending_confirm: Option<dv_detect::SelfTest>, dark: bool) -> Self {
+        theme::apply(ctx, dark);
         let mut app = Self {
             drives: Vec::new(),
             loading: None,
@@ -236,7 +236,7 @@ impl App {
             repair_mode: 0,
             repair_confirm: None,
         };
-        app.refresh(&cc.egui_ctx);
+        app.refresh(ctx);
         app
     }
 
@@ -279,8 +279,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl soft::AppUi for App {
+    fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll_loading();
         let ctx = ui.ctx().clone();
         if let (Some(kind), false) = (self.pending_run, self.drives.is_empty()) {
@@ -310,7 +310,7 @@ impl eframe::App for App {
     }
 }
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)).and_then(|s| Tab::parse(s)).unwrap_or(Tab::Overview);
     let selected = args.iter().position(|a| a == "--select").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -325,23 +325,19 @@ fn main() -> eframe::Result {
     let confirm = args.iter().position(|a| a == "--confirm").and_then(|i| args.get(i + 1)).and_then(|s| dv_detect::SelfTest::parse(s));
     views::REDACT.store(args.iter().any(|a| a == "--redact"), std::sync::atomic::Ordering::Relaxed);
     let capture = capture::Capture::from_args(&args);
-    let mut viewport = egui::ViewportBuilder::default().with_title("Disk Vanguard");
-    if capture.is_some() {
-        // Render off-screen and without focus so documentation captures never disturb the desktop.
-        viewport = viewport.with_position([-4000.0, 0.0]).with_active(false).with_taskbar(false);
-    }
     // `--height H` makes documentation captures taller than the default window.
     let height = args.iter().position(|a| a == "--height").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<f32>().ok()).unwrap_or(800.0).clamp(560.0, 2000.0);
-    let options = eframe::NativeOptions {
-        viewport: viewport
-            .with_inner_size([1280.0, height])
-            .with_min_inner_size([900.0, 560.0]),
-        ..Default::default()
+    let options = soft::Options {
+        title: "Disk Vanguard".into(),
+        size: [1280.0, height],
+        min_size: [900.0, 560.0],
+        // Documentation captures render off-screen and without focus, so they never disturb the desktop.
+        offscreen: capture.is_some(),
     };
     let dark = match args.iter().position(|a| a == "--theme").and_then(|i| args.get(i + 1)).map(String::as_str) {
         Some("dark") => true,
         Some("light") => false,
         _ => load_setting("theme").as_deref() == Some("dark"),
     };
-    eframe::run_native("Disk Vanguard", options, Box::new(move |cc| Ok(Box::new(App::new(cc, tab, selected, run, capture, confirm, dark)))))
+    soft::run(options, move |ctx| App::new(ctx, tab, selected, run, capture, confirm, dark))
 }

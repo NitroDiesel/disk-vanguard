@@ -24,13 +24,44 @@ pub fn utc_offset_seconds() -> i32 {
     0
 }
 
-/// Whether the operating system sends TRIM to SSDs. Known on Windows (the NTFS delete-notification setting); `None`
-/// elsewhere, where TRIM is set per mount or by a periodic fstrim.
+/// Whether the operating system sends TRIM to SSDs. On Windows, the NTFS delete-notification setting. On Linux, an
+/// enabled fstrim timer or a file system mounted with `discard`; "off" is reported only under systemd, where the
+/// timer is the usual mechanism, because other systems may trim from cron. `None` when unknown.
 pub fn os_trim_enabled() -> Option<bool> {
     #[cfg(windows)]
     return dv_win::clock::os_trim_enabled();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return linux_trim(
+        &std::fs::read_to_string("/proc/mounts").unwrap_or_default(),
+        LINUX_FSTRIM_TIMER_LINKS.iter().any(|p| std::path::Path::new(p).exists()),
+        std::path::Path::new("/run/systemd/system").exists(),
+    );
+    #[cfg(not(any(windows, target_os = "linux")))]
     None
+}
+
+/// Where `systemctl enable fstrim.timer` (or a distribution preset) leaves its link.
+#[cfg(any(test, target_os = "linux"))]
+const LINUX_FSTRIM_TIMER_LINKS: [&str; 3] = [
+    "/etc/systemd/system/timers.target.wants/fstrim.timer",
+    "/usr/lib/systemd/system/timers.target.wants/fstrim.timer",
+    "/lib/systemd/system/timers.target.wants/fstrim.timer",
+];
+
+/// Linux TRIM state from the mount table, whether the fstrim timer is enabled, and whether systemd is running.
+#[cfg(any(test, target_os = "linux"))]
+fn linux_trim(mounts: &str, timer_enabled: bool, systemd: bool) -> Option<bool> {
+    let discard_mount = mounts.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.len() >= 4 && f[0].starts_with("/dev/") && f[3].split(',').any(|o| o == "discard" || o.starts_with("discard="))
+    });
+    if timer_enabled || discard_mount {
+        Some(true)
+    } else if systemd {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// One drive found on this machine.
@@ -395,6 +426,24 @@ pub fn detect_all() -> Vec<Detected> {
     }
     apply_drivedb(&mut v);
     v
+}
+
+#[cfg(test)]
+mod linux_trim_tests {
+    use super::linux_trim;
+
+    #[test]
+    fn timer_or_discard_mount_means_trim_is_on() {
+        let plain = "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\nproc /proc proc rw 0 0\n";
+        let discard = "/dev/sda1 /data ext4 rw,relatime,discard 0 0\n";
+        let btrfs = "/dev/nvme0n1p3 /home btrfs rw,ssd,discard=async,space_cache=v2 0 0\n";
+        assert_eq!(linux_trim(plain, true, true), Some(true));
+        assert_eq!(linux_trim(discard, false, true), Some(true));
+        assert_eq!(linux_trim(btrfs, false, false), Some(true));
+        assert_eq!(linux_trim(plain, false, true), Some(false), "systemd without the timer");
+        assert_eq!(linux_trim(plain, false, false), None, "no systemd: may trim from cron");
+        assert_eq!(linux_trim("tmpfs /tmp tmpfs rw,discard 0 0\n", false, true), Some(false), "only real devices count");
+    }
 }
 
 #[cfg(test)]

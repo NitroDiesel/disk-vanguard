@@ -217,7 +217,7 @@ impl Drive {
         crate::rawfmt::decode(&self.identity.model, self.identity.media == MediaKind::Ssd, a.id, &a.raw, self.power_on_unit).or_else(|| {
             let db = self.db.as_ref()?;
             let (_, f) = db.formats.iter().find(|(i, _)| *i == a.id)?;
-            crate::rawfmt::decode_format(f, &a.raw)
+            crate::rawfmt::decode_format(f, &a.raw, a.current, a.worst)
         })
     }
 

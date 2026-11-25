@@ -46,9 +46,28 @@ page shows where it already does that, and where those mature tools are still ah
 | | Disk Vanguard |
 |---|---|
 | CLI binary | ~0.65 MB |
-| GUI binary (fonts and icons embedded) | ~5.9 MB |
+| GUI binary (fonts and icons embedded) | ~6.1 MB |
 | `dvg watch` background monitor | ~4 MB working set, ~0.7 MB private |
 | History per drive | fixed 192 KiB, never grows |
+
+### Desktop app memory, side by side
+
+Each program was started on the same machine (Windows 11, NVIDIA RTX 2060, two NVMe drives), left 20 s to finish
+its first scan, then sampled five times over 5 s. The official portable builds were used, unpacked without
+installing. Values are averages for the whole process tree.
+
+| Program | Private memory | Working set |
+|---|---|---|
+| Disk Vanguard (monitor, S.M.A.R.T., benchmark, tests and repair in one window) | 10.9 MB | 25.6 MB |
+| CrystalDiskInfo 9.9.5 | 6.2 MB | 24.2 MB |
+| CrystalDiskMark 9.0.3 | 4.3 MB | 18.5 MB |
+| CrystalDiskInfo and CrystalDiskMark together | 10.5 MB | 42.7 MB |
+| GSmartControl 2.0.2 | 18.6 MB | 63.7 MB |
+
+Disk Vanguard draws its window on the CPU (`apps/dv-gui/src/soft.rs`) and loads no GPU driver. Before that change it
+used OpenGL through eframe and took 88 MB private memory: an empty eframe window alone measured 65–122 MB with
+OpenGL and 337–385 MB with wgpu, almost all of it the graphics driver. A frame takes 11–14 ms to draw at 1280×800,
+and nothing is drawn while the window is idle.
 
 ## Measured: volume benchmark
 
@@ -82,5 +101,5 @@ profile completed and Q32 reached about 2.8 times the IOPS of Q1.
   engine and arguments, its results agree within about 0–13 % (above), but that was measured on one machine only.
 - **GSmartControl**, through smartmontools, runs on more operating systems. Disk Vanguard reads the same drive
   database natively when smartmontools is installed: per-model names, families, power-on units, firmware warnings and
-  the common raw-value formats. Without it, hard disks get generic names and the built-in vendor decoders. A few rare
-  formats are still shown as plain numbers: byte-order variants and special counters such as `loadunload`.
+  every raw-value format it uses (checked against all 792 entries of the current database, including byte-order
+  variants and the older shortcut names). Without it, hard disks get generic names and the built-in vendor decoders.

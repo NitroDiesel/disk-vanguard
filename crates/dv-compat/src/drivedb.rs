@@ -154,8 +154,8 @@ fn presets(s: &str, ssd: bool) -> (PerId, PerId, Option<PowerOnUnit>) {
         let Some(arg) = it.next() else { break };
         let mut parts = arg.split(',');
         let Some(id) = parts.next().and_then(|i| i.parse::<u8>().ok()) else { continue };
-        let format = parts.next().unwrap_or("");
-        let name = parts.next();
+        let (format, alias_name) = legacy_alias(id, parts.next().unwrap_or(""));
+        let name = parts.next().or(alias_name);
         match parts.next() {
             Some("HDD") if ssd => continue,
             Some("SSD") if !ssd => continue,
@@ -163,14 +163,15 @@ fn presets(s: &str, ssd: bool) -> (PerId, PerId, Option<PowerOnUnit>) {
         }
         if id == 9 {
             unit = match format {
-                "minutes" => Some(PowerOnUnit::Minutes),
-                "halfminutes" => Some(PowerOnUnit::HalfMinutes),
-                "seconds" => Some(PowerOnUnit::Seconds),
+                "min2hour" => Some(PowerOnUnit::Minutes),
+                "halfmin2hour" => Some(PowerOnUnit::HalfMinutes),
+                "sec2hour" => Some(PowerOnUnit::Seconds),
                 f if f.starts_with("raw24") || f.starts_with("msec24hour32") || f == "raw48" => Some(PowerOnUnit::Hours),
                 _ => unit,
             };
         }
-        if !format.is_empty() && !matches!(format, "raw48" | "raw56" | "minutes" | "halfminutes" | "seconds") {
+        let power_on_unit_format = id == 9 && matches!(format, "min2hour" | "halfmin2hour" | "sec2hour");
+        if !format.is_empty() && !power_on_unit_format && !matches!(format.trim_end_matches(['+', '-']), "raw48" | "raw56") {
             formats.retain(|(i, _)| *i != id);
             formats.push((id, format.to_string()));
         }
@@ -183,6 +184,27 @@ fn presets(s: &str, ssd: bool) -> (PerId, PerId, Option<PowerOnUnit>) {
         }
     }
     (names, formats, unit)
+}
+
+/// The database's older `-v ID,NAME` shortcuts, as the current format plus the attribute name they imply. Power-on
+/// time keeps its usual name: the unit only changes how the hours are counted.
+fn legacy_alias(id: u8, format: &str) -> (&str, Option<&'static str>) {
+    match (id, format) {
+        (9, "minutes") => ("min2hour", None),
+        (9, "halfminutes") => ("halfmin2hour", None),
+        (9, "seconds") => ("sec2hour", None),
+        (9 | 220, "temp") => ("tempminmax", Some("Temperature")),
+        (192, "emergencyretractcyclect") => ("raw48", Some("Emergency retract cycle count")),
+        (193, "loadunload") => ("raw24/raw24", None),
+        (194, "10xCelsius") => ("temp10x", Some("Temperature")),
+        (194, "unknown") => ("raw48", Some("Unknown attribute")),
+        (197, "increasing") => ("raw48", Some("Total pending sectors")),
+        (198, "increasing") => ("raw48", Some("Total offline uncorrectable sectors")),
+        (198, "offlinescanuncsectorct") => ("raw48", Some("Offline scan uncorrectable sectors")),
+        (200, "writeerrorcount") => ("raw48", Some("Write error count")),
+        (201, "detectedtacount") => ("raw48", Some("Detected thermal asperity count")),
+        _ => (format, None),
+    }
 }
 
 /// Splits the array body into entries of five concatenated string literals.
@@ -357,6 +379,19 @@ const drive_settings builtin_knowndrives[] = {
             eprintln!("{model}: {:?} in {:?}", m.as_ref().map(|m| (&m.info.family, m.info.names.len(), m.power_on)), t0.elapsed());
             assert!(m.is_some(), "{model}");
         }
+        // Every raw-value format the database uses is decoded (tempminmax is decoded by the built-in reader).
+        let mut unknown: Vec<String> = Vec::new();
+        for e in &db.entries {
+            for ssd in [false, true] {
+                for (_, f) in presets(&e.presets, ssd).1 {
+                    let known = f == "tempminmax" || dv_core::rawfmt::decode_format(&f, &[1, 2, 3, 4, 5, 6, 7], 100, 90).is_some();
+                    if !known && !unknown.contains(&f) {
+                        unknown.push(f);
+                    }
+                }
+            }
+        }
+        assert!(unknown.is_empty(), "formats not decoded: {unknown:?}");
     }
 
     #[test]

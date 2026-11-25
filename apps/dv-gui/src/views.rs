@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use dv_core::{assess, evaluate_temperature, generic_name, HealthParams, HealthReport, Indicator, SmartSource, Status, TempState};
 use dv_detect::Detected;
-use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense, Stroke, Ui};
+use egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense, Stroke, Ui};
 
 use crate::theme::{self as t, icon, p, small};
 use crate::{App, Tab, TestState, MAP_CELLS};
@@ -588,8 +588,10 @@ fn explanation(d: &Detected, r: &HealthReport) -> (Vec<String>, String) {
     if ssd {
         match d.drive.identity.trim {
             Some(true) => lines.push(match os_trim() {
-                Some(false) => "The drive supports TRIM, but Windows has it turned off (DisableDeleteNotify = 1). Turn it on with \"fsutil behavior set DisableDeleteNotify 0\" to preserve write speed and endurance.".into(),
-                Some(true) => "The drive supports TRIM, and Windows has it turned on, so free blocks are reported to the drive.".into(),
+                Some(false) if cfg!(windows) => "The drive supports TRIM, but Windows has it turned off (DisableDeleteNotify = 1). Turn it on with \"fsutil behavior set DisableDeleteNotify 0\" to preserve write speed and endurance.".into(),
+                Some(true) if cfg!(windows) => "The drive supports TRIM, and Windows has it turned on, so free blocks are reported to the drive.".into(),
+                Some(false) => "The drive supports TRIM, but this system does not trim it: the fstrim timer is off and no file system is mounted with discard. Turn the timer on with \"sudo systemctl enable --now fstrim.timer\" to preserve write speed and endurance.".into(),
+                Some(true) => "The drive supports TRIM, and this system trims it (fstrim timer or discard mount option), so free blocks are reported to the drive.".into(),
                 None => "The drive supports TRIM, which lets the operating system tell it which blocks are free. Keep TRIM enabled to preserve write speed and endurance.".into(),
             }),
             Some(false) => lines.push("The drive does not report TRIM support, so write speed may fall as it fills.".into()),

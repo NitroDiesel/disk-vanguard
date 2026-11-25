@@ -128,7 +128,38 @@ pub fn decode(model: &str, ssd: bool, id: u8, raw: &[u8; 7], unit: PowerOnUnit) 
 /// Decodes a raw value given in one of the smartmontools drive-database formats (`-v ID,FORMAT`). `None` for the
 /// plain integer formats, byte-order variants (`FORMAT:ORDER`) and formats that [`decode`] already covers
 /// (temperatures).
-pub fn decode_format(fmt: &str, raw: &[u8; 7]) -> Option<String> {
+///
+/// A format may end in a byte order after a colon ("raw24/raw24:z54z10"), most significant byte first: `0`-`5` are
+/// the raw bytes, `r` the reserved byte, `v` the current value, `w` the worst value and `z` a zero byte. A trailing
+/// `+` or `-` (the database's "increasing" marker) is ignored.
+pub fn decode_format(fmt: &str, raw: &[u8; 7], current: u8, worst: u8) -> Option<String> {
+    let fmt = fmt.trim_end_matches(['+', '-']);
+    let Some((base, order)) = fmt.split_once(':') else { return decode_base(fmt, raw) };
+    if order.is_empty() || order.len() > 8 {
+        return None;
+    }
+    let mut b = [0u8; 8];
+    for (k, c) in order.bytes().rev().enumerate() {
+        b[k] = match c {
+            b'0'..=b'5' => raw[usize::from(c - b'0')],
+            b'r' => raw[6],
+            b'v' => current,
+            b'w' => worst,
+            b'z' => 0,
+            _ => return None,
+        };
+    }
+    let v = u64::from_le_bytes(b);
+    Some(match base {
+        "raw48" | "raw56" | "raw64" => grouped(v),
+        "hex48" => format!("0x{:012x}", v & 0xFFFF_FFFF_FFFF),
+        "hex56" => format!("0x{:014x}", v & 0xFF_FFFF_FFFF_FFFF),
+        "hex64" => format!("0x{v:016x}"),
+        _ => return decode_base(base, &[b[0], b[1], b[2], b[3], b[4], b[5], b[6]]),
+    })
+}
+
+fn decode_base(fmt: &str, raw: &[u8; 7]) -> Option<String> {
     let v48 = raw48(raw);
     let v56 = v48 | (u64::from(raw[6]) << 48);
     let w = |i: usize| u16_at(raw, 2 * i);
@@ -162,6 +193,25 @@ pub fn decode_format(fmt: &str, raw: &[u8; 7]) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn decode_format(fmt: &str, raw: &[u8; 7]) -> Option<String> {
+        super::decode_format(fmt, raw, 100, 90)
+    }
+
+    #[test]
+    fn drive_database_byte_orders() {
+        let f = super::decode_format;
+        // Two 16-bit counters in bytes 4-5 and 0-1, with zero bytes between.
+        assert_eq!(f("raw24/raw24:z54z10", &[1, 0, 0xEE, 0xEE, 3, 0, 0], 100, 100).as_deref(), Some("3 / 1"));
+        assert_eq!(f("hex64:w012345r", &[1, 2, 3, 4, 5, 6, 7], 100, 9).as_deref(), Some("0x0901020304050607"));
+        assert_eq!(f("hex48:w01234", &[1, 2, 3, 4, 5, 0xFF, 0], 100, 9).as_deref(), Some("0x090102030405"));
+        assert_eq!(f("raw24/raw32:zvzzzw", &[0; 7], 100, 90).as_deref(), Some("100 / 90"));
+        assert_eq!(f("raw48:54321", &[0xFF, 1, 0, 0, 0, 0, 0], 100, 100).as_deref(), Some("1"));
+        assert_eq!(f("raw24/raw32:04321", &[2, 0, 0, 0, 1, 0, 0], 100, 100).as_deref(), Some("2 / 16,777,216"));
+        // The "increasing" marker does not change the reading; unknown order letters give up.
+        assert_eq!(f("raw16+", &[1, 0, 2, 0, 3, 0, 0], 100, 100).as_deref(), Some("3 2 1"));
+        assert_eq!(f("raw48:54q210", &[0; 7], 100, 100), None);
+    }
+
     #[test]
     fn drive_database_formats() {
         let r = |b: [u8; 7]| b;
@@ -183,7 +233,7 @@ mod tests {
         assert_eq!(decode_format("raw64", &r([1, 0, 0, 0, 0, 0, 1])).as_deref(), Some("281,474,976,710,657"));
         assert_eq!(decode_format("raw64", &r([1, 0, 0, 0, 0, 0, 0])), None);
         assert_eq!(decode_format("10xCelsius", &r([0x9B, 0x01, 0, 0, 0, 0, 0])).as_deref(), Some("41.1 °C"));
-        for plain in ["raw48", "raw56", "tempminmax", "raw48:54", "nonsense"] {
+        for plain in ["raw48", "raw56", "tempminmax", "nonsense"] {
             assert_eq!(decode_format(plain, &r([1, 2, 3, 4, 5, 6, 7])), None, "{plain}");
         }
     }

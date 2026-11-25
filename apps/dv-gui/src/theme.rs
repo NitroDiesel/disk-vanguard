@@ -5,7 +5,7 @@
 //! * Radii: 3 px controls and bars, 2 px panels. Borders are 1 px.
 //! * Type: Geist for text, Geist Mono for numbers; Phosphor Light icons.
 
-use eframe::egui::{
+use egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke,
     TextStyle, Ui,
 };

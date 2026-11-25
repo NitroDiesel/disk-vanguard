@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage};
+use egui::{self, ColorImage};
 
 #[derive(Debug)]
 pub struct Capture {

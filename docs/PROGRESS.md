@@ -3,7 +3,7 @@
 The running record of what Disk Vanguard can do, what has been verified and how, and what is still open. Agents
 update this file at the end of every work session. Newest entries go first in the log.
 
-Last updated: 2026-11-25 (version 0.1, early).
+Last updated: 2026-11-26 (version 0.1, early).
 
 ## Goal
 
@@ -97,10 +97,21 @@ The Overview page:
 - On Windows the TRIM line also says whether the OS sends TRIM (the NTFS `DisableDeleteNotification` setting). Chart
   dates are in local time.
 
-Still open on the UI:
-- Linux TRIM status. It is set per mount (`discard`) or by a periodic fstrim, so it is not shown yet.
+- On Linux the TRIM line says whether the system trims: an enabled `fstrim.timer` or a `discard` mount option. "Off" is
+  only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-11-26, later:** Memory and the remaining drive-database formats.
+  - The desktop app now draws on the CPU (`apps/dv-gui/src/soft.rs`: a safe triangle rasterizer plus a winit,
+    egui-winit and softbuffer window loop). eframe and OpenGL are gone. Private memory fell from 88 MB to 10.9 MB,
+    measured side by side with CrystalDiskInfo, CrystalDiskMark and GSmartControl (table in COMPARISON.md). A frame
+    takes 11–14 ms at 1280×800.
+  - Off-screen captures still work: screenshots are taken from the frame buffer before it is shown.
+  - Drive-database byte orders (`raw24/raw24:z54z10`, `hex64:w012345r` and so on) and the older shortcut names
+    (`loadunload`, `minutes`, `10xCelsius`, `increasing` and others) are decoded. A test checks that every
+    format in the real database decodes.
+  - Linux TRIM status (fstrim timer or `discard` mounts) is shown in the SSD note.
 
 - **2026-11-26:** Benchmark checked against CrystalDiskMark's engine:
   - DiskSpd 2.2 was run with CrystalDiskMark's exact arguments on the same SSD.

@@ -93,7 +93,8 @@ cargo test --workspace
 bash ci/check.sh                 # tests, clippy -D warnings, no_std core, unsafe confinement, Linux type-check
 ```
 
-You need Rust 1.88 or newer. The GUI uses `eframe`/`egui` with the OpenGL (`glow`) backend.
+You need Rust 1.88 or newer. The GUI is `egui`, drawn on the CPU by a small built-in renderer and shown with
+`softbuffer`, so it loads no GPU driver (about 11 MB private memory on Windows).
 
 ## Documentation
 
