@@ -5,6 +5,7 @@ use std::io;
 pub use dv_tests::BlockRead;
 
 /// Largest single read the adapters allocate for.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 const MAX_IO: usize = 8 << 20;
 
 #[cfg(windows)]

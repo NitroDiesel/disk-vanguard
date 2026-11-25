@@ -13,6 +13,7 @@ use std::io;
 use dv_safety::DeviceId;
 pub use dv_tests::repair::SectorIo;
 
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 const MAX_IO: usize = 8 << 20;
 
 #[cfg(windows)]

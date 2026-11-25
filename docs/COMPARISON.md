@@ -9,7 +9,7 @@ page shows where it already does that, and where those mature tools are still ah
 |---|---|---|---|---|
 | Windows | ✅ | ✅ | ✅ | ✅ |
 | Linux | ◐ backend built and type-checked, hardware run pending | — | — | ✅ |
-| macOS / BSD | — | — | — | ✅ |
+| macOS / BSD | ◐ through an installed smartmontools (builds for macOS, not yet run on a Mac or BSD) | — | — | ✅ |
 | ATA / SATA S.M.A.R.T. | ✅ native | ✅ native | — | ✅ via smartctl |
 | NVMe health log | ✅ native | ✅ native | — | ✅ via smartctl |
 | SAS / SCSI log pages | ✅ native | ◐ | — | ✅ via smartctl |

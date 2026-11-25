@@ -30,6 +30,7 @@ pub mod probe;
 pub mod csmi;
 pub mod raw;
 pub mod rawwrite;
+pub mod volumes;
 pub mod rstnvme;
 pub mod usbnvme;
 pub mod scsi;

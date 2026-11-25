@@ -27,6 +27,7 @@ impl SelfTest {
             _ => return None,
         })
     }
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     fn ata_subcommand(self) -> u8 {
         match self {
             SelfTest::Short => 1,
@@ -34,6 +35,7 @@ impl SelfTest {
             SelfTest::Abort => 0x7F,
         }
     }
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     fn nvme_stc(self) -> u8 {
         match self {
             SelfTest::Short => 1,
@@ -60,6 +62,7 @@ pub struct SelfTestStatus {
     pub last: Option<(String, String, u64, Option<u64>)>,
 }
 
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn ata_status<T: AtaTransport>(t: &mut T) -> Result<SelfTestStatus, String> {
     let mut data = [0u8; 512];
     t.send_ata(&AtaCommand::smart_read_data(), &mut data, None).map_err(|e| format!("{e:?}"))?;
@@ -72,6 +75,7 @@ fn ata_status<T: AtaTransport>(t: &mut T) -> Result<SelfTestStatus, String> {
     Ok(SelfTestStatus { running, last })
 }
 
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn nvme_status<T: NvmeTransport>(t: &mut T) -> Result<SelfTestStatus, String> {
     let mut b = [0u8; 564];
     t.send_nvme(&AdminCommand::get_log_page(log_id::DEVICE_SELF_TEST, 0xFFFF_FFFF, 564), &mut b, None).map_err(|e| format!("{e:?}"))?;

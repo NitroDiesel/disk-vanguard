@@ -17,7 +17,9 @@ use eframe::egui;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Overview,
+    Temperature,
     Smart,
+    Info,
     Tests,
     History,
 }
@@ -26,7 +28,9 @@ impl Tab {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "overview" => Tab::Overview,
+            "temperature" => Tab::Temperature,
             "smart" => Tab::Smart,
+            "info" | "information" => Tab::Info,
             "tests" => Tab::Tests,
             "history" => Tab::History,
             _ => return None,
@@ -61,10 +65,19 @@ pub struct FsBench {
     pub cancel: bool,
 }
 
+/// One rescan: drives, per-host NAS errors, mounted volumes.
+type Scan = (Vec<Detected>, Vec<String>, Vec<dv_detect::Volume>);
+
 #[derive(Debug)]
 pub struct App {
     drives: Vec<Detected>,
-    loading: Option<Receiver<(Vec<Detected>, Vec<String>)>>,
+    loading: Option<Receiver<Scan>>,
+    /// Mounted volumes for the partitions list.
+    pub volumes: Vec<dv_detect::Volume>,
+    /// Dark palette (saved in the settings file).
+    pub dark: bool,
+    /// Selected ATA attribute id on the S.M.A.R.T. page.
+    pub smart_sel: Option<u8>,
     last_scan: Option<Instant>,
     selected: usize,
     tab: Tab,
@@ -138,6 +151,26 @@ fn remotes_file() -> Option<std::path::PathBuf> {
     }
 }
 
+/// `key=value` from `settings.txt` next to the host list.
+pub fn load_setting(key: &str) -> Option<String> {
+    let p = remotes_file()?.with_file_name("settings.txt");
+    std::fs::read_to_string(p).ok()?.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()))
+}
+
+/// Writes one `key=value`, keeping the other settings.
+pub fn save_setting(key: &str, value: &str) {
+    let Some(p) = remotes_file().map(|f| f.with_file_name("settings.txt")) else { return };
+    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    let mut lines: Vec<String> = old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key)).map(String::from).collect();
+    lines.push(format!("{key}={value}"));
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&p, lines.join("
+") + "
+");
+}
+
 /// One host per line: `target` or `target sudo`. Lines that are not valid targets are ignored.
 pub fn load_remotes() -> Vec<RemoteHost> {
     let Some(text) = remotes_file().and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
@@ -162,11 +195,14 @@ pub fn save_remotes(r: &[RemoteHost]) -> Result<(), String> {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, tab: Tab, selected: usize, pending_run: Option<&'static str>, capture: Option<capture::Capture>, pending_confirm: Option<dv_detect::SelfTest>) -> Self {
-        theme::apply(&cc.egui_ctx);
+    fn new(cc: &eframe::CreationContext<'_>, tab: Tab, selected: usize, pending_run: Option<&'static str>, capture: Option<capture::Capture>, pending_confirm: Option<dv_detect::SelfTest>, dark: bool) -> Self {
+        theme::apply(&cc.egui_ctx, dark);
         let mut app = Self {
             drives: Vec::new(),
             loading: None,
+            volumes: Vec::new(),
+            dark,
+            smart_sel: None,
             last_scan: None,
             selected,
             tab,
@@ -215,7 +251,7 @@ impl App {
                     Err(e) => errors.push(format!("{}: {e}", h.target)),
                 }
             }
-            let _ = tx.send((drives, errors));
+            let _ = tx.send((drives, errors, dv_detect::volumes()));
             ctx.request_repaint();
         });
         self.loading = Some(rx);
@@ -223,8 +259,9 @@ impl App {
 
     fn poll_loading(&mut self) {
         if let Some(rx) = &self.loading
-            && let Ok((d, errors)) = rx.try_recv() {
+            && let Ok((d, errors, vols)) = rx.try_recv() {
                 self.remote_errors = errors;
+                self.volumes = vols;
                 self.drives = d;
                 self.loading = None;
                 self.last_scan = Some(Instant::now());
@@ -239,7 +276,6 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_loading();
         let ctx = ui.ctx().clone();
-        theme::paint_canvas(&ctx);
         if let (Some(kind), false) = (self.pending_run, self.drives.is_empty()) {
             self.pending_run = None;
             if kind == "fsbench" {
@@ -254,13 +290,14 @@ impl eframe::App for App {
                 self.confirm = Some((index, test, String::new()));
             }
         }
-        views::top_bar(self, ui, &ctx);
+        views::menu_bar(self, ui, &ctx);
+        views::toolbar(self, ui, &ctx);
         if let Some(c) = self.capture.as_mut() {
             c.tick(&ctx);
         }
         views::status_bar(self, ui);
         views::drive_list(self, ui);
-        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 4, top: 0, bottom: 0 })).show(ui, |ui| views::main(self, ui, &ctx));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::p().window).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 4 })).show(ui, |ui| views::main(self, ui, &ctx));
         views::confirm_dialog(self, &ctx);
         views::repair_dialog(self, &ctx);
     }
@@ -294,5 +331,10 @@ fn main() -> eframe::Result {
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
-    eframe::run_native("Disk Vanguard", options, Box::new(move |cc| Ok(Box::new(App::new(cc, tab, selected, run, capture, confirm)))))
+    let dark = match args.iter().position(|a| a == "--theme").and_then(|i| args.get(i + 1)).map(String::as_str) {
+        Some("dark") => true,
+        Some("light") => false,
+        _ => load_setting("theme").as_deref() == Some("dark"),
+    };
+    eframe::run_native("Disk Vanguard", options, Box::new(move |cc| Ok(Box::new(App::new(cc, tab, selected, run, capture, confirm, dark)))))
 }

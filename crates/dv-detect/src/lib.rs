@@ -232,10 +232,47 @@ mod platform {
     }
 }
 
+/// macOS, FreeBSD and other systems without a native backend: detection goes entirely through an installed
+/// smartmontools (read-only options, validated device names). This is how GSmartControl works everywhere.
 #[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
     pub fn detect_all() -> Vec<Detected> {
+        let Some(c) = dv_compat::Compat::locate() else { return Vec::new() };
+        let Ok(devs) = c.scan() else { return Vec::new() };
+        devs.iter()
+            .enumerate()
+            .filter_map(|(i, dev)| {
+                let drive = c.read(&dev.name, Some(&dev.dev_type)).ok()?;
+                Some(Detected { index: i as u32, path: dev.name.clone(), via: "compat", drive, notes: Vec::new() })
+            })
+            .collect()
+    }
+}
+
+/// A mounted volume, for the partitions list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    /// `C:` on Windows.
+    pub name: String,
+    pub label: String,
+    pub total: u64,
+    pub free: u64,
+    /// Drive indices (as in [`Detected::index`]) the volume lives on.
+    pub disks: Vec<u32>,
+}
+
+/// Mounted volumes with size and free space (Windows: lettered volumes; elsewhere not yet reported).
+pub fn volumes() -> Vec<Volume> {
+    #[cfg(windows)]
+    {
+        dv_win::volumes::lettered()
+            .into_iter()
+            .map(|v| Volume { name: format!("{}:", v.letter), label: v.label, total: v.total, free: v.free, disks: v.disks })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
         Vec::new()
     }
 }

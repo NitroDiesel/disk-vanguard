@@ -1,48 +1,108 @@
-//! Disk Vanguard design system: "precision instrument".
+//! Disk Vanguard look: a classic, dense Windows-utility layout (menu, toolbar, disk cards on the left, tabbed pages on
+//! the right, status bar) with two flat palettes, light (default) and dark.
 //!
-//! * Canvas and surfaces: one cool-neutral grey family, flat fills, 1 px hairlines. No glows, no nested cards.
-//! * Radius scale: 8 px panels, 6 px controls, 4 px tags, 2 px meters.
-//! * Type: Geist for UI text, Geist Mono for every number. Sentence-case labels; small caps only for table headers.
-//! * Colour: one desaturated cyan accent (with a lighter tone of the same hue); green / amber / red for state only.
+//! * Every colour is a solid value from the active [`Palette`]; there are no translucent overlays, glows or gradients.
+//! * Radii: 3 px controls and bars, 2 px panels. Borders are 1 px.
+//! * Type: Geist for text, Geist Mono for numbers; Phosphor Light icons.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke,
     TextStyle, Ui,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 // ------------------------------------------------------------------------------------------------ palette
 
-/// Window background.
-pub const CANVAS: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
-/// Sidebar and bars: a half step above the canvas.
-pub const RAIL: Color32 = Color32::from_rgb(0x0E, 0x10, 0x13);
-/// Panels.
-pub const CORE: Color32 = Color32::from_rgb(0x12, 0x14, 0x18);
-/// Hovered or selected rows, inputs, secondary buttons.
-pub const CORE_HI: Color32 = Color32::from_rgb(0x19, 0x1C, 0x21);
-/// Meter and gauge tracks.
-pub const TRACK: Color32 = Color32::from_rgb(0x22, 0x26, 0x2C);
-/// Hairline borders and dividers.
-pub const HAIRLINE: Color32 = Color32::from_rgb(0x23, 0x27, 0x2D);
-pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEA, 0xED);
-pub const TEXT_2: Color32 = Color32::from_rgb(0xA4, 0xAA, 0xB3);
-pub const MUTED: Color32 = Color32::from_rgb(0x6D, 0x74, 0x7E);
-/// The single interaction / information accent.
-pub const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xB4, 0xDB);
-/// A lighter tone of the accent hue, for a second data series (e.g. writes next to reads).
-pub const ACCENT_2: Color32 = Color32::from_rgb(0x9A, 0xD3, 0xE8);
-pub const GOOD: Color32 = Color32::from_rgb(0x3E, 0xC2, 0x8F);
-pub const WARN: Color32 = Color32::from_rgb(0xE2, 0xA5, 0x3B);
-pub const CRIT: Color32 = Color32::from_rgb(0xE8, 0x5A, 0x6E);
+/// One complete colour set. Status colours are tuned per palette for contrast.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    /// Window background (behind panels, menu, toolbar).
+    pub window: Color32,
+    /// Content panels and cards.
+    pub panel: Color32,
+    /// Alternate rows, input fields, card hover.
+    pub panel_alt: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub text2: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    /// Selected card / row fill and border.
+    pub sel: Color32,
+    pub sel_border: Color32,
+    /// Empty part of a bar.
+    pub track: Color32,
+    pub good: Color32,
+    pub warn: Color32,
+    pub crit: Color32,
+    /// Explanation box (the yellow note on the Overview page).
+    pub note: Color32,
+    pub note_border: Color32,
+    /// Text drawn on top of a status bar fill.
+    pub on_bar: Color32,
+}
 
-pub fn alpha(c: Color32, a: f32) -> Color32 {
-    c.gamma_multiply(a)
+pub const LIGHT: Palette = Palette {
+    window: Color32::from_rgb(0xF0, 0xF0, 0xF0),
+    panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    panel_alt: Color32::from_rgb(0xF6, 0xF7, 0xF9),
+    border: Color32::from_rgb(0xC8, 0xCC, 0xD1),
+    text: Color32::from_rgb(0x1A, 0x1A, 0x1A),
+    text2: Color32::from_rgb(0x3F, 0x45, 0x4D),
+    muted: Color32::from_rgb(0x80, 0x86, 0x8E),
+    accent: Color32::from_rgb(0x00, 0x67, 0xC0),
+    sel: Color32::from_rgb(0xCC, 0xE4, 0xF7),
+    sel_border: Color32::from_rgb(0x7E, 0xB4, 0xEA),
+    track: Color32::from_rgb(0xE4, 0xE6, 0xEA),
+    good: Color32::from_rgb(0x4C, 0xB8, 0x4C),
+    warn: Color32::from_rgb(0xE8, 0xC2, 0x2A),
+    crit: Color32::from_rgb(0xE0, 0x4F, 0x4F),
+    note: Color32::from_rgb(0xFF, 0xFD, 0xE7),
+    note_border: Color32::from_rgb(0xE3, 0xDB, 0x9A),
+    on_bar: Color32::from_rgb(0x10, 0x10, 0x10),
+};
+
+pub const DARK: Palette = Palette {
+    window: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+    panel: Color32::from_rgb(0x2A, 0x2A, 0x2A),
+    panel_alt: Color32::from_rgb(0x31, 0x31, 0x31),
+    border: Color32::from_rgb(0x44, 0x44, 0x44),
+    text: Color32::from_rgb(0xE8, 0xE8, 0xE8),
+    text2: Color32::from_rgb(0xBF, 0xBF, 0xBF),
+    muted: Color32::from_rgb(0x8C, 0x8C, 0x8C),
+    accent: Color32::from_rgb(0x4C, 0xA6, 0xF2),
+    sel: Color32::from_rgb(0x26, 0x4F, 0x78),
+    sel_border: Color32::from_rgb(0x3D, 0x7B, 0xB8),
+    track: Color32::from_rgb(0x3A, 0x3A, 0x3A),
+    good: Color32::from_rgb(0x4C, 0xAF, 0x50),
+    warn: Color32::from_rgb(0xD9, 0xAE, 0x2E),
+    crit: Color32::from_rgb(0xD9, 0x53, 0x4F),
+    note: Color32::from_rgb(0x36, 0x33, 0x22),
+    note_border: Color32::from_rgb(0x5E, 0x57, 0x33),
+    on_bar: Color32::from_rgb(0x10, 0x10, 0x10),
+};
+
+static DARK_MODE: AtomicBool = AtomicBool::new(false);
+
+/// The active palette.
+pub fn p() -> &'static Palette {
+    if DARK_MODE.load(Ordering::Relaxed) { &DARK } else { &LIGHT }
+}
+
+pub fn is_dark() -> bool {
+    DARK_MODE.load(Ordering::Relaxed)
+}
+
+/// Switches palettes and rebuilds the widget visuals.
+pub fn set_dark(ctx: &egui::Context, dark: bool) {
+    DARK_MODE.store(dark, Ordering::Relaxed);
+    visuals(ctx);
 }
 
 // ------------------------------------------------------------------------------------------------ icons (Phosphor Light)
 
-#[allow(dead_code)] // the full icon palette, not every glyph is in use
+#[allow(dead_code)] // the icon palette; not every glyph is in use
 pub mod icon {
     pub const DRIVES: &str = "\u{e2a0}";
     pub const DRIVE: &str = "\u{e29e}";
@@ -75,7 +135,7 @@ pub mod icon {
 
 pub const MEDIUM: &str = "geist-medium";
 pub const SEMIBOLD: &str = "geist-semibold";
-pub const LIGHT: &str = "geist-light";
+pub const LIGHT_W: &str = "geist-light";
 pub const MONO_MEDIUM: &str = "geist-mono-medium";
 
 pub fn fam(name: &'static str) -> FontFamily {
@@ -90,7 +150,7 @@ fn install_fonts(ctx: &egui::Context) {
     add(&mut f, "geist", include_bytes!("../assets/fonts/Geist-Regular.ttf"));
     add(&mut f, MEDIUM, include_bytes!("../assets/fonts/Geist-Medium.ttf"));
     add(&mut f, SEMIBOLD, include_bytes!("../assets/fonts/Geist-SemiBold.ttf"));
-    add(&mut f, LIGHT, include_bytes!("../assets/fonts/Geist-Light.ttf"));
+    add(&mut f, LIGHT_W, include_bytes!("../assets/fonts/Geist-Light.ttf"));
     add(&mut f, "geist-mono", include_bytes!("../assets/fonts/GeistMono-Regular.ttf"));
     add(&mut f, MONO_MEDIUM, include_bytes!("../assets/fonts/GeistMono-Medium.ttf"));
     add(&mut f, "phosphor", include_bytes!("../assets/fonts/Phosphor-Light.ttf"));
@@ -100,116 +160,111 @@ fn install_fonts(ctx: &egui::Context) {
     let mono = f.families.entry(FontFamily::Monospace).or_default();
     mono.insert(0, "geist-mono".into());
     mono.insert(1, "phosphor".into());
-    for (fam_name, primary) in [(MEDIUM, MEDIUM), (SEMIBOLD, SEMIBOLD), (LIGHT, LIGHT), (MONO_MEDIUM, MONO_MEDIUM)] {
-        f.families.insert(FontFamily::Name(fam_name.into()), vec![primary.into(), "phosphor".into(), "geist".into()]);
+    for name in [MEDIUM, SEMIBOLD, LIGHT_W, MONO_MEDIUM] {
+        f.families.insert(FontFamily::Name(name.into()), vec![name.into(), "phosphor".into(), "geist".into()]);
     }
     ctx.set_fonts(f);
 }
 
-pub fn apply(ctx: &egui::Context) {
+/// Installs fonts and the visuals for `dark`.
+pub fn apply(ctx: &egui::Context, dark: bool) {
     install_fonts(ctx);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::TRANSPARENT;
-    v.window_fill = CORE;
-    v.extreme_bg_color = RAIL;
-    v.faint_bg_color = CORE_HI;
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = alpha(ACCENT, 0.30);
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
-    v.window_stroke = Stroke::new(1.0, HAIRLINE);
-    v.window_corner_radius = CornerRadius::same(10);
-    v.window_shadow = egui::epaint::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(110) };
-    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = CornerRadius::same(6);
-        w.bg_stroke = Stroke::new(1.0, HAIRLINE);
-    }
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, HAIRLINE);
-    v.widgets.inactive.weak_bg_fill = CORE_HI;
-    v.widgets.inactive.bg_fill = CORE_HI;
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x20, 0x24, 0x2A);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x20, 0x24, 0x2A);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, alpha(ACCENT, 0.5));
-    v.widgets.active.weak_bg_fill = alpha(ACCENT, 0.25);
-    v.widgets.active.bg_fill = alpha(ACCENT, 0.25);
-    ctx.set_visuals(v);
     ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(12.0, 6.0);
-        s.spacing.interact_size.y = 28.0;
+        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        s.spacing.button_padding = egui::vec2(10.0, 4.0);
+        s.spacing.interact_size.y = 24.0;
+        s.spacing.menu_margin = egui::Margin::same(4);
         s.spacing.scroll.floating = true;
         s.text_styles = [
-            (TextStyle::Heading, FontId::new(22.0, fam(SEMIBOLD))),
+            (TextStyle::Heading, FontId::new(18.0, fam(SEMIBOLD))),
             (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
             (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
-            (TextStyle::Button, FontId::new(12.5, fam(MEDIUM))),
+            (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
             (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
         ]
         .into();
     });
+    set_dark(ctx, dark);
+}
+
+fn visuals(ctx: &egui::Context) {
+    let c = p();
+    let mut v = if is_dark() { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.panel_fill = c.window;
+    v.window_fill = c.panel;
+    v.extreme_bg_color = c.panel;
+    v.faint_bg_color = c.panel_alt;
+    v.code_bg_color = c.panel_alt;
+    v.override_text_color = Some(c.text);
+    v.selection.bg_fill = c.sel;
+    v.selection.stroke = Stroke::new(1.0, c.accent);
+    v.hyperlink_color = c.accent;
+    v.window_stroke = Stroke::new(1.0, c.border);
+    v.window_corner_radius = CornerRadius::same(4);
+    v.menu_corner_radius = CornerRadius::same(3);
+    v.window_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if is_dark() { 120 } else { 40 }) };
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(if is_dark() { 100 } else { 30 }) };
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = CornerRadius::same(3);
+    }
+    v.widgets.noninteractive.bg_fill = c.panel;
+    v.widgets.noninteractive.weak_bg_fill = c.panel;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, c.text);
+    v.widgets.inactive.bg_fill = c.panel;
+    v.widgets.inactive.weak_bg_fill = c.panel;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, c.border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, c.text);
+    v.widgets.hovered.bg_fill = c.sel;
+    v.widgets.hovered.weak_bg_fill = c.sel;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, c.sel_border);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, c.text);
+    v.widgets.active.bg_fill = c.sel_border;
+    v.widgets.active.weak_bg_fill = c.sel_border;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, c.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, c.text);
+    v.widgets.open.weak_bg_fill = c.sel;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, c.sel_border);
+    ctx.set_visuals(v);
 }
 
 // ------------------------------------------------------------------------------------------------ text helpers
 
-/// Section label in sentence case (panel titles, field labels).
-pub fn eyebrow(text: &str) -> RichText {
-    RichText::new(text).font(FontId::new(12.0, fam(MEDIUM))).color(TEXT_2)
-}
-/// Small-caps label with tracking, reserved for table headers and fleet group names.
-pub fn caps(text: &str) -> RichText {
-    RichText::new(spaced(&text.to_uppercase())).font(FontId::new(10.0, fam(MEDIUM))).color(MUTED)
-}
-/// Letter-spacing (egui has no tracking; hair spaces between letters approximate 0.12em).
-fn spaced(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() * 2);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 {
-            o.push('\u{200A}');
-        }
-        o.push(c);
-    }
-    o
-}
 pub fn mono(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, fam(MONO_MEDIUM)))
 }
-pub fn display(text: impl Into<String>, size: f32) -> RichText {
+pub fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, fam(SEMIBOLD)))
 }
-pub fn light(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text).font(FontId::new(size, fam(LIGHT)))
+pub fn medium(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).font(FontId::new(size, fam(MEDIUM)))
 }
 pub fn icon_text(i: &str, size: f32, color: Color32) -> RichText {
     RichText::new(i).font(FontId::new(size, FontFamily::Proportional)).color(color)
 }
-
-pub fn health_color(h: Option<u8>) -> Color32 {
-    match h {
-        Some(h) if h >= 75 => GOOD,
-        Some(h) if h >= 40 => WARN,
-        Some(_) => CRIT,
-        None => MUTED,
-    }
+pub fn small(s: impl Into<String>, c: Color32) -> RichText {
+    RichText::new(s).font(FontId::new(11.5, FontFamily::Proportional)).color(c)
 }
 
-// ------------------------------------------------------------------------------------------------ canvas
-
-/// Flat window background.
-pub fn paint_canvas(ctx: &egui::Context) {
-    let rect = ctx.content_rect();
-    ctx.layer_painter(egui::LayerId::background()).rect_filled(rect, CornerRadius::ZERO, CANVAS);
+/// Status colour for a health percentage (HDS bands: ≥ 75 good, ≥ 40 warning, below that critical).
+pub fn health_color(h: Option<u8>) -> Color32 {
+    match h {
+        Some(h) if h >= 75 => p().good,
+        Some(h) if h >= 40 => p().warn,
+        Some(_) => p().crit,
+        None => p().muted,
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ surfaces
 
-/// Panel: one flat surface with a hairline border and 8 px radius. `accent` tints the border (state or selection).
-/// The panel fills the width of its slot.
-pub fn bezel<R>(ui: &mut Ui, accent: Option<Color32>, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let stroke = accent.map(|c| Stroke::new(1.0, alpha(c, 0.55))).unwrap_or(Stroke::new(1.0, HAIRLINE));
+/// Bordered panel filling its slot (white in light mode).
+pub fn panel<R>(ui: &mut Ui, pad: i8, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
-        .fill(CORE)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(pad.min(18.0) as i8))
+        .fill(p().panel)
+        .stroke(Stroke::new(1.0, p().border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::same(pad))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -217,188 +272,153 @@ pub fn bezel<R>(ui: &mut Ui, accent: Option<Color32>, pad: f32, add: impl FnOnce
         .inner
 }
 
-/// Panel with a title row (sentence case) and an optional right-aligned slot for tags or actions.
-pub fn panel<R>(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui), add: impl FnOnce(&mut Ui) -> R) -> R {
-    bezel(ui, None, 16.0, |ui| {
-        // Fixed-height title row, so panels with and without tags or buttons line up.
-        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
-        let mut title_ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        title_ui.label(eyebrow(title));
-        title_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
-        ui.add_space(6.0);
-        ui.spacing_mut().item_spacing.y = 4.0;
-        add(ui)
-    })
+/// Titled group box: a bold caption, then the content in a bordered panel.
+pub fn group<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.label(medium(title, 12.5).color(p().text2));
+    ui.add_space(2.0);
+    panel(ui, 10, add)
 }
 
-/// 1 px horizontal divider across the available width.
+/// 1 px horizontal divider.
 pub fn divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, HAIRLINE);
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, p().border);
 }
 
-/// Square-cornered status tag with an optional leading icon.
-pub fn pill(ui: &mut Ui, icon: Option<&str>, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(alpha(color, 0.13))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.horizontal(|ui| {
-                if let Some(i) = icon {
-                    ui.label(icon_text(i, 11.5, color));
-                }
-                ui.label(RichText::new(text).font(FontId::new(11.0, fam(MEDIUM))).color(color));
-            });
-        });
+/// Small solid tag.
+pub fn tag(ui: &mut Ui, text: &str, color: Color32) {
+    egui::Frame::new().fill(color).corner_radius(CornerRadius::same(3)).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
+        ui.label(RichText::new(text).font(FontId::new(11.0, fam(MEDIUM))).color(p().on_bar));
+    });
 }
 
-/// Compact button: leading icon and label, 28 px tall, 6 px radius. Primary is a solid accent fill. Hover lightens,
-/// press nudges down 1 px. Returns the click response.
-pub fn action(ui: &mut Ui, label: &str, icon: &str, primary: bool, enabled: bool) -> egui::Response {
-    let font = FontId::new(12.5, fam(MEDIUM));
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, TEXT);
-    let size = egui::vec2(galley.size().x + 12.0 + 16.0 + 6.0 + 12.0, 28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let hover = enabled && resp.hovered();
-    let press = enabled && resp.is_pointer_button_down_on();
-    let k = ui.ctx().animate_bool_with_time(resp.id, hover, 0.12);
-    let rect = if press { rect.translate(egui::vec2(0.0, 1.0)) } else { rect };
-    let p = ui.painter();
-    let (fill, stroke, text) = if !enabled {
-        (CORE, HAIRLINE, MUTED)
-    } else if primary {
-        (lerp(ACCENT, Color32::WHITE, 0.10 * k), Color32::TRANSPARENT, Color32::from_rgb(0x06, 0x14, 0x1A))
-    } else {
-        (lerp(CORE_HI, Color32::from_rgb(0x26, 0x2B, 0x32), k), lerp(HAIRLINE, alpha(ACCENT, 0.6), k), TEXT)
+/// Push button with an optional leading icon, classic look (bordered, 24 px). `primary` uses the accent fill.
+pub fn button(ui: &mut Ui, label: &str, icon: Option<&str>, primary: bool, enabled: bool) -> egui::Response {
+    let text = match icon {
+        Some(i) => format!("{i}  {label}"),
+        None => label.to_owned(),
     };
-    p.rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-    p.text(rect.left_center() + egui::vec2(12.0 + 8.0, 0.0), egui::Align2::CENTER_CENTER, icon, FontId::new(14.0, FontFamily::Proportional), text);
-    p.galley(rect.left_center() + egui::vec2(12.0 + 16.0 + 6.0, -galley.size().y / 2.0), galley, text);
-    if hover {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let mut b = egui::Button::new(RichText::new(text).color(if primary { Color32::WHITE } else { p().text })).min_size(egui::vec2(0.0, 24.0));
+    if primary {
+        b = b.fill(p().accent);
     }
-    if resp.has_focus() {
-        p.rect_stroke(rect.expand(2.0), CornerRadius::same(8), Stroke::new(1.0, ACCENT), egui::StrokeKind::Outside);
-    }
-    resp
+    ui.add_enabled(enabled, b)
 }
 
-fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
-    Color32::from_rgba_premultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
+/// Toolbar icon button (28×28) with a tooltip.
+pub fn tool(ui: &mut Ui, icon: &str, tip: &str, enabled: bool) -> egui::Response {
+    let b = egui::Button::new(icon_text(icon, 17.0, if enabled { p().text } else { p().muted })).frame(false).min_size(egui::vec2(28.0, 28.0));
+    ui.add_enabled(enabled, b).on_hover_text(tip)
 }
 
-// ------------------------------------------------------------------------------------------------ data viz
+// ------------------------------------------------------------------------------------------------ bars and charts
 
-/// Thin horizontal meter, 2 px radius.
+/// Solid status bar with the value drawn centred on it (the HDS "Health: [ 92 % ]" bar).
+pub fn value_bar(ui: &mut Ui, w: f32, h: f32, frac: f32, color: Color32, text: &str) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+    paint_value_bar(ui.painter(), rect, frac, color, text, (h * 0.62).clamp(10.0, 14.0));
+    rect
+}
+
+pub fn paint_value_bar(pt: &egui::Painter, rect: Rect, frac: f32, color: Color32, text: &str, size: f32) {
+    pt.rect_filled(rect, CornerRadius::same(2), p().track);
+    let mut f = rect;
+    f.set_width(rect.width() * frac.clamp(0.0, 1.0));
+    if f.width() > 0.5 {
+        pt.rect_filled(f, CornerRadius::same(2), color);
+    }
+    pt.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
+    // The label is drawn twice, clipped: dark over the filled part, normal text colour over the track, so it stays
+    // readable wherever the fill edge crosses it.
+    let font = FontId::new(size, fam(MONO_MEDIUM));
+    let (on, off) = (f.intersect(rect), Rect::from_min_max(egui::pos2(f.right(), rect.top()), rect.max));
+    pt.with_clip_rect(on).text(rect.center(), egui::Align2::CENTER_CENTER, text, font.clone(), p().on_bar);
+    pt.with_clip_rect(off).text(rect.center(), egui::Align2::CENTER_CENTER, text, font, p().text);
+}
+
+/// Thin bar without text.
 pub fn meter(ui: &mut Ui, frac: f32, color: Color32, height: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     paint_meter(ui.painter(), rect, frac, color);
 }
 
-pub fn paint_meter(p: &egui::Painter, rect: Rect, frac: f32, color: Color32) {
-    p.rect_filled(rect, CornerRadius::same(2), TRACK);
+pub fn paint_meter(pt: &egui::Painter, rect: Rect, frac: f32, color: Color32) {
+    pt.rect_filled(rect, CornerRadius::same(1), p().track);
     let mut fill = rect;
     fill.set_width(rect.width() * frac.clamp(0.0, 1.0));
     if fill.width() > 0.5 {
-        p.rect_filled(fill, CornerRadius::same(2), color);
+        pt.rect_filled(fill, CornerRadius::same(1), color);
     }
 }
 
-/// Segmented gauge: `segments` blocks, filled up to `frac`, partial last block drawn proportionally.
-pub fn segments(ui: &mut Ui, frac: f32, color: Color32, segments: usize, height: f32) {
+/// Line chart with point markers and value labels (the HDS health / temperature graph). `labels` are x-axis texts.
+pub fn line_chart(ui: &mut Ui, height: f32, values: &[f32], max: f32, color: Color32, labels: &[String]) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
-    let p = ui.painter();
-    let gap = 3.0;
-    let w = (rect.width() - gap * (segments as f32 - 1.0)) / segments as f32;
-    let filled = frac.clamp(0.0, 1.0) * segments as f32;
-    for i in 0..segments {
-        let r = Rect::from_min_size(rect.min + egui::vec2(i as f32 * (w + gap), 0.0), egui::vec2(w, height));
-        p.rect_filled(r, CornerRadius::same(1), TRACK);
-        let part = (filled - i as f32).clamp(0.0, 1.0);
-        if part > 0.0 {
-            let mut f = r;
-            f.set_width(w * part);
-            p.rect_filled(f, CornerRadius::same(1), color);
+    let pt = ui.painter();
+    pt.rect_filled(rect, CornerRadius::ZERO, p().panel);
+    let plot = Rect::from_min_max(rect.min + egui::vec2(34.0, 12.0), rect.max - egui::vec2(16.0, if labels.is_empty() { 10.0 } else { 26.0 }));
+    pt.rect_stroke(plot, CornerRadius::ZERO, Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
+    for i in 0..=4 {
+        let y = (plot.bottom() - plot.height() * i as f32 / 4.0).round() + 0.5;
+        if i > 0 && i < 4 {
+            pt.hline(plot.x_range(), y, Stroke::new(1.0, p().track));
+        }
+        pt.text(egui::pos2(plot.left() - 6.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}", max * i as f32 / 4.0), FontId::new(10.0, FontFamily::Monospace), p().muted);
+    }
+    if values.is_empty() {
+        pt.text(plot.center(), egui::Align2::CENTER_CENTER, "No data yet", FontId::new(12.0, FontFamily::Proportional), p().muted);
+        return;
+    }
+    let n = values.len().max(2) as f32 - 1.0;
+    let at = |i: usize, v: f32| egui::pos2(plot.left() + 8.0 + (plot.width() - 16.0) * if values.len() == 1 { 0.5 } else { i as f32 / n }, plot.bottom() - plot.height() * (v / max).clamp(0.0, 1.0));
+    let pts: Vec<Pos2> = values.iter().enumerate().map(|(i, v)| at(i, *v)).collect();
+    pt.add(Shape::line(pts.clone(), Stroke::new(2.0, color)));
+    // Label at most ~10 points so dense histories stay readable.
+    let step = values.len().div_ceil(10).max(1);
+    for (i, q) in pts.iter().enumerate() {
+        pt.circle_filled(*q, 2.5, color);
+        if i % step == 0 || i + 1 == pts.len() {
+            let r = Rect::from_center_size(*q - egui::vec2(0.0, 11.0), egui::vec2(26.0, 14.0));
+            pt.rect_filled(r, CornerRadius::same(2), p().panel);
+            pt.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
+            pt.text(r.center(), egui::Align2::CENTER_CENTER, format!("{:.0}", values[i]), FontId::new(10.0, FontFamily::Monospace), p().text);
+            if let Some(l) = labels.get(i) {
+                pt.text(egui::pos2(q.x, plot.bottom() + 6.0), egui::Align2::CENTER_TOP, l, FontId::new(10.0, FontFamily::Monospace), p().muted);
+            }
         }
     }
 }
 
-/// Linear scale from 0 to `max` with the current value as a filled bar plus marker, and labelled threshold ticks
-/// below it. Used for temperature against the drive's warning and critical limits.
-pub fn scale(ui: &mut Ui, value: Option<f32>, max: f32, color: Color32, ticks: &[(f32, Color32, String)]) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
-    let p = ui.painter();
-    let bar = Rect::from_min_size(rect.min + egui::vec2(0.0, 4.0), egui::vec2(rect.width(), 6.0));
-    let x = |v: f32| bar.left() + bar.width() * (v / max.max(1.0)).clamp(0.0, 1.0);
-    p.rect_filled(bar, CornerRadius::same(2), TRACK);
-    if let Some(v) = value {
-        let mut f = bar;
-        f.set_right(x(v));
-        p.rect_filled(f, CornerRadius::same(2), alpha(color, 0.55));
-        p.rect_filled(Rect::from_center_size(egui::pos2(x(v), bar.center().y), egui::vec2(3.0, 14.0)), CornerRadius::same(1), color);
-    }
-    let font = FontId::new(10.5, FontFamily::Monospace);
-    let mut last_right = f32::NEG_INFINITY;
-    for (v, c, label) in ticks {
-        let tx = x(*v);
-        p.line_segment([egui::pos2(tx, bar.top() - 2.0), egui::pos2(tx, bar.bottom() + 3.0)], Stroke::new(1.0, *c));
-        let g = p.layout_no_wrap(label.clone(), font.clone(), *c);
-        // Labels that would overlap the previous one are merged into it.
-        let left = (tx - g.size().x / 2.0).min(rect.right() - g.size().x);
-        if left > last_right + 4.0 {
-            last_right = left + g.size().x;
-            p.galley(egui::pos2(left, bar.bottom() + 5.0), g, *c);
-        }
-    }
-}
-
-/// Area chart with a soft vertical fill under the line.
-pub fn area_chart(p: &egui::Painter, rect: Rect, values: &[f32], max: f32, color: Color32) {
+/// Area chart (transfer-rate curve), flat fill under the line.
+pub fn area_chart(pt: &egui::Painter, rect: Rect, values: &[f32], max: f32, color: Color32) {
     if values.len() < 2 || max <= 0.0 {
         return;
     }
     let n = values.len() as f32 - 1.0;
-    let pt = |i: usize, v: f32| egui::pos2(rect.left() + rect.width() * i as f32 / n, rect.bottom() - rect.height() * (v / max).clamp(0.0, 1.0));
+    let at = |i: usize, v: f32| egui::pos2(rect.left() + rect.width() * i as f32 / n, rect.bottom() - rect.height() * (v / max).clamp(0.0, 1.0));
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 48);
     let mut m = Mesh::default();
     for (i, v) in values.iter().enumerate() {
-        let top = pt(i, *v);
-        m.colored_vertex(top, alpha(color, 0.18));
-        m.colored_vertex(egui::pos2(top.x, rect.bottom()), Color32::TRANSPARENT);
+        let top = at(i, *v);
+        m.colored_vertex(top, fill);
+        m.colored_vertex(egui::pos2(top.x, rect.bottom()), fill);
     }
     for i in 0..values.len() as u32 - 1 {
         let b = i * 2;
         m.add_triangle(b, b + 1, b + 2);
         m.add_triangle(b + 1, b + 2, b + 3);
     }
-    p.add(Shape::mesh(m));
-    let line: Vec<Pos2> = values.iter().enumerate().map(|(i, v)| pt(i, *v)).collect();
-    p.add(Shape::line(line, Stroke::new(1.5, color)));
-}
-
-/// Faint horizontal grid lines inside a chart rect.
-pub fn grid_lines(p: &egui::Painter, rect: Rect, rows: usize) {
-    for i in 1..rows {
-        let y = (rect.top() + rect.height() * i as f32 / rows as f32).round() + 0.5;
-        p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(1.0, alpha(HAIRLINE, 0.8)));
-    }
+    pt.add(Shape::mesh(m));
+    pt.add(Shape::line(values.iter().enumerate().map(|(i, v)| at(i, *v)).collect(), Stroke::new(1.5, color)));
 }
 
 /// Latency bucket colours for the surface map (fast → slow → unreadable).
 pub const BUCKET_COLORS: [Color32; 6] = [
-    Color32::from_rgb(0x1F, 0x6E, 0x55),
-    Color32::from_rgb(0x3E, 0xC2, 0x8F),
-    Color32::from_rgb(0xB9, 0xC9, 0x4E),
-    Color32::from_rgb(0xE2, 0xA5, 0x3B),
-    Color32::from_rgb(0xE8, 0x7A, 0x4C),
-    Color32::from_rgb(0xE8, 0x5A, 0x6E),
+    Color32::from_rgb(0x2E, 0x8B, 0x3E),
+    Color32::from_rgb(0x4C, 0xB8, 0x4C),
+    Color32::from_rgb(0xB5, 0xCC, 0x3A),
+    Color32::from_rgb(0xE8, 0xC2, 0x2A),
+    Color32::from_rgb(0xE8, 0x8A, 0x2E),
+    Color32::from_rgb(0xE0, 0x4F, 0x4F),
 ];
 
-/// Ease-out with a soft landing.
-pub fn ease(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(4)
-}

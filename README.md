@@ -32,6 +32,10 @@ evidence behind a verdict:
 
 ## Screenshots
 
+A classic disk-utility layout. Disk cards with health and temperature bars sit on the left, with partitions and NAS hosts below them. Tabbed pages for the selected disk are on the right. There are light and dark themes (View menu, or the toolbar moon and sun).
+
+![Dark theme](docs/images/overview-dark.png)
+
 | | |
 |---|---|
 | ![S.M.A.R.T.](docs/images/smart.png) | ![Surface scan](docs/images/tests-surface.png) |

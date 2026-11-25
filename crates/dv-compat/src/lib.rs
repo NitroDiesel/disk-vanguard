@@ -41,7 +41,8 @@ impl Compat {
                 }
             }
         } else {
-            candidates.extend(["/usr/sbin/smartctl", "/usr/local/sbin/smartctl", "/usr/bin/smartctl"].map(PathBuf::from));
+            // Linux distributions, FreeBSD / macOS ports, and Homebrew on Apple silicon.
+            candidates.extend(["/usr/sbin/smartctl", "/usr/local/sbin/smartctl", "/usr/bin/smartctl", "/opt/homebrew/sbin/smartctl", "/opt/local/sbin/smartctl"].map(PathBuf::from));
         }
         candidates.into_iter().find(|p| p.is_file()).map(|exe| Self { exe })
     }
@@ -49,6 +50,13 @@ impl Compat {
     /// Device name for a drive index: `/dev/pdN` on Windows, the node itself on Linux.
     pub fn device_for(index: u32, linux_node: Option<&str>) -> String {
         if cfg!(windows) { format!("/dev/pd{index}") } else { linux_node.unwrap_or("/dev/sda").to_string() }
+    }
+
+    /// Local disks smartmontools can open (`--scan-open`), with names and types validated like remote ones. Used as
+    /// the whole detection path on systems without a native backend (macOS, FreeBSD and other BSDs).
+    pub fn scan(&self) -> Result<Vec<remote::RemoteDevice>, String> {
+        let out = run_with_timeout(&self.exe, &["--scan-open", "--json=c"], Duration::from_secs(30))?;
+        Ok(remote::parse_scan(&out))
     }
 
     /// Reads one device (optionally with a `-d` type such as `megaraid,3`).
