@@ -559,12 +559,31 @@ fn explanation(d: &Detected, r: &HealthReport) -> (Vec<String>, String) {
     if r.health.is_none() {
         return (vec!["Disk Vanguard could not read this drive's health data.".into(), "Run it as Administrator (Windows) or root (Linux); USB enclosures and RAID controllers may need the extended compatibility backend.".into()], String::new());
     }
-    let mut lines: Vec<String> = r.reasons.iter().map(|x| format!("{} (value {}, health −{} %).", indicator_text(x.indicator), x.value, x.penalty)).collect();
-    if lines.is_empty() {
-        lines.push(match &d.drive.smart {
-            SmartSource::Nvme(_) => "The status of the drive is perfect. There are no media errors, no critical warnings and the spare area is full.".into(),
-            _ => "The status of the drive is perfect. There are no problematic or weak sectors and no communication errors.".into(),
+    let ssd = d.drive.is_ssd();
+    let mut lines: Vec<String> = Vec::new();
+    if r.reasons.is_empty() {
+        lines.push(if ssd {
+            "The status of the solid-state drive is perfect: no problematic or weak sectors were found.".into()
+        } else {
+            "The status of the hard disk is perfect: no problematic or weak sectors and no interface errors were found.".into()
         });
+    }
+    lines.extend(r.reasons.iter().map(|x| format!("{} (value {}, health −{} %).", indicator_text(x.indicator), x.value, x.penalty)));
+    // Which values the score is based on, so the verdict can be checked.
+    let basis: Vec<String> = match &d.drive.smart {
+        SmartSource::Nvme(_) => ["Available Spare", "Percentage Used", "Media and Data Integrity Errors", "Critical Warning"].map(String::from).to_vec(),
+        SmartSource::Ata(s) if ssd => [231u8, 177, 233, 202, 173, 169, 232, 170, 5, 187]
+            .iter()
+            .filter(|id| s.get(**id).is_some())
+            .map(|id| d.drive.attribute_name(*id).to_string())
+            .take(4)
+            .collect(),
+        SmartSource::Ata(_) => ["reallocated, pending and uncorrectable sectors", "interface CRC errors", "spin-up retries"].map(String::from).to_vec(),
+        SmartSource::Scsi(_) => ["the drive's failure prediction", "uncorrected read/write/verify errors", "flash wear (SSDs)"].map(String::from).to_vec(),
+        SmartSource::None => Vec::new(),
+    };
+    if !basis.is_empty() {
+        lines.push(format!("Health is determined from {}: {}.", if ssd { "SSD-specific values" } else { "these values" }, basis.join(", ")));
     }
     let advice = match r.status() {
         Some(Status::Good) if r.reasons.is_empty() => "No action is needed.",
@@ -574,6 +593,19 @@ fn explanation(d: &Detected, r: &HealthReport) -> (Vec<String>, String) {
         None => "",
     };
     (lines, advice.into())
+}
+
+/// For SSDs: total data written by the host (NVMe health log, or the vendor lifetime-writes attribute decoded to bytes).
+fn lifetime_writes(d: &Detected) -> Option<(&'static str, String)> {
+    if !d.drive.is_ssd() {
+        return None;
+    }
+    let v = match &d.drive.smart {
+        SmartSource::Nvme(h) => Some(tb(h.bytes_written())),
+        SmartSource::Ata(s) => [241u8, 246, 233, 249].iter().find_map(|id| s.get(*id).and_then(|a| d.drive.attribute_raw_text(a)).filter(|t| t.ends_with("B"))),
+        _ => None,
+    };
+    Some(("Lifetime writes:", v.unwrap_or_else(|| "—".into())))
 }
 
 /// Status icon, label, wide value bar and verdict word: one row of the Overview page.
@@ -604,7 +636,12 @@ fn overview(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     score_row(ui, "Health:", r.health, "Health falls with each problem the drive reports. Every deduction is listed in the box below.");
     ui.add_space(4.0);
     let (lines, advice) = explanation(d, &r);
-    egui::Frame::new().fill(p().note).stroke(Stroke::new(1.0, p().note_border)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+    let (note, note_border) = match r.status() {
+        Some(Status::Good) => (p().note_good, p().note_good_border),
+        Some(Status::Critical) => (p().note_crit, p().note_crit_border),
+        _ => (p().note, p().note_border),
+    };
+    egui::Frame::new().fill(note).stroke(Stroke::new(1.0, note_border)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.set_min_height(48.0);
         for l in &lines {
@@ -623,7 +660,7 @@ fn overview(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
             for (k, v) in [
                 ("Power on time:", power_on_text(d.drive.power_on_hours)),
                 ("Estimated remaining lifetime:", remaining),
-                ("Total start/stop count:", d.drive.power_cycles.map(grouped).unwrap_or_else(|| "—".into())),
+                lifetime_writes(d).unwrap_or_else(|| ("Total start/stop count:", d.drive.power_cycles.map(grouped).unwrap_or_else(|| "—".into()))),
             ] {
                 ui.label(RichText::new(k).color(p().text2));
                 ui.label(t::bold(v, 13.0));

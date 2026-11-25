@@ -36,9 +36,13 @@ pub struct Palette {
     pub good: Color32,
     pub warn: Color32,
     pub crit: Color32,
-    /// Explanation box (the yellow note on the Overview page).
+    /// Explanation box on the Overview page: yellow (warning or unknown), green (good) and red (critical).
     pub note: Color32,
     pub note_border: Color32,
+    pub note_good: Color32,
+    pub note_good_border: Color32,
+    pub note_crit: Color32,
+    pub note_crit_border: Color32,
     /// Text drawn on top of a status bar fill.
     pub on_bar: Color32,
 }
@@ -60,6 +64,10 @@ pub const LIGHT: Palette = Palette {
     crit: Color32::from_rgb(0xE0, 0x4F, 0x4F),
     note: Color32::from_rgb(0xFF, 0xFD, 0xE7),
     note_border: Color32::from_rgb(0xE3, 0xDB, 0x9A),
+    note_good: Color32::from_rgb(0xE9, 0xF7, 0xE6),
+    note_good_border: Color32::from_rgb(0xA9, 0xD8, 0xA2),
+    note_crit: Color32::from_rgb(0xFC, 0xE8, 0xE8),
+    note_crit_border: Color32::from_rgb(0xE8, 0xA5, 0xA5),
     on_bar: Color32::from_rgb(0x10, 0x10, 0x10),
 };
 
@@ -80,6 +88,10 @@ pub const DARK: Palette = Palette {
     crit: Color32::from_rgb(0xD9, 0x53, 0x4F),
     note: Color32::from_rgb(0x36, 0x33, 0x22),
     note_border: Color32::from_rgb(0x5E, 0x57, 0x33),
+    note_good: Color32::from_rgb(0x1F, 0x33, 0x22),
+    note_good_border: Color32::from_rgb(0x34, 0x5E, 0x3A),
+    note_crit: Color32::from_rgb(0x3A, 0x22, 0x22),
+    note_crit_border: Color32::from_rgb(0x6E, 0x34, 0x34),
     on_bar: Color32::from_rgb(0x10, 0x10, 0x10),
 };
 
