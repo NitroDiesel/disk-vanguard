@@ -10,3 +10,6 @@ dv-safety.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dependencies]
+dv-win.workspace = true

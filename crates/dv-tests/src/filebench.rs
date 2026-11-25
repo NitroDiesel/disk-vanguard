@@ -4,8 +4,9 @@
 //! - The folder can be on a local volume, a USB disk or a NAS share (SMB/NFS), which makes it a NAS throughput test.
 //! - I/O is unbuffered: FILE_FLAG_NO_BUFFERING plus WRITE_THROUGH on Windows, O_DIRECT on Linux. The OS cache is
 //!   bypassed and the device is measured.
-//! - Queue depth Q with T threads runs Q×T workers. Each worker keeps one request in flight, using positioned
-//!   synchronous I/O on its own handle. For sequential profiles, each worker streams its own contiguous region.
+//! - Queue depth Q with T threads: on Windows, T threads each keep Q overlapped requests in flight through an I/O
+//!   completion port, as CrystalDiskMark's engine does. Elsewhere, Q×T workers each keep one positioned synchronous
+//!   request in flight. For sequential profiles, each thread streams its own contiguous region.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -233,6 +234,7 @@ fn open(path: &Path, write: bool, create: bool) -> io::Result<File> {
     o.open(path)
 }
 
+#[cfg(not(windows))]
 fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
     #[cfg(windows)]
     {
@@ -316,60 +318,102 @@ pub fn run(o: &Options, mut progress: impl FnMut(Stage) -> bool) -> io::Result<V
     Ok(out)
 }
 
+/// Offset and direction of each request of one worker: sequential (its own contiguous region, wrapping) or uniformly
+/// random over the file; for a mix, an independent stream decides read or write.
+struct Gen {
+    pattern: Pattern,
+    mode: Mode,
+    block: u64,
+    blocks: u64,
+    base: u64,
+    region: u64,
+    seq: u64,
+    rng: u64,
+    mix: u64,
+}
+
+impl Gen {
+    fn new(p: Profile, w: usize, size: u64, workers: usize, mode: Mode) -> Self {
+        let block = p.block as u64;
+        let region = ((size / workers as u64) & !(block - 1)).max(block);
+        Self {
+            pattern: p.pattern,
+            mode,
+            block,
+            blocks: size / block,
+            base: w as u64 * region,
+            region,
+            seq: 0,
+            rng: 0x9E37_79B9_7F4A_7C15u64 ^ (w as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+            mix: 0xD6E8_FEB8_6659_FD93u64 ^ (w as u64 + 7).wrapping_mul(0x94D0_49BB_1331_11EB),
+        }
+    }
+
+    fn next(&mut self) -> (u64, bool) {
+        let off = match self.pattern {
+            Pattern::Sequential => {
+                let o = self.base + self.seq;
+                self.seq = if self.seq + 2 * self.block > self.region { 0 } else { self.seq + self.block };
+                o
+            }
+            Pattern::Random => {
+                self.rng ^= self.rng << 13;
+                self.rng ^= self.rng >> 7;
+                self.rng ^= self.rng << 17;
+                (self.rng % self.blocks) * self.block
+            }
+        };
+        let write = match self.mode {
+            Mode::Read => false,
+            Mode::Write => true,
+            Mode::Mix(pct) => {
+                self.mix ^= self.mix << 13;
+                self.mix ^= self.mix >> 7;
+                self.mix ^= self.mix << 17;
+                (self.mix % 100) as u8 >= pct
+            }
+        };
+        (off, write)
+    }
+}
+
+/// One worker: on Windows, `depth` requests in flight through a completion port; elsewhere one synchronous request.
+#[cfg(windows)]
+fn worker(path: &Path, p: Profile, depth: usize, mut g: Gen, seed: u64, write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
+    let f = dv_win::queued::QueuedFile::open(path, write)?;
+    f.run(depth, p.block, |i, b| fill_random(b, seed ^ i as u64), || g.next(), stop)
+}
+
+#[cfg(not(windows))]
+fn worker(path: &Path, p: Profile, _depth: usize, mut g: Gen, seed: u64, write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
+    let f = open(path, write, false)?;
+    let mut buf = Aligned::new(p.block, seed);
+    let (mut ops, mut busy) = (0u64, Duration::ZERO);
+    while !stop.load(Ordering::Relaxed) {
+        let (off, this_write) = g.next();
+        let t = Instant::now();
+        let n = if this_write { write_at(&f, buf.get(), off)? } else { read_at(&f, buf.get(), off)? };
+        busy += t.elapsed();
+        if n == 0 {
+            break;
+        }
+        ops += 1;
+    }
+    Ok((ops, busy))
+}
+
 fn measure(path: &Path, size: u64, p: Profile, duration: Duration, mode: Mode) -> io::Result<BenchResult> {
     let write = mode != Mode::Read;
-    let workers = p.workers();
+    // Windows: T threads with Q requests each (true queue depth). Elsewhere: Q×T threads with one request each.
+    let (workers, depth) = if cfg!(windows) { (p.threads.max(1) as usize, p.queues.max(1) as usize) } else { (p.workers(), 1) };
     let stop = Arc::new(AtomicBool::new(false));
-    let block = p.block as u64;
-    let region = (size / workers as u64) & !(block - 1);
     let start = Instant::now();
     let handles: Vec<_> = (0..workers)
         .map(|w| {
             let stop = Arc::clone(&stop);
             let path = path.to_path_buf();
-            std::thread::spawn(move || -> io::Result<(u64, Duration)> {
-                let f = open(&path, write, false)?;
-                let mut buf = Aligned::new(p.block, 0xA5A5 ^ w as u64);
-                let (mut ops, mut busy) = (0u64, Duration::ZERO);
-                let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (w as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                let blocks = size / block;
-                let mut seq = 0u64;
-                let mut mix = 0xD6E8_FEB8_6659_FD93u64 ^ (w as u64 + 7).wrapping_mul(0x94D0_49BB_1331_11EB);
-                while !stop.load(Ordering::Relaxed) {
-                    let off = match p.pattern {
-                        Pattern::Sequential => {
-                            let o = w as u64 * region + seq;
-                            seq = if seq + 2 * block > region.max(block) { 0 } else { seq + block };
-                            o
-                        }
-                        Pattern::Random => {
-                            rng ^= rng << 13;
-                            rng ^= rng >> 7;
-                            rng ^= rng << 17;
-                            (rng % blocks) * block
-                        }
-                    };
-                    let this_write = match mode {
-                        Mode::Read => false,
-                        Mode::Write => true,
-                        // Independent stream from the offset generator, so the mix ratio is not tied to positions.
-                        Mode::Mix(pct) => {
-                            mix ^= mix << 13;
-                            mix ^= mix >> 7;
-                            mix ^= mix << 17;
-                            (mix % 100) as u8 >= pct
-                        }
-                    };
-                    let t = Instant::now();
-                    let n = if this_write { write_at(&f, buf.get(), off)? } else { read_at(&f, buf.get(), off)? };
-                    busy += t.elapsed();
-                    if n == 0 {
-                        break;
-                    }
-                    ops += 1;
-                }
-                Ok((ops, busy))
-            })
+            let g = Gen::new(p, w, size, workers, mode);
+            std::thread::spawn(move || worker(&path, p, depth, g, 0xA5A5 ^ (w as u64) << 16, write, &stop))
         })
         .collect();
     std::thread::sleep(duration);

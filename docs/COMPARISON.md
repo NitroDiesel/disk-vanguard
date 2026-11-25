@@ -52,23 +52,34 @@ page shows where it already does that, and where those mature tools are still ah
 
 ## Measured: volume benchmark
 
-Samsung 970 EVO Plus, `dvg benchfs`, 256 MiB test file, 5 s per profile:
+This compares Disk Vanguard against CrystalDiskMark's own engine. CrystalDiskMark runs Microsoft DiskSpd with
+`-b<size>K -o<Q> -t<T> -W0 -S -w0|100 [-r] -ag`, using random write buffers. Here DiskSpd 2.2 was run with exactly
+those arguments, on a 1 GiB file pre-filled with random data (as CrystalDiskMark prepares it), 5 s per test. The other
+column is `dvg benchfs` with the same file size and duration. The drive is a WD PC SN530 512 GB, on the same volume.
 
-| Profile | Read MB/s | Write MB/s |
-|---|---|---|
-| SEQ1M Q8T1 | 2462 | 1626 |
-| SEQ1M Q1T1 | 1847 | 1681 |
-| RND4K Q32T1 | 839 | 1302 |
-| RND4K Q1T1 | 39.8 | 89.0 |
+| Profile | Disk Vanguard read | DiskSpd read | Disk Vanguard write | DiskSpd write |
+|---|---|---|---|---|
+| SEQ1M Q8T1 | 2475 | 2486 | 1806 | 1724 |
+| SEQ1M Q1T1 | 1942 | 1925 | 1779 | 1640 |
+| RND4K Q32T1 | 420 | 370 | 294 | 261 |
+| RND4K Q1T1 | 43.2 | 40.0 | 106.7 | 101.9 |
+
+All values are MB/s. Every profile agrees within about 0–13 %; a second round agreed just as closely on reads.
+
+Running this comparison found a real bug, now fixed. `benchfs` used to run "Q32T1" as 32 threads with one request
+each. That reported about 2.4 times what CrystalDiskMark shows for RND4K Q32T1, because it drops the submission cost
+of a single thread. On Windows, each thread now keeps Q overlapped requests in flight through an I/O completion port,
+as DiskSpd does. On Linux the Q×T-threads model remains, so its Q32T1 numbers read high in the same way.
 
 ## Where the others are still better
 
 - **CrystalDiskInfo** has years of field testing across thousands of drive and bridge combinations. Disk Vanguard
   implements the same legacy bridge, CSMI and RST NVMe protocols, but they have only been checked against reference layouts, not
   real bridges or RST systems.
-- **CrystalDiskMark** has a long track record, and its scores are the reference people quote. Disk Vanguard now
-  covers its presets, custom profiles, mixed test and repeated runs, but its numbers have been compared on one machine
-  only.
+- **CrystalDiskMark** has a long track record, and its scores are the reference people quote. Disk Vanguard covers
+  its presets, custom profiles, mixed test and repeated runs. On Windows, side by side with CrystalDiskMark's own
+  engine and arguments, its results agree within about 0–13 % (above), but that was measured on one machine only. On
+  Linux, queue depth is still emulated with threads.
 - **GSmartControl**, through smartmontools, runs on more operating systems. Disk Vanguard reads the same drive
   database natively when smartmontools is installed: per-model names, families, power-on units, firmware warnings and
   the common raw-value formats. Without it, hard disks get generic names and the built-in vendor decoders. A few rare

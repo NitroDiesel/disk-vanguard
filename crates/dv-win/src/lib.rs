@@ -29,6 +29,7 @@ pub mod id;
 pub mod nvme;
 pub mod probe;
 pub mod csmi;
+pub mod queued;
 pub mod raw;
 pub mod rawwrite;
 pub mod volumes;
