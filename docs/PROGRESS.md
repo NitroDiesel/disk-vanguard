@@ -102,6 +102,21 @@ The Overview page:
 
 ## Log
 
+- **2026-11-26, last:** Closing the remaining software gaps against the reference tools:
+  - **Owner adjustments** (`dv_core::adjust`): offset a counter the owner already knows about, or leave an
+    attribute out of the health score. Stored per drive in `adjustments.txt` in the data folder and applied by the
+    app, `dvg` and the monitor alike (`dv_report::assess_adjusted`). Controls under the selected attribute on the
+    S.M.A.R.T. page; adjusted rows say so in the table.
+  - **Performance page:** the performance score and its parts, lifetime traffic, average writes per power-on day, and
+    daily written / read charts from the history.
+  - **Alerts page:** webhook and command settings, a test button, and a log of past changes for the worse. The app's
+    monitor sends alerts on the same rules as `dvg watch` (`dv_report::notify`, moved from the CLI).
+  - **Bug fixed:** on Windows the webhook path to curl lacked a backslash (`System32curl.exe`), so every webhook alert
+    failed. A test now posts to a listener on 127.0.0.1 and checks the body.
+  - **Memory:** frames are drawn and shown in 64-row bands through GDI on Windows (`dv_win::present`), and the font
+    atlas is kept as alpha only. Private memory 10.9 → 6.2 MB, equal to CrystalDiskInfo alone; working set 20.3 MB,
+    below CrystalDiskInfo's 24.3 MB. A test checks that banded drawing matches a whole frame pixel for pixel.
+
 - **2026-11-26, latest:** The remaining pages from the owner's reference screenshots:
   - **Monitoring while open.** The desktop app reads the drives again every 5 minutes (`refresh_minutes` in the
     settings file) and writes a history sample per drive, at most every 4 minutes, to the same files `dvg watch` uses.

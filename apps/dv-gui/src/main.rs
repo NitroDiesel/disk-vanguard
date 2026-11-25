@@ -20,6 +20,8 @@ pub enum Tab {
     Temperature,
     Smart,
     Info,
+    Performance,
+    Alerts,
     Tests,
     History,
 }
@@ -31,6 +33,8 @@ impl Tab {
             "temperature" => Tab::Temperature,
             "smart" => Tab::Smart,
             "info" | "information" => Tab::Info,
+            "performance" => Tab::Performance,
+            "alerts" => Tab::Alerts,
             "tests" => Tab::Tests,
             "history" => Tab::History,
             _ => return None,
@@ -82,6 +86,10 @@ pub struct App {
     pub temp_chart: u8,
     /// Volume shown instead of the disk pages, after a click on its card.
     pub volume_sel: Option<usize>,
+    /// Alert delivery (saved in the settings file): on/off, webhook URL, command.
+    pub alerts: AlertConfig,
+    /// Outcome of the last test alert.
+    pub alert_msg: Arc<Mutex<Option<String>>>,
     /// How often the drives are read again while the app is open (`refresh_minutes` in the settings file).
     refresh_every: std::time::Duration,
     last_scan: Option<Instant>,
@@ -215,6 +223,8 @@ impl App {
             smart_sel: None,
             temp_chart: 0,
             volume_sel: None,
+            alerts: AlertConfig::load(),
+            alert_msg: Arc::new(Mutex::new(None)),
             refresh_every: std::time::Duration::from_secs(60 * load_setting("refresh_minutes").and_then(|m| m.parse::<u64>().ok()).unwrap_or(5).clamp(1, 1440)),
             last_scan: None,
             last_scan_text: String::new(),
@@ -257,6 +267,7 @@ impl App {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         let remotes = self.remotes.clone();
+        let alerts = self.alerts.clone();
         std::thread::spawn(move || {
             let mut drives = dv_detect::detect_all();
             let mut errors = Vec::new();
@@ -266,7 +277,7 @@ impl App {
                     Err(e) => errors.push(format!("{}: {e}", h.target)),
                 }
             }
-            record_history(&drives);
+            record_history(&drives, &alerts);
             let _ = tx.send((drives, errors, dv_detect::volumes()));
             ctx.request_repaint();
         });
@@ -293,8 +304,52 @@ impl App {
 /// same files; the gap keeps the two from crowding the ring.
 const HISTORY_GAP_S: u64 = 240;
 
-/// Appends one history sample per drive, so the charts fill while the app is open.
-fn record_history(drives: &[dv_detect::Detected]) {
+/// Where alerts go when a drive gets worse.
+#[derive(Clone, Debug, Default)]
+pub struct AlertConfig {
+    pub enabled: bool,
+    pub webhook: String,
+    pub command: String,
+}
+
+impl AlertConfig {
+    fn load() -> Self {
+        Self {
+            enabled: load_setting("alerts").as_deref() == Some("on"),
+            webhook: load_setting("alert_webhook").unwrap_or_default(),
+            command: load_setting("alert_command").unwrap_or_default(),
+        }
+    }
+
+    pub fn save(&self) {
+        save_setting("alerts", if self.enabled { "on" } else { "off" });
+        save_setting("alert_webhook", self.webhook.trim());
+        save_setting("alert_command", self.command.trim());
+    }
+
+    /// Sends `events` for drive `d` to every configured destination. Returns the problems, if any.
+    pub fn send(&self, d: &dv_detect::Detected, health: Option<u8>, events: &[String]) -> Vec<String> {
+        let mut errors = Vec::new();
+        let id = &d.drive.identity;
+        if !self.webhook.trim().is_empty() {
+            let json = dv_report::notify::payload(&id.model, &id.serial, d.index, health, d.drive.temperature_c, events);
+            let plain = format!("Drive {} {}: {}", d.index, id.model, events.join("; "));
+            if let Err(e) = dv_report::notify::webhook(self.webhook.trim(), &plain, &json) {
+                errors.push(format!("webhook: {e}"));
+            }
+        }
+        if !self.command.trim().is_empty()
+            && let Err(e) = dv_report::notify::run_command(self.command.trim(), d.index, &id.model, &id.serial, events)
+        {
+            errors.push(format!("command: {e}"));
+        }
+        errors
+    }
+}
+
+/// Appends one history sample per drive, so the charts fill while the app is open, and sends alerts for drives that
+/// got worse since their previous sample.
+fn record_history(drives: &[dv_detect::Detected], alerts: &AlertConfig) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if std::fs::create_dir_all(dv_report::data_dir()).is_err() {
         return;
@@ -308,8 +363,20 @@ fn record_history(drives: &[dv_detect::Detected]) {
         if ring.last().ok().flatten().is_some_and(|l| now.saturating_sub(l.time_s) < HISTORY_GAP_S) {
             continue;
         }
-        let r = dv_core::assess(&d.drive, &dv_core::HealthParams::default());
-        let _ = ring.append(dv_report::history_record(d, &r, now)).and_then(|_| ring.sync());
+        let r = dv_report::assess_adjusted(d);
+        let prev = ring.last().ok().flatten();
+        let cur = dv_report::history_record(d, &r, now);
+        let _ = ring.append(cur).and_then(|_| ring.sync());
+        if alerts.enabled
+            && let Some(p) = prev
+        {
+            let events = dv_report::notify::changes(&p, &cur, dv_core::evaluate_temperature(&d.drive).state);
+            if !events.is_empty() {
+                for e in alerts.send(d, r.health, &events) {
+                    eprintln!("alert: {e}");
+                }
+            }
+        }
     }
 }
 

@@ -11,6 +11,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod adjust;
 pub mod attr;
 mod vendor_names;
 pub mod health;
@@ -23,6 +24,7 @@ pub mod temp;
 
 mod fmath;
 
+pub use adjust::Adjustment;
 pub use attr::{Family, NameOverride, attribute_name, attribute_name_for, generic_name, ssd_family};
 pub use health::{HealthParams, HealthReport, Indicator, Reason, Status, assess};
 pub use life::{LifetimeEstimate, LifetimeInput, LifetimeParams, Sample, ThermalPolicy, estimate as estimate_lifetime};

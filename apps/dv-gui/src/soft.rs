@@ -1,12 +1,14 @@
-//! Software rendering. egui's triangles are rasterized on the CPU and shown through `softbuffer` (GDI on Windows,
-//! shared memory on X11 and Wayland). No GPU driver is loaded into the process: an OpenGL or Direct3D driver commits
-//! tens to hundreds of megabytes per process, which is most of what an egui window would otherwise cost.
+//! Software rendering. egui's triangles are rasterized on the CPU. On Windows each frame is drawn and shown in
+//! horizontal bands through GDI (`dv_win::present`), so there is no full-window back buffer; elsewhere it goes through
+//! `softbuffer` (shared memory on X11 and Wayland). No GPU driver is loaded into the process: an OpenGL or Direct3D
+//! driver commits tens to hundreds of megabytes per process, which is most of what an egui window would otherwise cost.
 //!
 //! The UI only repaints on input, on a timer it asks for, or when a worker thread wakes it, so the CPU cost is a few
 //! milliseconds per changed frame and nothing while idle.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,19 +26,55 @@ use winit::window::{Window, WindowId};
 // Rasterizer
 // ---------------------------------------------------------------------------------------------------------------
 
-/// A texture in premultiplied sRGBA, as egui supplies it.
+/// Texture pixels in premultiplied sRGBA, as egui supplies them. Textures whose every texel is premultiplied white
+/// (the font atlas: coverage only) keep one byte per texel instead of four.
+enum Texels {
+    Rgba(Vec<[u8; 4]>),
+    White(Vec<u8>),
+}
+
 struct Texture {
     w: usize,
     h: usize,
-    px: Vec<[u8; 4]>,
+    px: Texels,
     linear: bool,
 }
 
+fn is_white(c: Color32) -> bool {
+    let [r, g, b, a] = c.to_array();
+    r == a && g == a && b == a
+}
+
 impl Texture {
+    fn new(img: &ColorImage, linear: bool) -> Self {
+        let [w, h] = img.size;
+        let px = if img.pixels.iter().all(|c| is_white(*c)) {
+            Texels::White(img.pixels.iter().map(|c| c.a()).collect())
+        } else {
+            Texels::Rgba(img.pixels.iter().map(|c| c.to_array()).collect())
+        };
+        Self { w, h, px, linear }
+    }
+
+    fn set(&mut self, i: usize, c: Color32) {
+        if let Texels::White(a) = &self.px
+            && !is_white(c)
+        {
+            self.px = Texels::Rgba(a.iter().map(|v| [*v; 4]).collect());
+        }
+        match &mut self.px {
+            Texels::White(a) => a[i] = c.a(),
+            Texels::Rgba(p) => p[i] = c.to_array(),
+        }
+    }
+
     fn texel(&self, x: isize, y: isize) -> [f32; 4] {
         let x = x.clamp(0, self.w as isize - 1) as usize;
         let y = y.clamp(0, self.h as isize - 1) as usize;
-        self.px[y * self.w + x].map(f32::from)
+        match &self.px {
+            Texels::White(a) => [f32::from(a[y * self.w + x]); 4],
+            Texels::Rgba(p) => p[y * self.w + x].map(f32::from),
+        }
     }
 
     /// Samples at normalized coordinates, with clamp-to-edge addressing.
@@ -76,14 +114,14 @@ impl Raster {
             let linear = d.options.magnification == TextureFilter::Linear;
             match d.pos {
                 None => {
-                    let px = img.pixels.iter().map(|c| c.to_array()).collect();
-                    self.textures.insert(*id, Texture { w, h, px, linear });
+                    self.textures.insert(*id, Texture::new(img, linear));
                 }
                 Some([x0, y0]) => {
                     let Some(t) = self.textures.get_mut(id) else { continue };
                     for y in 0..h.min(t.h.saturating_sub(y0)) {
                         for x in 0..w.min(t.w.saturating_sub(x0)) {
-                            t.px[(y0 + y) * t.w + x0 + x] = img.pixels[y * w + x].to_array();
+                            let i = (y0 + y) * t.w + x0 + x;
+                            t.set(i, img.pixels[y * w + x]);
                         }
                     }
                 }
@@ -97,18 +135,19 @@ impl Raster {
         }
     }
 
-    /// Clears `px` (`w` × `h` physical pixels, 0RGB) to `clear` and draws every primitive into it.
-    pub fn paint(&self, px: &mut [u32], w: usize, h: usize, pixels_per_point: f32, prims: &[ClippedPrimitive], clear: Color32) {
-        let px = &mut px[..w * h];
+    /// Clears `px` to `clear` and draws every primitive into it. `px` holds frame rows `rows` (0RGB, `w` pixels each),
+    /// so a frame can be drawn whole or one band at a time.
+    pub fn paint(&self, px: &mut [u32], w: usize, rows: Range<usize>, pixels_per_point: f32, prims: &[ClippedPrimitive], clear: Color32) {
+        let px = &mut px[..w * rows.len()];
         px.fill(pack(clear.to_array().map(f32::from)));
         for p in prims {
             let Primitive::Mesh(mesh) = &p.primitive else { continue };
             let c = p.clip_rect;
             let clip = [
                 ((c.min.x * pixels_per_point).round().max(0.0) as usize).min(w),
-                ((c.min.y * pixels_per_point).round().max(0.0) as usize).min(h),
+                ((c.min.y * pixels_per_point).round().max(0.0) as usize).clamp(rows.start, rows.end),
                 ((c.max.x * pixels_per_point).round().max(0.0) as usize).min(w),
-                ((c.max.y * pixels_per_point).round().max(0.0) as usize).min(h),
+                ((c.max.y * pixels_per_point).round().max(0.0) as usize).clamp(rows.start, rows.end),
             ];
             if clip[0] >= clip[2] || clip[1] >= clip[3] {
                 continue;
@@ -117,7 +156,7 @@ impl Raster {
             for t in mesh.indices.as_chunks::<3>().0 {
                 let v = [t[0], t[1], t[2]].map(|i| mesh.vertices.get(i as usize));
                 if let [Some(a), Some(b), Some(c)] = v {
-                    triangle(px, w, clip, pixels_per_point, [a, b, c], tex);
+                    triangle(px, w, rows.start, clip, pixels_per_point, [a, b, c], tex);
                 }
             }
         }
@@ -147,7 +186,8 @@ fn owns_edge(a: [f32; 2], b: [f32; 2]) -> bool {
     dy > 0.0 || (dy == 0.0 && dx < 0.0)
 }
 
-fn triangle(px: &mut [u32], w: usize, clip: [usize; 4], ppp: f32, v: [&Vertex; 3], tex: &Texture) {
+/// Draws one triangle. `px` starts at frame row `y_base`; `clip` is in frame pixels and lies inside `px`.
+fn triangle(px: &mut [u32], w: usize, y_base: usize, clip: [usize; 4], ppp: f32, v: [&Vertex; 3], tex: &Texture) {
     let mut v = v;
     let mut p = v.map(|v| [v.pos.x * ppp, v.pos.y * ppp]);
     let mut area = edge(p[0], p[1], p[2]);
@@ -185,7 +225,8 @@ fn triangle(px: &mut [u32], w: usize, clip: [usize; 4], ppp: f32, v: [&Vertex; 3
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         let Some((l, r)) = row_span(&p, py, x0, x1, |x| inside([x as f32 + 0.5, py]).is_some()) else { continue };
-        let row = &mut px[y * w + l..=y * w + r];
+        let o = (y - y_base) * w;
+        let row = &mut px[o + l..=o + r];
         match flat_int {
             Some([sr, sg, sb, 255]) => row.fill((sr << 16) | (sg << 8) | sb),
             Some(s) => row.iter_mut().for_each(|d| *d = blend_int(*d, s)),
@@ -282,11 +323,15 @@ impl From<egui_winit::accesskit_winit::Event> for UserEvent {
     }
 }
 
+#[cfg(not(windows))]
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
 struct Win {
     window: Rc<Window>,
+    #[cfg(not(windows))]
     surface: Surface,
+    #[cfg(windows)]
+    hwnd: isize,
     state: egui_winit::State,
     info: egui::ViewportInfo,
     raster: Raster,
@@ -335,13 +380,34 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             }
         }
         let window = Rc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
-        let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
-        let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+        #[cfg(not(windows))]
+        let surface = {
+            let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+            softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?
+        };
+        #[cfg(windows)]
+        let hwnd = {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
+                RawWindowHandle::Win32(h) => h.hwnd.get(),
+                _ => return Err("not a Win32 window".into()),
+            }
+        };
         let mut state = egui_winit::State::new(self.ctx.clone(), ViewportId::ROOT, event_loop, Some(window.scale_factor() as f32), window.theme(), Some(8192));
         state.init_accesskit(event_loop, &window, self.proxy.clone());
         let mut info = egui::ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, &self.ctx, &window, true);
-        Ok(Win { window, surface, state, info, raster: Raster::default(), shown: false })
+        Ok(Win {
+            window,
+            #[cfg(not(windows))]
+            surface,
+            #[cfg(windows)]
+            hwnd,
+            state,
+            info,
+            raster: Raster::default(),
+            shown: false,
+        })
     }
 
     /// Runs one UI frame and paints it. Returns false when the app asked to close.
@@ -376,21 +442,15 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
             let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
             let clear = self.ctx.global_style().visuals.panel_fill;
-            let (pw, ph) = (w.get() as usize, h.get() as usize);
-            let raster = &win.raster;
-            let presented = win.surface.resize(w, h).map_err(|e| e.to_string()).and_then(|()| {
-                let mut buf = win.surface.buffer_mut().map_err(|e| e.to_string())?;
-                raster.paint(&mut buf, pw, ph, out.pixels_per_point, &prims, clear);
-                if !shots.is_empty() {
-                    let img = Arc::new(image(&buf, pw, ph));
+            match win.present(w, h, out.pixels_per_point, &prims, clear, !shots.is_empty()) {
+                Ok(Some(img)) => {
+                    let img = Arc::new(img);
                     for cb in shots.drain(..) {
                         cb.complete(Arc::clone(&img));
                     }
                 }
-                buf.present().map_err(|e| e.to_string())
-            });
-            if let Err(e) = presented {
-                eprintln!("paint: {e}");
+                Ok(None) => {}
+                Err(e) => eprintln!("paint: {e}"),
             }
         }
         win.raster.free_textures(&out.textures_delta);
@@ -407,6 +467,41 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
         }
         !closing
+    }
+}
+
+impl Win {
+    /// Draws a frame of `w` × `h` pixels and shows it. Returns it as an image when `keep` is set (screenshots).
+    /// Windows: drawn and copied to the window 64 rows at a time, so only one band is ever held in memory.
+    #[cfg(windows)]
+    fn present(&mut self, w: NonZeroU32, h: NonZeroU32, ppp: f32, prims: &[ClippedPrimitive], clear: Color32, keep: bool) -> Result<Option<ColorImage>, String> {
+        const BAND: usize = 64;
+        let (w, h) = (w.get() as usize, h.get() as usize);
+        let dc = dv_win::present::WindowDc::new(self.hwnd).map_err(|e| e.to_string())?;
+        let mut band = vec![0u32; w * BAND.min(h)];
+        let mut all = keep.then(|| Vec::with_capacity(w * h));
+        for y in (0..h).step_by(BAND) {
+            let rows = y..(y + BAND).min(h);
+            let n = rows.len();
+            self.raster.paint(&mut band, w, rows, ppp, prims, clear);
+            dc.band(y as i32, w as u32, n as u32, &band[..w * n]).map_err(|e| e.to_string())?;
+            if let Some(a) = all.as_mut() {
+                a.extend_from_slice(&band[..w * n]);
+            }
+        }
+        Ok(all.map(|a| image(&a, w, h)))
+    }
+
+    /// Draws a frame into the softbuffer surface and shows it. Returns it as an image when `keep` is set.
+    #[cfg(not(windows))]
+    fn present(&mut self, w: NonZeroU32, h: NonZeroU32, ppp: f32, prims: &[ClippedPrimitive], clear: Color32, keep: bool) -> Result<Option<ColorImage>, String> {
+        self.surface.resize(w, h).map_err(|e| e.to_string())?;
+        let (pw, ph) = (w.get() as usize, h.get() as usize);
+        let mut buf = self.surface.buffer_mut().map_err(|e| e.to_string())?;
+        self.raster.paint(&mut buf, pw, 0..ph, ppp, prims, clear);
+        let img = keep.then(|| image(&buf, pw, ph));
+        buf.present().map_err(|e| e.to_string())?;
+        Ok(img)
     }
 }
 
@@ -504,7 +599,7 @@ mod tests {
     use egui::{pos2, Rect};
 
     fn white_texture(r: &mut Raster) {
-        r.textures.insert(TextureId::default(), Texture { w: 1, h: 1, px: vec![[255; 4]], linear: true });
+        r.textures.insert(TextureId::default(), Texture { w: 1, h: 1, px: Texels::Rgba(vec![[255; 4]]), linear: true });
     }
 
     fn quad(rect: Rect, color: Color32) -> ClippedPrimitive {
@@ -518,7 +613,7 @@ mod tests {
         let mut r = Raster::default();
         white_texture(&mut r);
         let mut px = vec![0u32; 64];
-        r.paint(&mut px, 8, 8, 1.0, &[quad(Rect::from_min_max(pos2(2.0, 2.0), pos2(6.0, 5.0)), Color32::RED)], Color32::BLACK);
+        r.paint(&mut px, 8, 0..8, 1.0, &[quad(Rect::from_min_max(pos2(2.0, 2.0), pos2(6.0, 5.0)), Color32::RED)], Color32::BLACK);
         assert_eq!(px.iter().filter(|p| **p == 0xFF0000).count(), 4 * 3);
         assert_eq!(px[2 * 8 + 2], 0xFF0000);
         assert_eq!(px[5 * 8 + 6], 0);
@@ -533,7 +628,7 @@ mod tests {
         white_texture(&mut r);
         let half = Color32::from_rgba_premultiplied(128, 0, 0, 128);
         let mut px = vec![0u32; 100];
-        r.paint(&mut px, 10, 10, 1.0, &[quad(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), half)], Color32::BLACK);
+        r.paint(&mut px, 10, 0..10, 1.0, &[quad(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), half)], Color32::BLACK);
         assert!(px.iter().all(|p| *p == px[0]), "seam on the diagonal");
         assert_eq!(px[0], 0x800000);
     }
@@ -545,9 +640,37 @@ mod tests {
         let mut p = quad(Rect::from_min_max(pos2(0.0, 0.0), pos2(4.0, 4.0)), Color32::WHITE);
         p.clip_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(2.0, 4.0));
         let mut px = vec![0u32; 64];
-        r.paint(&mut px, 8, 8, 2.0, &[p], Color32::BLACK);
+        r.paint(&mut px, 8, 0..8, 2.0, &[p], Color32::BLACK);
         let lit = px.iter().filter(|p| **p == 0xFFFFFF).count();
         assert_eq!(lit, 4 * 8, "2 points wide at 2 px per point, 4 points tall");
+    }
+
+    #[test]
+    fn bands_match_a_whole_frame() {
+        let mut r = Raster::default();
+        white_texture(&mut r);
+        let half = Color32::from_rgba_premultiplied(0, 100, 0, 128);
+        let mut tri = Mesh::default();
+        tri.colored_vertex(pos2(1.3, 2.7), Color32::RED);
+        tri.colored_vertex(pos2(30.2, 9.1), Color32::BLUE);
+        tri.colored_vertex(pos2(12.6, 37.9), Color32::GREEN);
+        tri.add_triangle(0, 1, 2);
+        let prims = [
+            quad(Rect::from_min_max(pos2(0.0, 0.0), pos2(40.0, 40.0)), Color32::WHITE),
+            ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(tri) },
+            quad(Rect::from_min_max(pos2(5.5, 3.25), pos2(33.0, 29.75)), half),
+        ];
+        let mut whole = vec![0u32; 40 * 40];
+        r.paint(&mut whole, 40, 0..40, 1.0, &prims, Color32::BLACK);
+        let mut banded = Vec::new();
+        let mut band = vec![0u32; 40 * 7];
+        for y in (0..40).step_by(7) {
+            let rows = y..(y + 7).min(40);
+            let n = rows.len();
+            r.paint(&mut band, 40, rows, 1.0, &prims, Color32::BLACK);
+            banded.extend_from_slice(&band[..40 * n]);
+        }
+        assert_eq!(banded, whole);
     }
 
     #[test]
@@ -561,8 +684,8 @@ mod tests {
         r.set_textures(&d);
         d.clear();
         let t = &r.textures[&TextureId::Managed(1)];
-        assert_eq!(t.px[5], [255; 4]);
-        assert_eq!(t.px[0], [0, 0, 0, 255]);
+        assert_eq!(t.texel(1, 1), [255.0; 4]);
+        assert_eq!(t.texel(0, 0), [0.0, 0.0, 0.0, 255.0]);
         let mut free = TexturesDelta::default();
         free.free.insert(TextureId::Managed(1));
         r.free_textures(&free);

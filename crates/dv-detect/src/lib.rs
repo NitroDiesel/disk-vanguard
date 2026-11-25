@@ -41,7 +41,7 @@ pub fn os_trim_enabled() -> Option<bool> {
 }
 
 /// Where `systemctl enable fstrim.timer` (or a distribution preset) leaves its link.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 const LINUX_FSTRIM_TIMER_LINKS: [&str; 3] = [
     "/etc/systemd/system/timers.target.wants/fstrim.timer",
     "/usr/lib/systemd/system/timers.target.wants/fstrim.timer",

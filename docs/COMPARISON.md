@@ -21,6 +21,7 @@ page shows where it already does that, and where those mature tools are still ah
 | NVMe members of Intel RST / VROC volumes | ◐ native (`IntelNvm` pass-through), not yet run on an RST system | ✅ | — | — |
 | NAS disks (Synology, QNAP, TrueNAS, Unraid, OMV) | ✅ over SSH, read-only, with history and alerts | — | — | — |
 | Explainable health score (each deduction shown) | ✅ | — Good/Caution/Bad | — | — |
+| Owner adjustments (offset a known counter, leave an attribute out of health) | ✅ ATA attributes and NVMe media errors, shared by the app, `dvg` and the monitor | — | — | — |
 | Temperature limits from the drive (WCTEMP/CCTEMP) | ✅ | ◐ | — | — |
 | Self-tests (short / extended / abort, results log) | ✅ behind serial confirmation | — | — | ✅ |
 | Surface scan (latency map, unreadable LBAs) | ✅ read-only | — | — | — |
@@ -30,7 +31,8 @@ page shows where it already does that, and where those mature tools are still ah
 | Mixed read/write test, best-of-N runs | ✅ R70/W30 (any ratio in the CLI), 1–9 runs | — | ✅ | — |
 | Benchmark a network share | ✅ | — | ✅ | — |
 | History and lifetime estimate | ✅ ring file, trend fit | ◐ graphs | — | — |
-| Alerts | ✅ webhook (Slack/Discord/Teams/ntfy) and custom command | ✅ mail, sound, event log | — | — |
+| Alerts | ✅ webhook (Slack/Discord/Teams/ntfy) and custom command, from the desktop app or the background monitor, with a log of past changes per disk | ✅ mail, sound, event log | — | — |
+| Daily data written / read charts | ✅ NVMe | — | — | — |
 | Boot-time background monitor | ✅ scheduled task / systemd | ✅ resident tray | — | — |
 | Reports | ✅ HTML / JSON / Markdown, serial redaction | ◐ text copy | ◐ text copy | ◐ text output |
 | Scriptable CLI with JSON | ✅ `dvg` | — | — | ◐ smartctl itself |
@@ -58,16 +60,24 @@ installing. Values are averages for the whole process tree.
 
 | Program | Private memory | Working set |
 |---|---|---|
-| Disk Vanguard (monitor, S.M.A.R.T., benchmark, tests and repair in one window) | 10.9 MB | 25.6 MB |
-| CrystalDiskInfo 9.9.5 | 6.2 MB | 24.2 MB |
+| Disk Vanguard (monitor, S.M.A.R.T., benchmark, tests and repair in one window) | 6.2 MB | 20.3 MB |
+| CrystalDiskInfo 9.9.5 | 6.1 MB | 24.3 MB |
 | CrystalDiskMark 9.0.3 | 4.3 MB | 18.5 MB |
-| CrystalDiskInfo and CrystalDiskMark together | 10.5 MB | 42.7 MB |
-| GSmartControl 2.0.2 | 18.6 MB | 63.7 MB |
+| CrystalDiskInfo and CrystalDiskMark together | 10.4 MB | 42.8 MB |
+| GSmartControl 2.0.2 | 18.3 MB | 63.3 MB |
 
-Disk Vanguard draws its window on the CPU (`apps/dv-gui/src/soft.rs`) and loads no GPU driver. Before that change it
-used OpenGL through eframe and took 88 MB private memory: an empty eframe window alone measured 65–122 MB with
-OpenGL and 337–385 MB with wgpu, almost all of it the graphics driver. A frame takes 11–14 ms to draw at 1280×800,
-and nothing is drawn while the window is idle.
+Disk Vanguard does the work of the first two together in about 60 % of their combined private memory and half their
+combined working set, and in a third of GSmartControl's. Its private memory equals CrystalDiskInfo's alone.
+
+How it got there:
+- The window is drawn on the CPU (`apps/dv-gui/src/soft.rs`), so no GPU driver is loaded. With OpenGL through eframe
+  the app took 88 MB private memory; an empty eframe window alone measured 65–122 MB with OpenGL and 337–385 MB with
+  wgpu, almost all of it the graphics driver.
+- On Windows each frame is drawn and copied to the window 64 rows at a time (`dv_win::present`), so there is no
+  full-window back buffer (4 MB at 1280×800).
+- The font atlas, which holds coverage only, is kept at one byte per texel.
+
+A frame takes 13–15 ms to draw and show at 1280×800, and nothing is drawn while the window is idle.
 
 ## Measured: volume benchmark
 

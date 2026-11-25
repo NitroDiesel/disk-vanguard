@@ -788,6 +788,7 @@ dependencies = [
  "dv-report",
  "dv-safety",
  "dv-tests",
+ "dv-win",
  "egui",
  "egui-winit",
  "egui_extras",

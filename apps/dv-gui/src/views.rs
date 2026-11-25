@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dv_core::{assess, evaluate_temperature, generic_name, HealthParams, HealthReport, Indicator, SmartSource, Status, TempState};
+use dv_core::{evaluate_temperature, generic_name, HealthReport, Indicator, SmartSource, Status, TempState};
 use dv_detect::Detected;
 use egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense, Stroke, Ui};
 
@@ -20,7 +20,7 @@ use crate::{App, Tab, TestState, MAP_CELLS};
 // ------------------------------------------------------------------------------------------------ formatting
 
 fn health(d: &Detected) -> HealthReport {
-    assess(&d.drive, &HealthParams::default())
+    dv_report::assess_adjusted(d)
 }
 
 fn size(bytes: u64) -> String {
@@ -478,7 +478,16 @@ fn nas_hosts(ui: &mut Ui, remotes: &mut Vec<crate::RemoteHost>, errors: &[String
 
 // ------------------------------------------------------------------------------------------------ right side
 
-const TABS: [(Tab, &str); 6] = [(Tab::Overview, "Overview"), (Tab::Temperature, "Temperature"), (Tab::Smart, "S.M.A.R.T."), (Tab::Info, "Information"), (Tab::Tests, "Diagnostics"), (Tab::History, "History")];
+const TABS: [(Tab, &str); 8] = [
+    (Tab::Overview, "Overview"),
+    (Tab::Temperature, "Temperature"),
+    (Tab::Smart, "S.M.A.R.T."),
+    (Tab::Info, "Information"),
+    (Tab::Performance, "Performance"),
+    (Tab::Alerts, "Alerts"),
+    (Tab::Tests, "Diagnostics"),
+    (Tab::History, "History"),
+];
 
 fn tab_icon(tab: Tab) -> &'static str {
     match tab {
@@ -486,6 +495,8 @@ fn tab_icon(tab: Tab) -> &'static str {
         Tab::Temperature => icon::THERMO,
         Tab::Smart => icon::LIST,
         Tab::Info => icon::INFO,
+        Tab::Performance => icon::BOLT,
+        Tab::Alerts => icon::WARNING,
         Tab::Tests => icon::SCAN,
         Tab::History => icon::HISTORY,
     }
@@ -523,6 +534,8 @@ pub fn main(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                 Tab::Temperature => temperature(app, ui, &d),
                 Tab::Smart => smart(app, ui, &d),
                 Tab::Info => information(app, ui, &d),
+                Tab::Performance => performance_page(app, ui, &d),
+                Tab::Alerts => alerts_page(app, ui, ctx, &d),
                 Tab::Tests => tests(app, ui, ctx, &d),
                 Tab::History => history(app, ui, &d),
             }
@@ -930,6 +943,7 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                     pt.text(c[i].left_center(), egui::Align2::LEFT_CENTER, *h, FontId::new(12.0, t::fam(t::MEDIUM)), p().text2);
                 }
             });
+            let adjusted = dv_report::adjustments_for(d);
             for (k, a) in s.iter().enumerate() {
                 let sel = app.smart_sel == Some(a.id);
                 let bad = a.failing_now();
@@ -952,7 +966,15 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                     txt(pt, c[2], &a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "—".into()), &mf, p().text);
                     txt(pt, c[3], &a.current.to_string(), &mf, p().text);
                     txt(pt, c[4], &a.worst.to_string(), &mf, p().text);
-                    let status = if bad { "FAILING" } else if a.prefailure() { "OK" } else { "OK (advisory)" };
+                    let adj = adjusted.iter().find(|x| x.key == u16::from(a.id));
+                    let status = match adj {
+                        Some(x) if !x.enabled => "Not counted".to_string(),
+                        Some(x) => format!("Offset −{}", grouped(x.offset)),
+                        None if bad => "FAILING".to_string(),
+                        None if a.prefailure() => "OK".to_string(),
+                        None => "OK (advisory)".to_string(),
+                    };
+                    let status = status.as_str();
                     txt(pt, c[5], status, &font, if bad { p().crit } else { p().text });
                     let hex: String = a.raw[..6].iter().rev().map(|b| format!("{b:02X}")).collect();
                     txt(pt, c[6], &hex, &FontId::new(12.0, t::fam(t::MONO_MEDIUM)), p().text);
@@ -980,6 +1002,8 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                             kv("Decoded", txt);
                         }
                     });
+                    ui.add_space(6.0);
+                    adjust_controls(app, ui, d, u16::from(a.id), a.raw48() & 0xFFFF_FFFF);
                 });
             } else {
                 ui.label(small("Select an attribute to see its details.", p().muted));
@@ -1036,6 +1060,10 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                     let top = nice_max(vals.iter().copied().fold(0.0, f32::max));
                     ui.label(t::medium(if unit.is_empty() { format!("{k}: history") } else { format!("{k}: history ({unit})") }, 12.5).color(p().text2));
                     egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 180.0, &vals, top, p().accent, &labels));
+                    if k == "Media and data integrity errors" {
+                        ui.add_space(6.0);
+                        adjust_controls(app, ui, d, dv_core::adjust::NVME_MEDIA_ERRORS, u64::try_from(h.media_errors).unwrap_or(u64::MAX));
+                    }
                 }
                 Some((k, _, None)) => {
                     ui.label(small(format!("{k} is not kept in the history file. The history keeps temperature, power-on hours, data read and written, and media errors."), p().muted));
@@ -1051,6 +1079,41 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
         SmartSource::None => {
             ui.label(RichText::new("No S.M.A.R.T. data. Run Disk Vanguard as Administrator or root.").color(p().warn));
         }
+    }
+}
+
+/// "Count in health" and offset controls for one attribute (`key`), whose counter currently reads `count`.
+/// Changes are saved at once and apply to the CLI and the background monitor too.
+fn adjust_controls(app: &mut App, ui: &mut Ui, d: &Detected, key: dv_core::adjust::Key, count: u64) {
+    let mut list = dv_report::adjustments_for(d);
+    let mut cur = list.iter().find(|x| x.key == key).copied().unwrap_or(dv_core::Adjustment { key, offset: 0, enabled: true });
+    let before = cur;
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut cur.enabled, "Count in health");
+        ui.add_space(16.0);
+        ui.label(RichText::new("Offset:").color(p().text2));
+        if ui.small_button("−").clicked() {
+            cur.offset = cur.offset.saturating_sub(1);
+        }
+        ui.label(t::mono(grouped(cur.offset), 12.5));
+        if ui.small_button("+").clicked() {
+            cur.offset = cur.offset.saturating_add(1);
+        }
+        if ui.small_button("Accept current value").on_hover_text("Treat the events counted so far as known; only new ones lower the health").clicked() {
+            cur.offset = count;
+        }
+        if cur.is_active() && ui.small_button("Reset").clicked() {
+            cur = dv_core::Adjustment { key, offset: 0, enabled: true };
+        }
+    });
+    ui.label(small("Offsets and exclusions change only the health score, never the values shown. They are saved for this drive and also used by dvg and the background monitor.", p().muted));
+    if cur != before {
+        list.retain(|x| x.key != key);
+        list.push(cur);
+        if let Err(e) = dv_report::set_adjustments(d, list) {
+            app.exported = Some(format!("Could not save the adjustment: {e}"));
+        }
+        app.history = None;
     }
 }
 
@@ -1380,6 +1443,156 @@ fn nvme_sections(app: &mut App, ui: &mut Ui, nv: &dv_core::NvmeIdentify) {
         }
         info_section(ui, "Namespace 1", &rows);
     }
+}
+
+// ------------------------------------------------------------------------------------------------ performance
+
+/// Per local day: (label, gigabytes read, gigabytes written), from the growth of the drive's lifetime counters between
+/// history samples. Days without a later sample are left out.
+fn daily_traffic(recs: &[dv_history::Record]) -> Vec<(String, f32, f32)> {
+    let mut days: Vec<(i64, u64, u64, u64, u64)> = Vec::new(); // day, first read, first written, last read, last written
+    for r in recs.iter().filter(|r| r.read_mb > 0 || r.written_mb > 0) {
+        let day = local_day(r.time_s);
+        match days.last_mut() {
+            Some(x) if x.0 == day => {
+                x.3 = r.read_mb;
+                x.4 = r.written_mb;
+            }
+            _ => days.push((day, r.read_mb, r.written_mb, r.read_mb, r.written_mb)),
+        }
+    }
+    // Each day runs from its first sample to the first sample of the next day (or its own last sample).
+    let mut out = Vec::new();
+    for i in 0..days.len() {
+        let (day, r0, w0, r1, w1) = days[i];
+        let (r_end, w_end) = days.get(i + 1).map_or((r1, w1), |n| (n.1, n.2));
+        if r_end == r0 && w_end == w0 && i + 1 == days.len() && r1 == r0 {
+            continue;
+        }
+        let (_, m, dd) = civil(day);
+        out.push((format!("{dd}/{m}"), r_end.saturating_sub(r0) as f32 / 1000.0, w_end.saturating_sub(w0) as f32 / 1000.0));
+    }
+    out
+}
+
+fn performance_page(app: &mut App, ui: &mut Ui, d: &Detected) {
+    let perf = dv_core::performance(&d.drive, &dv_core::PerfInputs { transfer_mode: None, native_sata: false, crc_events_31d: None });
+    score_row(ui, "Performance:", perf.map(|x| x.total).or(health(d).health.map(|_| 100)), "Performance falls with interface errors, slow transfer modes and seek degradation.");
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if let Some(x) = perf {
+        rows.extend([
+            ("Transfer mode", format!("{} %", x.transfer)),
+            ("Interface (CRC) errors", format!("{} %", x.crc)),
+            ("Seek performance", format!("{} %", x.seek)),
+        ]);
+    }
+    if let SmartSource::Nvme(h) = &d.drive.smart {
+        rows.extend([
+            ("Data read over the drive's life", tb(h.bytes_read())),
+            ("Data written over the drive's life", tb(h.bytes_written())),
+            ("Host read commands", grouped(h.host_read_commands as u64)),
+            ("Host write commands", grouped(h.host_write_commands as u64)),
+            ("Controller busy time", format!("{} min", grouped(h.controller_busy_minutes as u64))),
+        ]);
+        if h.power_on_hours > 0 {
+            let days = h.power_on_hours as f64 / 24.0;
+            rows.push(("Average writes per power-on day", format!("{:.1} GB", h.bytes_written() as f64 / 1e9 / days.max(1.0))));
+        }
+    } else if let Some((_, w)) = lifetime_writes(d) {
+        rows.push(("Data written over the drive's life", w));
+    }
+    if !rows.is_empty() {
+        info_section(ui, "Figures", &rows);
+    }
+    let recs = history_records(app, d);
+    let traffic = daily_traffic(&recs);
+    ui.label(t::medium("Data written per day (GB)", 12.5).color(p().text2));
+    let (w, labels): (Vec<f32>, Vec<String>) = traffic.iter().rev().take(60).rev().map(|(l, _, w)| (*w, l.clone())).unzip();
+    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 170.0, &w, nice_max(w.iter().copied().fold(0.0, f32::max)), p().accent, &labels));
+    ui.label(t::medium("Data read per day (GB)", 12.5).color(p().text2));
+    let (r, labels): (Vec<f32>, Vec<String>) = traffic.iter().rev().take(60).rev().map(|(l, r, _)| (*r, l.clone())).unzip();
+    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 170.0, &r, nice_max(r.iter().copied().fold(0.0, f32::max)), p().good, &labels));
+    if traffic.is_empty() {
+        ui.label(small("Daily traffic appears once the history holds samples on two days. NVMe drives report it directly; for SATA drives it is not recorded yet.", p().muted));
+    }
+    ui.horizontal(|ui| {
+        ui.label(small("Measure transfer rates on the Diagnostics page.", p().text2));
+        if ui.link("Open Diagnostics").clicked() {
+            app.tab = Tab::Tests;
+        }
+    });
+}
+
+// ------------------------------------------------------------------------------------------------ alerts
+
+/// Past changes for the worse, newest first: (time, events), from consecutive history samples.
+fn alert_log(recs: &[dv_history::Record], d: &Detected) -> Vec<(u64, Vec<String>)> {
+    let limits = evaluate_temperature(&d.drive).limits;
+    let state = |c: Option<i16>| match c {
+        Some(c) if c >= limits.critical_c => TempState::Critical,
+        Some(c) if c >= limits.warning_c => TempState::Warning,
+        Some(_) => TempState::Normal,
+        None => TempState::Unknown,
+    };
+    let mut out: Vec<(u64, Vec<String>)> = recs.windows(2).filter_map(|w| {
+        let ev = dv_report::notify::changes(&w[0], &w[1], state(w[1].temp_c));
+        (!ev.is_empty()).then_some((w[1].time_s, ev))
+    }).collect();
+    out.reverse();
+    out
+}
+
+fn alerts_page(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
+    t::group(ui, "Alert delivery", |ui| {
+        let before = (app.alerts.enabled, app.alerts.webhook.clone(), app.alerts.command.clone());
+        ui.checkbox(&mut app.alerts.enabled, "Send an alert when a disk gets worse (health drops, new problems, status change, high temperature)");
+        egui::Grid::new("alert-cfg").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            ui.label(RichText::new("Webhook URL").color(p().text2));
+            ui.add(egui::TextEdit::singleline(&mut app.alerts.webhook).hint_text("https://hooks.slack.com/…, Discord, Teams or ntfy").desired_width(460.0));
+            ui.end_row();
+            ui.label(RichText::new("Command").color(p().text2));
+            ui.add(egui::TextEdit::singleline(&mut app.alerts.command).hint_text("program and arguments; drive details are passed in DVG_* variables").desired_width(460.0));
+            ui.end_row();
+        });
+        if before != (app.alerts.enabled, app.alerts.webhook.clone(), app.alerts.command.clone()) {
+            app.alerts.save();
+        }
+        ui.horizontal(|ui| {
+            let can = !app.alerts.webhook.trim().is_empty() || !app.alerts.command.trim().is_empty();
+            if t::button(ui, "Send a test alert", Some(icon::BOLT), false, can).clicked() {
+                let cfg = app.alerts.clone();
+                let msg = app.alert_msg.clone();
+                let drive = d.clone();
+                let c = ctx.clone();
+                *msg.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("Sending…".into());
+                std::thread::spawn(move || {
+                    let errs = cfg.send(&drive, health(&drive).health, &["test alert from Disk Vanguard".to_string()]);
+                    let text = if errs.is_empty() { "Test alert sent.".to_string() } else { errs.join("; ") };
+                    *msg.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+                    c.request_repaint();
+                });
+            }
+            if let Some(m) = app.alert_msg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+                ui.label(small(m, p().text2));
+            }
+        });
+        ui.label(small("Checked on every scan while the app is open (every few minutes). For alerts while it is closed, install the background monitor: dvg service install --webhook URL.", p().muted));
+    });
+    ui.add_space(8.0);
+    let recs = history_records(app, d);
+    let log = alert_log(&recs, d);
+    t::group(ui, "Changes for the worse on this disk", |ui| {
+        if log.is_empty() {
+            ui.label(small(if recs.len() < 2 { "No history yet. Changes are found by comparing consecutive samples." } else { "None recorded. Every sample so far was as good as the one before it." }, p().text2));
+        }
+        egui::Grid::new("alert-log").num_columns(2).striped(true).spacing([24.0, 4.0]).show(ui, |ui| {
+            for (when, ev) in log.iter().take(200) {
+                ui.label(t::mono(local_time_text(*when), 12.0));
+                ui.label(RichText::new(ev.join("; ")).color(p().text));
+                ui.end_row();
+            }
+        });
+    });
 }
 
 // ------------------------------------------------------------------------------------------------ history

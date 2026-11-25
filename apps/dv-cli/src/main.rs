@@ -9,13 +9,12 @@
 //! All commands are read-only. SMART data needs Administrator (Windows) or root (Linux); without it, drives are
 //! listed from their storage descriptor only.
 
-mod notify;
 mod service;
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
-use dv_core::{assess, evaluate_temperature, generic_name, HealthParams, HealthReport, Indicator, SmartSource, Status, TempState};
+use dv_core::{evaluate_temperature, generic_name, HealthReport, Indicator, SmartSource, Status, TempState};
 use dv_detect::{detect_all, BlockRead, Detected};
 
 fn main() -> ExitCode {
@@ -80,7 +79,7 @@ fn gb(bytes: u64) -> String {
 }
 
 fn health_of(d: &Detected) -> HealthReport {
-    assess(&d.drive, &HealthParams::default())
+    dv_report::assess_adjusted(d)
 }
 
 fn status_word(r: &HealthReport) -> &'static str {
@@ -436,25 +435,6 @@ fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Compares two samples and describes what got worse.
-fn changes(prev: &dv_history::Record, cur: &dv_history::Record, temp: TempState) -> Vec<String> {
-    let mut v = Vec::new();
-    if let (Some(a), Some(b)) = (prev.health, cur.health)
-        && b < a {
-            v.push(format!("health dropped {a}% -> {b}%"));
-        }
-    if cur.status != prev.status && cur.status != 3 && cur.status > prev.status {
-        v.push(format!("status became {}", ["good", "WARNING", "CRITICAL", "unknown"][usize::from(cur.status.min(3))]));
-    }
-    if cur.problems > prev.problems {
-        v.push(format!("problem counter rose {} -> {}", prev.problems, cur.problems));
-    }
-    if matches!(temp, TempState::Warning | TempState::Critical) {
-        v.push(format!("temperature {} ({temp:?})", cur.temp_c.map(|t| format!("{t}°C")).unwrap_or_default()));
-    }
-    v
-}
-
 /// Polls every drive, appends one sample per drive to its ring file and prints/executes alerts on changes.
 fn watch(args: &[String]) -> ExitCode {
     let interval = arg_value(args, "--interval").and_then(|s| s.parse::<u64>().ok()).unwrap_or(600).max(10);
@@ -496,7 +476,7 @@ fn watch(args: &[String]) -> ExitCode {
             };
             let prev = ring.last().ok().flatten();
             let _ = ring.append(cur).and_then(|_| ring.sync());
-            let events = prev.map(|p| changes(&p, &cur, t.state)).unwrap_or_default();
+            let events = prev.map(|p| dv_report::notify::changes(&p, &cur, t.state)).unwrap_or_default();
             let when = now_s();
             println!(
                 "[{when}] drive {} {}: health {} temp {} {}",
@@ -506,14 +486,16 @@ fn watch(args: &[String]) -> ExitCode {
                 d.drive.temperature_c.map(|c| format!("{c}°C")).unwrap_or_else(|| "-".into()),
                 if events.is_empty() { "ok".to_string() } else { format!("ALERT: {}", events.join("; ")) }
             );
-            if let (Some(cmd), false) = (exec, events.is_empty()) {
-                run_alert(cmd, &d, &events);
+            if let (Some(cmd), false) = (exec, events.is_empty())
+                && let Err(e) = dv_report::notify::run_command(cmd, d.index, &d.drive.identity.model, &d.drive.identity.serial, &events)
+            {
+                eprintln!("alert command failed: {e}");
             }
             if let (Some(url), false) = (hook, events.is_empty()) {
                 let id = &d.drive.identity;
-                let json = notify::payload(&id.model, &id.serial, d.index, r.health, d.drive.temperature_c, &events);
+                let json = dv_report::notify::payload(&id.model, &id.serial, d.index, r.health, d.drive.temperature_c, &events);
                 let plain = format!("Drive {} {}: {}", d.index, id.model, events.join("; "));
-                if let Err(e) = notify::webhook(url, &plain, &json) {
+                if let Err(e) = dv_report::notify::webhook(url, &plain, &json) {
                     eprintln!("webhook failed: {e}");
                 }
             }
@@ -544,22 +526,6 @@ fn remote(args: &[String]) -> ExitCode {
             eprintln!("remote {target}: {e}");
             ExitCode::from(1)
         }
-    }
-}
-
-/// Runs the user's alert command with details in environment variables (no shell interpolation of drive data).
-fn run_alert(cmd: &str, d: &Detected, events: &[String]) {
-    let mut parts = cmd.split_whitespace();
-    let Some(prog) = parts.next() else { return };
-    let res = std::process::Command::new(prog)
-        .args(parts)
-        .env("DVG_DRIVE_INDEX", d.index.to_string())
-        .env("DVG_MODEL", &d.drive.identity.model)
-        .env("DVG_SERIAL", &d.drive.identity.serial)
-        .env("DVG_EVENTS", events.join("; "))
-        .status();
-    if let Err(e) = res {
-        eprintln!("alert command failed: {e}");
     }
 }
 

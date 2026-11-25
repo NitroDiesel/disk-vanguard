@@ -1,6 +1,8 @@
 //! Reports for one machine: a self-contained HTML page (no external assets, safe to e-mail or attach to a ticket),
 //! machine-readable JSON, and Markdown for issue trackers. Serial numbers can be redacted for public sharing.
 
+pub mod notify;
+
 use std::fmt::Write as _;
 
 use dv_core::{assess, evaluate_temperature, HealthParams, HealthReport, SmartSource, Status, TempState};
@@ -52,7 +54,7 @@ fn rows<'a>(drives: &'a [Detected], o: &Options) -> Vec<Row<'a>> {
         .iter()
         .map(|d| Row {
             d,
-            health: assess(&d.drive, &HealthParams::default()),
+            health: assess_adjusted(d),
             serial: if o.redact_serials { redact(&d.drive.identity.serial) } else { d.drive.identity.serial.clone() },
         })
         .collect()
@@ -310,6 +312,97 @@ pub fn history_path(d: &Detected) -> std::path::PathBuf {
     data_dir().join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial))
 }
 
+/// Owner adjustments per drive (see `dv_core::adjust`), keyed by [`drive_key`].
+pub type Adjustments = std::collections::BTreeMap<String, Vec<dv_core::Adjustment>>;
+
+/// The key a drive's adjustments are stored under: its model and serial, as in its history file name.
+pub fn drive_key(d: &Detected) -> String {
+    let f = dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial);
+    f.strip_suffix(".dvh").unwrap_or(&f).to_string()
+}
+
+/// The adjustments file, `adjustments.txt` in [`data_dir`]: one drive per line, `KEY ID:OFFSET:ENABLED ...`.
+pub fn adjustments_path() -> std::path::PathBuf {
+    data_dir().join("adjustments.txt")
+}
+
+pub fn parse_adjustments(text: &str) -> Adjustments {
+    let mut out = Adjustments::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let list: Vec<dv_core::Adjustment> = parts
+            .filter_map(|p| {
+                let mut f = p.split(':');
+                let key = f.next()?.parse().ok()?;
+                let offset = f.next()?.parse().ok()?;
+                let enabled = f.next()? != "0";
+                Some(dv_core::Adjustment { key, offset, enabled })
+            })
+            .filter(dv_core::Adjustment::is_active)
+            .collect();
+        if !list.is_empty() {
+            out.insert(key.to_string(), list);
+        }
+    }
+    out
+}
+
+pub fn format_adjustments(a: &Adjustments) -> String {
+    let mut s = String::from("# Disk Vanguard owner adjustments: KEY ID:OFFSET:ENABLED (ATA attribute id, or 256 for NVMe media errors)\n");
+    for (k, list) in a.iter().filter(|(_, l)| l.iter().any(dv_core::Adjustment::is_active)) {
+        s.push_str(k);
+        for x in list.iter().filter(|x| x.is_active()) {
+            let _ = write!(s, " {}:{}:{}", x.key, x.offset, u8::from(x.enabled));
+        }
+        s.push('\n');
+    }
+    s
+}
+
+fn adjustment_cache() -> &'static std::sync::Mutex<Option<Adjustments>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<Option<Adjustments>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// The adjustments of one drive (read from disk once per process).
+pub fn adjustments_for(d: &Detected) -> Vec<dv_core::Adjustment> {
+    let mut c = adjustment_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = c.get_or_insert_with(|| parse_adjustments(&std::fs::read_to_string(adjustments_path()).unwrap_or_default()));
+    map.get(&drive_key(d)).cloned().unwrap_or_default()
+}
+
+/// Replaces the adjustments of one drive and saves the file (written to a temporary file, then renamed).
+pub fn set_adjustments(d: &Detected, list: Vec<dv_core::Adjustment>) -> std::io::Result<()> {
+    let mut c = adjustment_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut map = c.take().unwrap_or_else(|| parse_adjustments(&std::fs::read_to_string(adjustments_path()).unwrap_or_default()));
+    let list: Vec<_> = list.into_iter().filter(dv_core::Adjustment::is_active).collect();
+    if list.is_empty() {
+        map.remove(&drive_key(d));
+    } else {
+        map.insert(drive_key(d), list);
+    }
+    let text = format_adjustments(&map);
+    *c = Some(map);
+    let path = adjustments_path();
+    std::fs::create_dir_all(data_dir())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// Health of `d` with the owner's adjustments applied. Every health figure the CLI, the monitor and the desktop app
+/// show goes through here.
+pub fn assess_adjusted(d: &Detected) -> HealthReport {
+    let adj = adjustments_for(d);
+    if adj.is_empty() {
+        return assess(&d.drive, &HealthParams::default());
+    }
+    let mut drive = d.drive.clone();
+    drive.smart = dv_core::adjust::apply(&drive.smart, &adj);
+    assess(&drive, &HealthParams::default())
+}
+
 /// Problem counter tracked over time: reallocated + pending + offline uncorrectable (ATA), media errors (NVMe),
 /// uncorrected errors (SCSI).
 pub fn problems(d: &dv_core::Drive) -> u32 {
@@ -379,5 +472,14 @@ mod tests {
         assert_eq!(Format::parse("xml"), None);
         assert_eq!(redact("A"), redact("A"));
         assert_ne!(redact("A"), redact("B"));
+    }
+
+    #[test]
+    fn adjustments_round_trip_and_drop_inactive_entries() {
+        let text = "# comment\nWDC_X_SN1 5:8:1 197:0:0 9:0:1\nEMPTY_SN2 5:0:1\n";
+        let a = parse_adjustments(text);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a["WDC_X_SN1"], [dv_core::Adjustment { key: 5, offset: 8, enabled: true }, dv_core::Adjustment { key: 197, offset: 0, enabled: false }]);
+        assert_eq!(parse_adjustments(&format_adjustments(&a)), a);
     }
 }
