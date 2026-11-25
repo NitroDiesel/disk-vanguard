@@ -240,6 +240,19 @@ mod platform {
     }
 }
 
+/// What the user types to confirm a state-changing or destructive command on `d`: its serial number, or, for drives
+/// that report none (virtual disks, some USB sticks and card readers), `DRIVE<index>-<MiB>MB`, which names this
+/// drive number and size together.
+pub fn confirmation_token(d: &Detected) -> String {
+    confirmation_token_for(d.index, &d.drive)
+}
+
+/// [`confirmation_token`] for drive number `index`.
+pub fn confirmation_token_for(index: u32, drive: &Drive) -> String {
+    let s = drive.identity.serial.trim();
+    if s.is_empty() { format!("DRIVE{index}-{}MB", drive.identity.capacity_bytes >> 20) } else { s.to_string() }
+}
+
 /// Reads every disk of a NAS or Linux server over SSH (remote smartmontools, read-only; see `dv_compat::remote`).
 /// Remote drives are numbered from 2000 + 100 × `host_pos`, so they never collide with local drives or RAID members
 /// (1000+). A disk that cannot be read is still listed, with the reason in `notes` and no serial.

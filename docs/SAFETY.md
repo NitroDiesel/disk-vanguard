@@ -70,6 +70,14 @@ No pass-through feature sends a Destructive command. The only raw writes are in 
 - **Repair stops on a dying disk:** once it fails at least `max_unrepairable` sectors and fails more than it fixes.
 - **Refresh and overwrite verify every block.** Mismatching sectors are listed.
 - **Cancelling** finishes the block in flight, so no block is left half-written by the tool.
+- **Drives without a serial number**, such as virtual disks and some USB sticks, confirm with `DRIVE<number>-<MiB>MB`. That names this drive number and size together.
+
+Verified on Windows against an attached 256 MiB virtual disk:
+- Overwrite and refresh wrote and verified all 524,288 sectors.
+- Repair on a healthy disk wrote nothing.
+- A wrong confirmation was refused.
+- Refresh under a mounted NTFS volume (locked and dismounted by the tool) left a 4 MiB file hash-identical, and the volume scanned clean.
+- The real system disk was refused even with the correct serial.
 
 ## 5. External programs
 

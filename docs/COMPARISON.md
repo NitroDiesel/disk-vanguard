@@ -24,7 +24,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Temperature limits from the drive (WCTEMP/CCTEMP) | ✅ | ◐ | — | — |
 | Self-tests (short / extended / abort, results log) | ✅ behind serial confirmation | — | — | ✅ |
 | Surface scan (latency map, unreadable LBAs) | ✅ read-only | — | — | — |
-| Surface repair, refresh (read-write-read), verified overwrite | ✅ CLI and desktop app, serial-gated; system disk refused; tested against a simulated failing disk, not yet run on a real one | — | — | — |
+| Surface repair, refresh (read-write-read), verified overwrite | ✅ CLI and desktop app, serial-gated, system disk refused. Run for real on an attached virtual disk: overwrite and refresh verified with 0 mismatches, and refresh under a live NTFS volume kept a 4 MiB file hash-identical with a clean chkdsk. Repair of truly bad sectors is tested on a simulated failing disk only | — | — | — |
 | Raw-device read benchmark | ✅ SEQ1M / RND4K Q1T1 | — | — | — |
 | Volume benchmark, reads and writes | ✅ Standard, Peak and Real-world presets, any custom SEQ/RND QnTn profile | — | ✅ | — |
 | Mixed read/write test, best-of-N runs | ✅ R70/W30 (any ratio in the CLI), 1–9 runs | — | ✅ | — |

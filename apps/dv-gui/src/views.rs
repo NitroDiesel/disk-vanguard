@@ -1350,7 +1350,7 @@ fn repair_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
 pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
     let Some((index, mode, mut typed, mut understood)) = app.repair_confirm.take() else { return };
     let Some(d) = app.drives.iter().find(|d| d.index == index) else { return };
-    let (id, model, serial) = (d.drive.id, d.drive.identity.model.clone(), d.drive.identity.serial.clone());
+    let (id, model, serial, token) = (d.drive.id, d.drive.identity.model.clone(), d.drive.identity.serial.clone(), dv_detect::confirmation_token(d));
     let (mut keep, mut go) = (true, false);
     let frame = egui::Frame::new().fill(t::CORE).stroke(Stroke::new(1.0, t::alpha(CRIT, 0.6))).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(22));
     let resp = egui::Modal::new(egui::Id::unique("confirm-repair")).frame(frame).show(ctx, |ui| {
@@ -1370,10 +1370,10 @@ pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
             ui.checkbox(&mut understood, RichText::new("I understand that all data on this drive will be destroyed").color(CRIT));
             ui.add_space(6.0);
         }
-        ui.label(small("Type the serial number to confirm", TEXT_2));
+        ui.label(small(if serial.trim().is_empty() { format!("This drive reports no serial number. Type {token} to confirm") } else { "Type the serial number to confirm".to_string() }, TEXT_2));
         let edit = ui.add(egui::TextEdit::singleline(&mut typed).font(FontId::new(14.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
         edit.request_focus();
-        let ok = dv_safety::Confirmation::check(id, &serial, &typed).is_some() && (mode != 2 || understood);
+        let ok = dv_safety::Confirmation::check(id, &token, &typed).is_some() && (mode != 2 || understood);
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1409,7 +1409,7 @@ pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
             };
             // Re-detect so the capability is bound to the drive that is at this index now.
             let Some(fresh) = dv_detect::detect_all().into_iter().find(|x| x.index == index) else { return fail(format!("drive {index} is gone")) };
-            let Some(conf) = dv_safety::Confirmation::check(fresh.drive.id, &fresh.drive.identity.serial, &typed) else { return fail("the serial does not match this drive; nothing was written".into()) };
+            let Some(conf) = dv_safety::Confirmation::check(fresh.drive.id, &dv_detect::confirmation_token(&fresh), &typed) else { return fail("the confirmation does not match this drive; nothing was written".into()) };
             let cap = dv_safety::Capability::confirmed(conf, dv_safety::Class::Destructive);
             let mut w = match dv_detect::open_writer(index, fresh.drive.id) {
                 Ok(w) => w,
@@ -1601,7 +1601,7 @@ fn selftest_status(app: &App, ctx: &egui::Context, index: u32) {
 pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     let Some((index, test, mut typed)) = app.confirm.take() else { return };
     let Some(d) = app.drives.iter().find(|d| d.index == index) else { return };
-    let (id, model, serial) = (d.drive.id, d.drive.identity.model.clone(), d.drive.identity.serial.clone());
+    let (id, model, serial, token) = (d.drive.id, d.drive.identity.model.clone(), d.drive.identity.serial.clone(), dv_detect::confirmation_token(d));
     let (mut keep, mut go) = (true, false);
     let frame = egui::Frame::new().fill(t::CORE).stroke(Stroke::new(1.0, t::alpha(WARN, 0.5))).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(22));
     let resp = egui::Modal::new(egui::Id::unique("confirm-selftest")).frame(frame).show(ctx, |ui| {
@@ -1620,10 +1620,10 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         ui.add_space(4.0);
         ui.label(mono_small(format!("{model}  ·  S/N {}", sn(&serial)), TEXT_2));
         ui.add_space(14.0);
-        ui.label(small("Type the serial number to confirm", TEXT_2));
+        ui.label(small(if serial.trim().is_empty() { format!("This drive reports no serial number. Type {token} to confirm") } else { "Type the serial number to confirm".to_string() }, TEXT_2));
         let edit = ui.add(egui::TextEdit::singleline(&mut typed).font(FontId::new(14.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
         edit.request_focus();
-        let ok = dv_safety::Confirmation::check(id, &serial, &typed).is_some();
+        let ok = dv_safety::Confirmation::check(id, &token, &typed).is_some();
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1645,7 +1645,7 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         set_msg(&msg, &ctx, "sending command…".into());
         std::thread::spawn(move || {
             let text = match dv_detect::open_control(index) {
-                Ok(mut c) => match dv_safety::Confirmation::check(c.drive.id, &serial, &typed) {
+                Ok(mut c) => match dv_safety::Confirmation::check(c.drive.id, &token, &typed) {
                     Some(conf) => match c.start(test, &dv_safety::Capability::confirmed(conf, dv_safety::Class::StateChanging)) {
                         Ok(()) if test == dv_detect::SelfTest::Abort => "self-test aborted".into(),
                         Ok(()) => format!("{test:?} self-test started · use Read status to follow it"),

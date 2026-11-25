@@ -737,17 +737,22 @@ fn repair_cmd(pick: Option<u32>, args: &[String]) -> ExitCode {
         Mode::Overwrite(_) => "OVERWRITE: every sector in the range is replaced with a pattern. ALL DATA IN THE RANGE WILL BE DESTROYED.",
     };
     eprintln!("{what}\nDrive {n}: {} (S/N {}), {}", id.model, id.serial, gb(id.capacity_bytes));
+    let token = dv_detect::confirmation_token(&d);
     let typed = match arg_value(args, "--confirm") {
         Some(s) => s.to_string(),
         None => {
-            eprint!("Type the serial number to confirm: ");
+            if id.serial.trim().is_empty() {
+                eprint!("This drive reports no serial number. Type {token} to confirm: ");
+            } else {
+                eprint!("Type the serial number to confirm: ");
+            }
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
             line
         }
     };
-    let Some(conf) = dv_safety::Confirmation::check(d.drive.id, &id.serial, &typed) else {
-        eprintln!("serial does not match; nothing was written");
+    let Some(conf) = dv_safety::Confirmation::check(d.drive.id, &token, &typed) else {
+        eprintln!("confirmation does not match (expected the serial number, or {token} for a drive without one); nothing was written");
         return ExitCode::from(3);
     };
     let cap = dv_safety::Capability::confirmed(conf, dv_safety::Class::Destructive);
@@ -835,16 +840,21 @@ fn selftest(pick: Option<u32>, args: &[String]) -> ExitCode {
     let id = &c.drive.identity;
     eprintln!("{action} self-test on {} (S/N {}).", id.model, id.serial);
     eprintln!("The drive stays usable while the test runs in the background; it does not modify data.");
+    let token = dv_detect::confirmation_token_for(n, &c.drive);
     let typed = match arg_value(args, "--confirm") {
         Some(s) => s.to_string(),
         None => {
-            eprint!("Type the serial number to confirm: ");
+            if id.serial.trim().is_empty() {
+                eprint!("This drive reports no serial number. Type {token} to confirm: ");
+            } else {
+                eprint!("Type the serial number to confirm: ");
+            }
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
             line
         }
     };
-    let Some(conf) = dv_safety::Confirmation::check(c.drive.id, &id.serial, &typed) else {
+    let Some(conf) = dv_safety::Confirmation::check(c.drive.id, &token, &typed) else {
         eprintln!("serial number did not match; nothing was sent");
         return ExitCode::from(3);
     };
