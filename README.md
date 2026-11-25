@@ -114,9 +114,27 @@ Disk Vanguard is **0.1, early**.
 
 Reports from other hardware are very welcome.
 
+### Pre-OS edition (preview)
+
+`preos/dv-uefi` is a read-only UEFI application. It lists every NVMe and SATA drive the firmware reaches, with model,
+size, temperature, health and the reasons behind the score, without any operating system. It uses the same
+`no_std` engine and safety classifier as the desktop app, through the firmware's NVMe and ATA pass-through
+protocols.
+
+```text
+rustup target add x86_64-unknown-uefi
+cd preos/dv-uefi && cargo build --release      # target/x86_64-unknown-uefi/release/dvg-uefi.efi (~70 KB)
+```
+
+To run it, copy the file to a FAT32 USB stick as `EFI/BOOT/BOOTX64.EFI` and boot from the stick. Secure Boot must be
+off, because the binary is unsigned. You can also start it from a UEFI shell. To try it in QEMU:
+`qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=fat:rw:<folder with EFI/BOOT/BOOTX64.EFI>`.
+
+It builds and lints in CI, but has not yet been run on real firmware.
+
 ### Coming soon
 
-- **Pre-OS edition:** a UEFI application and a bootable Linux image, for drives in machines that will not boot.
+- **Pre-OS edition:** the UEFI application is in preview (see below). A bootable Linux image is coming.
 - Tray agent and e-mail alerts.
 
 ## License

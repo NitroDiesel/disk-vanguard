@@ -39,7 +39,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Vendor attribute names | ◐ 29 SSD vendor families; generic names for HDDs | ✅ | — | ✅ smartmontools drivedb, per model |
 | Raw-value decoding (packed Seagate counters, temperature min/max, lifetime writes in bytes, power-on units) | ✅ shown next to the raw value | ◐ | — | ✅ drivedb |
 | NAS disks in the desktop app | ✅ add hosts in the fleet rail | — | — | — |
-| Pre-OS (bootable) edition | coming soon | — | — | — |
+| Pre-OS (bootable) edition | ◐ UEFI app (`preos/dv-uefi`, read-only NVMe and SATA health), builds; not yet run on firmware | — | — | — |
 
 ## Footprint (measured on Windows 11, two NVMe drives)
 

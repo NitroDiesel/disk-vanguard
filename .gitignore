@@ -1,3 +1,4 @@
 /target
 *.dvh
 .superdesign/
+/preos/dv-uefi/target

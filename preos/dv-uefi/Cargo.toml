@@ -1,0 +1,29 @@
+[package]
+name = "dv-uefi"
+description = "Disk Vanguard pre-OS edition: a UEFI application that reports drive health before any operating system boots."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "dvg-uefi"
+path = "src/main.rs"
+
+[dependencies]
+uefi = { version = "0.41", features = ["alloc", "global_allocator", "panic_handler", "logger"] }
+dv-core = { path = "../../crates/dv-core" }
+dv-proto = { path = "../../crates/dv-proto" }
+dv-safety = { path = "../../crates/dv-safety" }
+dv-transport = { path = "../../crates/dv-transport" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+# Standalone workspace: the UEFI binary cannot build for the host target.
+[workspace]
