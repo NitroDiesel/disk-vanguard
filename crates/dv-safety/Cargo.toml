@@ -1,0 +1,12 @@
+[package]
+name = "dv-safety"
+description = "no_std default-deny command classifier and capability tokens. Every transport asks it before sending."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dv-proto.workspace = true
+
+[lints]
+workspace = true

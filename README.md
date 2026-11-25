@@ -1,0 +1,114 @@
+<div align="center">
+
+# Disk Vanguard
+
+**Storage health, diagnostics and benchmarking for HDDs, SSDs, NVMe, USB enclosures and hardware RAID.**
+A single native binary, written in Rust. Every device command passes a default-deny safety gate.
+
+Windows · Linux · pre-OS edition (UEFI app and bootable Linux image) coming soon
+
+</div>
+
+![Disk Vanguard overview](docs/images/overview.png)
+
+## Why Disk Vanguard
+
+Monitoring, deep S.M.A.R.T. inspection, surface testing, benchmarking, self-tests, history and alerting usually take
+three or four separate programs. Disk Vanguard does all of them in one tool, built for people who want to see the
+evidence behind a verdict:
+
+- **Explainable health.** The health percentage comes with each deduction, the indicator that caused it and the
+  observed value. You can check why a drive is at 92 %.
+- **Native engine.** It talks to drives directly: ATA pass-through, the SMART IOCTL, SAT over SCSI, SCSI log pages,
+  the NVMe protocol-specific query, and the JMicron, ASMedia and Realtek USB-to-NVMe bridges. It needs no driver and no
+  helper service.
+- **Safe by construction.** Commands are classified as read-only, state-changing or destructive. Anything that is not
+  read-only needs a capability token, and the only way to mint one is to type the drive's serial number. Surface scans
+  and benchmarks are read-only.
+- **Light.** The CLI is about 0.5 MB. The background monitor runs in about 4 MB of RAM. History is a fixed-size,
+  checksummed ring file per drive, so it never grows.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![S.M.A.R.T.](docs/images/smart.png) | ![Surface scan](docs/images/tests-surface.png) |
+| **S.M.A.R.T.**: grouped NVMe health log, ATA attribute table or SCSI log pages | **Surface scan**: latency map, unreadable LBAs, transfer-rate curve |
+| ![Benchmark](docs/images/tests-bench.png) | ![History](docs/images/history.png) |
+| **Benchmark**: SEQ1M and RND4K, Q1T1, unbuffered | **History**: health and temperature timeline, lifetime estimate |
+
+![Self-test confirmation](docs/images/selftest-confirm.png)
+*A state-changing command, such as starting a self-test, runs only after you type the serial number of the target drive.*
+
+## Features
+
+| Area | What you get |
+|---|---|
+| **Detection** | SATA/PATA (ATA pass-through, SMART IOCTL), SAS/SCSI, NVMe (inbox Windows driver, Linux admin ioctl), USB SATA (SAT-12/16), USB NVMe (JMicron JMS583, ASMedia ASM236x, Realtek RTL92xx), hardware RAID members through StorCLI/PERCCLI or SSACLI when installed, and an optional extended compatibility backend for anything else |
+| **Health** | Explainable 0–100 score from reallocated/pending/uncorrectable sectors, CRC errors, spin retries, NVMe spare/wear/media errors/thermal throttling, SCSI failure prediction and wear |
+| **Temperature** | Per-drive warning and critical limits (the drive's own WCTEMP/CCTEMP where reported), time above the limits, sensor list |
+| **Diagnostics** | Read-only surface scan (quick 1 % or full), with a latency-bucket map and an unreadable-LBA list. Sequential and random read benchmarks. ATA, NVMe and SCSI self-tests (short, extended, abort) behind serial confirmation, with status and result log |
+| **History** | Ring file per drive with per-record CRC-32. Health and temperature timeline. Lifetime estimate from a robust trend fit |
+| **Alerts** | Health drop, status change, new problem sectors, temperature over limit. Delivered to a webhook (Slack, Discord, Teams, ntfy, any JSON endpoint) or to your own command |
+| **Service** | `dvg service install` registers a boot-time monitor: a SYSTEM scheduled task on Windows, a hardened systemd unit on Linux |
+| **Reports** | Self-contained HTML, JSON or Markdown, with optional serial redaction for sharing |
+| **Interfaces** | Desktop GUI (`diskvanguard`) and a scriptable CLI (`dvg`) with JSON output |
+
+## Quick start
+
+```text
+dvg list                       # every drive, with bus, transport, temperature and health
+dvg info 0                     # identity, explainable health, temperature, power-on time
+dvg smart 0                    # raw S.M.A.R.T. / NVMe health log / SCSI log values
+dvg surface 0 --quick          # read-only surface scan
+dvg bench 0                    # SEQ1M + RND4K read benchmark
+dvg selftest 0 short --confirm <SERIAL>
+dvg watch --interval 300 --webhook https://ntfy.sh/my-disks
+dvg report --format html --out disks.html --redact
+```
+
+Raw device access needs Administrator rights on Windows or root on Linux. Without them, Disk Vanguard still lists
+drives from the OS descriptor, and tells you what is missing.
+
+Every command is described in [docs/CLI.md](docs/CLI.md).
+
+## Build
+
+```text
+cargo build --release            # target/release/dvg(.exe) and target/release/diskvanguard(.exe)
+cargo test --workspace
+bash ci/check.sh                 # tests, clippy -D warnings, no_std core, unsafe confinement, Linux type-check
+```
+
+You need Rust 1.88 or newer. The GUI uses `eframe`/`egui` with the OpenGL (`glow`) backend.
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md): crates, probe pipeline, data flow
+- [Safety model](docs/SAFETY.md): command classes, capabilities, what is and is not allowed
+- [CLI reference](docs/CLI.md)
+- [Comparison](docs/COMPARISON.md): Disk Vanguard compared with CrystalDiskInfo, CrystalDiskMark and GSmartControl
+
+## Status
+
+Disk Vanguard is **0.1, early**.
+
+- **Windows:** verified on real NVMe hardware.
+- **Linux:** the backend (SG_IO, NVMe ioctl, sysfs, O_DIRECT) builds and type-checks in CI, but has not yet been run
+  on Linux hardware.
+- **USB bridges and RAID:** the bridge, RAID-tool and compatibility paths are covered by unit tests against reference
+  layouts and sample tool output.
+
+Reports from other hardware are very welcome.
+
+### Coming soon
+
+- **Pre-OS edition:** a UEFI application and a bootable Linux image, for drives in machines that will not boot.
+- Multi-queue and write benchmarks, behind the safety gate.
+- Legacy USB-ATA bridges (JMicron 20329, Cypress, Sunplus), Intel RST/VROC and CSMI.
+- Tray agent and e-mail alerts.
+
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See
+[THIRD_PARTY.md](THIRD_PARTY.md) for the fonts, the icons and the reference implementations.

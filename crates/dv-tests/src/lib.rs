@@ -1,0 +1,262 @@
+//! Read-only disk tests over any [`BlockRead`] source (a raw physical drive, a file, or a test double).
+//!
+//! * [`surface_scan`]: reads every block (or an even sample), classifies latency into buckets like a classic
+//!   surface map, records unreadable blocks and throughput over the disk.
+//! * [`bench_sequential`] / [`bench_random_4k`]: CrystalDiskMark-style read measurements (Q1T1).
+//!
+//! Nothing here writes. Write and repair tests belong behind an `dv_safety::Capability` in a later module.
+
+use std::io;
+use std::time::{Duration, Instant};
+
+/// A readable block device or file.
+pub trait BlockRead {
+    /// Total readable size in bytes.
+    fn size_bytes(&self) -> u64;
+    /// Reads `len` bytes at `offset` (both multiples of 4096). Returns bytes read.
+    fn read(&mut self, offset: u64, len: usize) -> io::Result<usize>;
+}
+
+/// Latency classes of a surface map (upper bounds, inclusive).
+pub const BUCKETS_MS: [u64; 6] = [5, 20, 50, 150, 500, u64::MAX];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceReport {
+    pub block_bytes: usize,
+    pub blocks_total: u64,
+    pub blocks_read: u64,
+    /// Blocks per latency bucket (see [`BUCKETS_MS`]).
+    pub buckets: [u64; 6],
+    /// Byte offsets of blocks that failed to read.
+    pub bad_offsets: Vec<u64>,
+    /// Throughput samples in MB/s at evenly spaced positions (position %, MB/s), for a transfer-rate graph.
+    pub rate_curve: Vec<(u8, f64)>,
+    pub min_mb_s: f64,
+    pub max_mb_s: f64,
+    pub avg_mb_s: f64,
+    pub elapsed: Duration,
+    pub stopped_early: bool,
+}
+
+/// Scan options.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanOptions {
+    pub block_bytes: usize,
+    /// Read only every `stride`-th block (1 = full scan). A quick scan uses e.g. 100.
+    pub stride: u64,
+    /// Stop after this many unreadable blocks (protects a dying drive from a long hammering).
+    pub max_errors: usize,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self { block_bytes: 1 << 20, stride: 1, max_errors: 64 }
+    }
+}
+
+/// Progress of a scan, reported after each block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+    /// Latency bucket of the block just read (index into [`BUCKETS_MS`]; 5 also means unreadable).
+    pub bucket: u8,
+}
+
+/// Reads the device and builds a [`SurfaceReport`]. `progress` is called after each block and may
+/// return `false` to stop.
+pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: impl FnMut(Progress) -> bool) -> SurfaceReport {
+    let bs = opt.block_bytes.max(4096) / 4096 * 4096;
+    let total = r.size_bytes() / bs as u64;
+    let stride = opt.stride.max(1);
+    let to_read = total.div_ceil(stride);
+    let mut rep = SurfaceReport {
+        block_bytes: bs,
+        blocks_total: total,
+        blocks_read: 0,
+        buckets: [0; 6],
+        bad_offsets: Vec::new(),
+        rate_curve: Vec::with_capacity(101),
+        min_mb_s: f64::MAX,
+        max_mb_s: 0.0,
+        avg_mb_s: 0.0,
+        elapsed: Duration::ZERO,
+        stopped_early: false,
+    };
+    let start = Instant::now();
+    let mut bytes_ok = 0u64;
+    let mut window_bytes = 0u64;
+    let mut window_t = Duration::ZERO;
+    let mut last_pct = u8::MAX;
+    let mut i = 0u64;
+    while i < total {
+        let off = i * bs as u64;
+        let t0 = Instant::now();
+        let res = r.read(off, bs);
+        let dt = t0.elapsed();
+        rep.blocks_read += 1;
+        let mut bucket = 5u8;
+        match res {
+            Ok(n) if n == bs => {
+                let ms = dt.as_millis() as u64;
+                let b = BUCKETS_MS.iter().position(|&u| ms <= u).unwrap_or(5);
+                bucket = b as u8;
+                rep.buckets[b] += 1;
+                bytes_ok += n as u64;
+                window_bytes += n as u64;
+                window_t += dt;
+            }
+            _ => {
+                rep.buckets[5] += 1;
+                rep.bad_offsets.push(off);
+                if rep.bad_offsets.len() >= opt.max_errors {
+                    rep.stopped_early = true;
+                    break;
+                }
+            }
+        }
+        let pct = (i * 100 / total.max(1)) as u8;
+        if pct != last_pct && window_t > Duration::ZERO {
+            let mbs = window_bytes as f64 / 1e6 / window_t.as_secs_f64();
+            rep.rate_curve.push((pct, mbs));
+            rep.min_mb_s = rep.min_mb_s.min(mbs);
+            rep.max_mb_s = rep.max_mb_s.max(mbs);
+            window_bytes = 0;
+            window_t = Duration::ZERO;
+            last_pct = pct;
+        }
+        if !progress(Progress { done: rep.blocks_read, total: to_read, bucket }) {
+            rep.stopped_early = true;
+            break;
+        }
+        i += stride;
+    }
+    rep.elapsed = start.elapsed();
+    let busy: f64 = rep.elapsed.as_secs_f64();
+    rep.avg_mb_s = if busy > 0.0 { bytes_ok as f64 / 1e6 / busy } else { 0.0 };
+    if rep.min_mb_s == f64::MAX {
+        rep.min_mb_s = 0.0;
+    }
+    rep
+}
+
+/// Result of a read benchmark.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenchResult {
+    pub mb_s: f64,
+    pub iops: f64,
+    pub avg_latency_us: f64,
+    pub ops: u64,
+}
+
+/// Sequential reads of `block` bytes for up to `duration` (or the end of the device), CDM "SEQ1M Q1T1" style.
+pub fn bench_sequential<R: BlockRead>(r: &mut R, block: usize, duration: Duration) -> io::Result<BenchResult> {
+    let size = r.size_bytes();
+    // Start in the middle third, away from the very beginning which often holds cached metadata.
+    let mut off = (size / 3) / block as u64 * block as u64;
+    let start = Instant::now();
+    let mut ops = 0u64;
+    let mut bytes = 0u64;
+    while start.elapsed() < duration && off + block as u64 <= size {
+        bytes += r.read(off, block)? as u64;
+        off += block as u64;
+        ops += 1;
+    }
+    Ok(result(bytes, ops, start.elapsed()))
+}
+
+/// Random 4 KiB reads across the whole device for `duration`, CDM "RND4K Q1T1" style.
+pub fn bench_random_4k<R: BlockRead>(r: &mut R, duration: Duration, seed: u64) -> io::Result<BenchResult> {
+    let blocks = r.size_bytes() / 4096;
+    if blocks == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "device smaller than one block"));
+    }
+    let mut x = seed | 1;
+    let start = Instant::now();
+    let mut ops = 0u64;
+    let mut bytes = 0u64;
+    while start.elapsed() < duration {
+        // xorshift64*
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let b = x.wrapping_mul(0x2545_F491_4F6C_DD1D) % blocks;
+        bytes += r.read(b * 4096, 4096)? as u64;
+        ops += 1;
+    }
+    Ok(result(bytes, ops, start.elapsed()))
+}
+
+fn result(bytes: u64, ops: u64, t: Duration) -> BenchResult {
+    let s = t.as_secs_f64().max(1e-9);
+    BenchResult {
+        mb_s: bytes as f64 / 1e6 / s,
+        iops: ops as f64 / s,
+        avg_latency_us: if ops > 0 { s * 1e6 / ops as f64 } else { 0.0 },
+        ops,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In-memory device; blocks listed in `bad` fail.
+    struct Mem {
+        size: u64,
+        bad: Vec<u64>,
+        reads: u64,
+    }
+    impl BlockRead for Mem {
+        fn size_bytes(&self) -> u64 {
+            self.size
+        }
+        fn read(&mut self, offset: u64, len: usize) -> io::Result<usize> {
+            self.reads += 1;
+            if self.bad.contains(&offset) {
+                return Err(io::Error::other("unreadable"));
+            }
+            Ok(len.min((self.size - offset) as usize))
+        }
+    }
+
+    #[test]
+    fn full_scan_counts_every_block_and_bad_ones() {
+        let mut m = Mem { size: 100 << 20, bad: vec![5 << 20, 50 << 20], reads: 0 };
+        let r = surface_scan(&mut m, ScanOptions::default(), |_| true);
+        assert_eq!(r.blocks_total, 100);
+        assert_eq!(r.blocks_read, 100);
+        assert_eq!(r.bad_offsets, vec![5 << 20, 50 << 20]);
+        assert_eq!(r.buckets.iter().sum::<u64>(), 100);
+        assert!(!r.stopped_early);
+    }
+
+    #[test]
+    fn quick_scan_samples_and_error_cap_stops() {
+        let mut m = Mem { size: 1000 << 20, bad: vec![], reads: 0 };
+        let r = surface_scan(&mut m, ScanOptions { stride: 100, ..Default::default() }, |_| true);
+        assert_eq!(r.blocks_read, 10);
+        let bad: Vec<u64> = (0..10).map(|i| i << 20).collect();
+        let mut m = Mem { size: 100 << 20, bad, reads: 0 };
+        let r = surface_scan(&mut m, ScanOptions { max_errors: 3, ..Default::default() }, |_| true);
+        assert!(r.stopped_early);
+        assert_eq!(r.bad_offsets.len(), 3);
+    }
+
+    #[test]
+    fn progress_can_cancel() {
+        let mut m = Mem { size: 100 << 20, bad: vec![], reads: 0 };
+        let r = surface_scan(&mut m, ScanOptions::default(), |p| p.done < 10);
+        assert_eq!(r.blocks_read, 10);
+        assert!(r.stopped_early);
+    }
+
+    #[test]
+    fn benches_run_and_stay_in_bounds() {
+        let mut m = Mem { size: 64 << 20, bad: vec![], reads: 0 };
+        let s = bench_sequential(&mut m, 1 << 20, Duration::from_millis(20)).unwrap();
+        assert!(s.ops > 0 && s.ops <= 43);
+        let r = bench_random_4k(&mut m, Duration::from_millis(20), 42).unwrap();
+        assert!(r.ops > 0 && r.iops > 0.0);
+    }
+}

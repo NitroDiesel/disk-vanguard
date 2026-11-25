@@ -1,0 +1,9 @@
+[package]
+name = "dv-proto"
+description = "no_std command builders and response parsers for ATA, SAT, NVMe and SCSI. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

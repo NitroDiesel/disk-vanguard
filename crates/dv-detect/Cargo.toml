@@ -1,0 +1,24 @@
+[package]
+name = "dv-detect"
+description = "Platform-neutral detection: enumerate drives, probe transports, read identity/SMART/health into dv-core models."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dv-proto.workspace = true
+dv-safety.workspace = true
+dv-transport.workspace = true
+dv-core.workspace = true
+dv-tests.workspace = true
+dv-compat.workspace = true
+dv-raid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+dv-win.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dv-linux.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# M0 CI gates for the dvg workspace. Run from the workspace root: bash ci/check.sh
+#  1. build, test and clippy for the host
+#  2. the core crates build for a target without std (proves they stay no_std)
+#  3. `unsafe` appears only in the platform crates (dv-win, dv-linux, later dv-uefi)
+#  4. the Linux backend type-checks from any host
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+echo "== host build / test / clippy"
+cargo build --workspace --quiet
+cargo test --workspace --quiet
+cargo clippy --workspace --quiet -- -D warnings
+
+echo "== no_std core (thumbv7em-none-eabihf has no std; install with: rustup target add thumbv7em-none-eabihf)"
+if rustup target list --installed | grep -q thumbv7em-none-eabihf; then
+  cargo build --quiet --target thumbv7em-none-eabihf -p dv-proto -p dv-safety -p dv-transport -p dv-core
+else
+  echo "   (skipped: target not installed)"
+fi
+
+echo "== unsafe confinement"
+bad=$(grep -rlnE --include='*.rs' 'unsafe[[:space:]]*(\{|fn |impl |extern )' crates apps | grep -vE '^crates/(dv-win|dv-linux|dv-uefi)/' || true)
+if [ -n "$bad" ]; then
+  echo "unsafe outside platform crates:"; echo "$bad"; exit 1
+fi
+
+echo "== linux type-check"
+# dv-gui needs the Linux windowing libraries (wayland/x11 via pkg-config), so it is checked on a Linux host.
+cargo check --quiet --workspace --exclude dv-gui --target x86_64-unknown-linux-gnu
+
+echo "OK"

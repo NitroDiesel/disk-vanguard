@@ -1,0 +1,25 @@
+[package]
+name = "dv-gui"
+description = "Disk Vanguard desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "diskvanguard"
+path = "src/main.rs"
+
+[dependencies]
+dv-core.workspace = true
+dv-detect.workspace = true
+dv-proto.workspace = true
+dv-tests.workspace = true
+dv-history.workspace = true
+dv-report.workspace = true
+dv-safety.workspace = true
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+egui_extras = { version = "0.37", default-features = false }
+png = "0.18"
+
+[lints]
+workspace = true

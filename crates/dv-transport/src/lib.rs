@@ -1,0 +1,136 @@
+//! Transport traits: how a command reaches a device. Implementations live in the platform crates (`dv-win`,
+//! `dv-linux`, later `dv-uefi`). The traits are `no_std` and use a crate-local [`Error`] (no `std::io`).
+//!
+//! Contract for every implementation:
+//! 1. Call [`dv_safety::authorize`] with the command, the device id and the caller's capability before any I/O,
+//!    and return [`Error::Denied`] if it refuses. The provided `send_*` helpers do this; implement the `raw_*`
+//!    methods.
+//! 2. Treat everything the driver or device returns as untrusted: report the real transferred length and never
+//!    hand back more bytes than were written.
+#![no_std]
+
+use dv_proto::ata::{AtaCommand, AtaStatus};
+use dv_proto::nvme::{AdminCommand, Completion};
+use dv_proto::scsi::Cdb;
+use dv_safety::{authorize, Capability, Command, Denial, DeviceId};
+
+pub mod fixture;
+
+/// Transport failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The safety layer refused the command.
+    Denied(Denial),
+    /// The OS rejected the request (Windows error code / errno).
+    Os(i32),
+    /// This path cannot carry this kind of command (e.g. NVMe admin over a SATA port).
+    Unsupported,
+    /// The device completed with an error. For SCSI: sense key/ASC/ASCQ; for ATA: status/error registers;
+    /// for NVMe: status field.
+    Device { a: u8, b: u8, c: u16 },
+    /// The command did not finish in time.
+    Timeout,
+    /// The response was malformed or shorter than the protocol requires.
+    BadResponse(&'static str),
+}
+
+impl From<Denial> for Error {
+    fn from(d: Denial) -> Self {
+        Error::Denied(d)
+    }
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// Something identifying the target of a transport, used for authorization.
+pub trait Target {
+    fn device_id(&self) -> DeviceId;
+}
+
+/// Sends ATA commands (native pass-through, SMART IOCTL, or SAT via a SCSI transport).
+pub trait AtaTransport: Target {
+    /// Performs the command without authorization. Only `send_ata` may call this.
+    fn raw_ata(&mut self, cmd: &AtaCommand, buf: &mut [u8]) -> Result<(AtaStatus, usize)>;
+
+    /// Authorizes then sends. `buf` must be at least the command's data length. Returns registers and bytes moved.
+    fn send_ata(&mut self, cmd: &AtaCommand, buf: &mut [u8], cap: Option<&Capability>) -> Result<(AtaStatus, usize)> {
+        authorize(Command::Ata(cmd), self.device_id(), cap)?;
+        self.raw_ata(cmd, buf)
+    }
+}
+
+/// Sends SCSI CDBs.
+pub trait ScsiTransport: Target {
+    fn raw_scsi(&mut self, cdb: &Cdb, buf: &mut [u8], sense: &mut [u8; 32]) -> Result<usize>;
+
+    fn send_scsi(&mut self, cdb: &Cdb, buf: &mut [u8], sense: &mut [u8; 32], cap: Option<&Capability>) -> Result<usize> {
+        authorize(Command::Scsi(cdb), self.device_id(), cap)?;
+        self.raw_scsi(cdb, buf, sense)
+    }
+}
+
+/// Sends NVMe admin commands.
+pub trait NvmeTransport: Target {
+    fn raw_nvme(&mut self, cmd: &AdminCommand, buf: &mut [u8]) -> Result<(Completion, usize)>;
+
+    fn send_nvme(&mut self, cmd: &AdminCommand, buf: &mut [u8], cap: Option<&Capability>) -> Result<(Completion, usize)> {
+        authorize(Command::Nvme(cmd), self.device_id(), cap)?;
+        self.raw_nvme(cmd, buf)
+    }
+}
+
+/// Any ATA command carried over SCSI using SAT ATA PASS-THROUGH (16), as used for USB bridges and SAS HBAs.
+#[derive(Debug)]
+pub struct SatOverScsi<T>(pub T);
+
+impl<T: Target> Target for SatOverScsi<T> {
+    fn device_id(&self) -> DeviceId {
+        self.0.device_id()
+    }
+}
+
+impl<T: ScsiTransport> AtaTransport for SatOverScsi<T> {
+    fn raw_ata(&mut self, cmd: &AtaCommand, buf: &mut [u8]) -> Result<(AtaStatus, usize)> {
+        let cdb = Cdb::sat16(cmd);
+        let mut sense = [0u8; 32];
+        // The ATA command was authorized by send_ata; the wrapping CDB classifies identically, so re-checking via
+        // send_scsi with the same (absent) capability would be redundant. Call raw directly.
+        let n = self.0.raw_scsi(&cdb, buf, &mut sense)?;
+        Ok((dv_proto::scsi::sense::ata_status_from_descriptor(&sense).unwrap_or_default(), n))
+    }
+}
+
+/// NVMe Identify and SMART / Health reads through a USB-to-NVMe bridge (JMicron, ASMedia, Realtek), carried in the
+/// bridge's vendor SCSI CDBs. The NVMe command is authorized by `send_nvme` first; the vendor CDBs themselves are
+/// unknown to the SCSI classifier, so they are only ever built here, from an already authorized read.
+#[derive(Debug)]
+pub struct NvmeOverUsb<T> {
+    pub inner: T,
+    pub bridge: dv_proto::usb::NvmeBridge,
+}
+
+impl<T: Target> Target for NvmeOverUsb<T> {
+    fn device_id(&self) -> DeviceId {
+        self.inner.device_id()
+    }
+}
+
+impl<T: ScsiTransport> NvmeTransport for NvmeOverUsb<T> {
+    fn raw_nvme(&mut self, cmd: &AdminCommand, buf: &mut [u8]) -> Result<(Completion, usize)> {
+        use dv_proto::usb::{self, NvmeBridge};
+        if !usb::supported(cmd) {
+            return Err(Error::Unsupported);
+        }
+        let mut sense = [0u8; 32];
+        let n = match self.bridge {
+            NvmeBridge::ASMedia => self.inner.raw_scsi(&usb::asmedia(cmd), buf, &mut sense)?,
+            NvmeBridge::Realtek => self.inner.raw_scsi(&usb::realtek(cmd), buf, &mut sense)?,
+            NvmeBridge::JMicron => {
+                let (cdb, mut block) = usb::jmicron_command(cmd);
+                self.inner.raw_scsi(&cdb, &mut block, &mut sense)?;
+                self.inner.raw_scsi(&usb::jmicron_read(cmd), buf, &mut sense)?
+            }
+        };
+        Ok((Completion::default(), n))
+    }
+}

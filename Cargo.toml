@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dv-proto",
+    "crates/dv-safety",
+    "crates/dv-transport",
+    "crates/dv-core",
+    "crates/dv-win",
+    "crates/dv-linux",
+    "crates/dv-detect",
+    "crates/dv-tests",
+    "crates/dv-history",
+    "crates/dv-report",
+    "crates/dv-compat",
+    "crates/dv-raid",
+    "apps/dv-cli",
+    "apps/dv-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/NitroDiesel/disk-vanguard"
+rust-version = "1.88"
+
+[workspace.dependencies]
+dv-proto = { path = "crates/dv-proto" }
+dv-safety = { path = "crates/dv-safety" }
+dv-transport = { path = "crates/dv-transport" }
+dv-core = { path = "crates/dv-core" }
+dv-win = { path = "crates/dv-win" }
+dv-linux = { path = "crates/dv-linux" }
+dv-detect = { path = "crates/dv-detect" }
+dv-tests = { path = "crates/dv-tests" }
+dv-history = { path = "crates/dv-history" }
+dv-report = { path = "crates/dv-report" }
+dv-compat = { path = "crates/dv-compat" }
+dv-raid = { path = "crates/dv-raid" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

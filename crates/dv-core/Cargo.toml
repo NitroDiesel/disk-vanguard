@@ -1,0 +1,13 @@
+[package]
+name = "dv-core"
+description = "no_std + alloc drive model, health/performance/lifetime engines and attribute naming."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dv-proto.workspace = true
+dv-safety.workspace = true
+
+[lints]
+workspace = true

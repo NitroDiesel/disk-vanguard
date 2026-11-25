@@ -1,0 +1,701 @@
+//! `dvg`: Disk Vanguard command line.
+//!
+//! ```text
+//! dvg list            one line per drive: model, size, bus, temperature, health
+//! dvg info  [N]       identity, health with reasons, temperature, power-on time (all drives or drive N)
+//! dvg smart [N]       raw health data: ATA attribute table, NVMe health log or SCSI log values
+//! dvg json            everything as JSON (for scripts and the future daemon/UI)
+//! ```
+//! All commands are read-only. SMART data needs Administrator (Windows) or root (Linux); without it, drives are
+//! listed from their storage descriptor only.
+
+mod notify;
+mod service;
+
+use std::fmt::Write as _;
+use std::process::ExitCode;
+
+use dv_core::{assess, evaluate_temperature, generic_name, HealthParams, HealthReport, Indicator, SmartSource, Status, TempState};
+use dv_detect::{detect_all, BlockRead, Detected};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("list");
+    let pick = args.get(1).and_then(|s| s.parse::<u32>().ok());
+    match cmd {
+        "list" | "ls" => print(&list(&detect_all())),
+        "info" => print(&each(pick, info)),
+        "smart" => print(&each(pick, smart)),
+        "json" => print(&json(&detect_all())),
+        "surface" | "scan" => return surface(pick, args.iter().any(|a| a == "--quick")),
+        "bench" => return bench(pick),
+        "watch" => return watch(&args),
+        "history" => return history(pick, &args),
+        "report" => return report(&args),
+        "selftest" => return selftest(pick, &args),
+        "service" => return service_cmd(&args),
+        "-V" | "--version" | "version" => print(&format!("dvg {}\n", env!("CARGO_PKG_VERSION"))),
+        _ => {
+            eprintln!(
+                "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] | history N
+             | report [--format html|json|md] [--out FILE] [--redact]
+             | selftest N status|short|extended|abort [--confirm SERIAL]
+             | watch ... [--webhook URL] | service install|uninstall [--interval S] [--webhook URL] | --version]\n\
+                 history is kept in $DVG_DATA (default: {})",
+                data_dir().display()
+            );
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn print(s: &str) {
+    print!("{s}");
+}
+
+fn each(pick: Option<u32>, f: fn(&Detected) -> String) -> String {
+    let all = detect_all();
+    let mut out = String::new();
+    for d in all.iter().filter(|d| pick.is_none_or(|n| n == d.index)) {
+        out.push_str(&f(d));
+        out.push('\n');
+    }
+    if out.is_empty() {
+        out.push_str("no matching drive\n");
+    }
+    out
+}
+
+fn gb(bytes: u64) -> String {
+    if bytes == 0 {
+        return "?".into();
+    }
+    let g = bytes as f64 / 1e9;
+    if g >= 1000.0 { format!("{:.2} TB", g / 1000.0) } else { format!("{g:.1} GB") }
+}
+
+fn health_of(d: &Detected) -> HealthReport {
+    assess(&d.drive, &HealthParams::default())
+}
+
+fn status_word(r: &HealthReport) -> &'static str {
+    match r.status() {
+        Some(Status::Good) => "good",
+        Some(Status::Warning) => "WARNING",
+        Some(Status::Critical) => "CRITICAL",
+        None => "unknown",
+    }
+}
+
+fn list(all: &[Detected]) -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "{:<3} {:<36} {:>10} {:<6} {:<12} {:>5} {:>7}  status", "#", "model", "size", "bus", "via", "temp", "health");
+    for d in all {
+        let r = health_of(d);
+        let _ = writeln!(
+            o,
+            "{:<3} {:<36} {:>10} {:<6} {:<12} {:>5} {:>7}  {}",
+            d.index,
+            trunc(&d.drive.identity.model, 36),
+            gb(d.drive.identity.capacity_bytes),
+            format!("{:?}", d.drive.identity.bus),
+            d.via,
+            d.drive.temperature_c.map(|t| format!("{t}°C")).unwrap_or_else(|| "-".into()),
+            r.health.map(|h| format!("{h}%")).unwrap_or_else(|| "-".into()),
+            status_word(&r),
+        );
+    }
+    if all.is_empty() {
+        o.push_str("no drives found\n");
+    }
+    o
+}
+
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).chain(Some('…')).collect() }
+}
+
+fn indicator_text(i: Indicator) -> String {
+    match i {
+        Indicator::ThresholdExceeded(id) => format!("attribute {id} ({}) at or below its failure threshold", generic_name(id).unwrap_or("vendor specific")),
+        Indicator::ReallocatedSectors => "reallocated sectors".into(),
+        Indicator::PendingSectors => "sectors pending reallocation".into(),
+        Indicator::OfflineUncorrectable => "offline uncorrectable sectors".into(),
+        Indicator::ReportedUncorrect => "reported uncorrectable errors".into(),
+        Indicator::UdmaCrc => "interface CRC errors (check the cable)".into(),
+        Indicator::SpinRetry => "spin-up retries".into(),
+        Indicator::SsdWear(id) => format!("SSD wear (attribute {id})"),
+        Indicator::SsdSpare(id) => format!("SSD spare blocks used (attribute {id})"),
+        Indicator::NvmeSpareBelowThreshold => "available spare below threshold".into(),
+        Indicator::NvmeSpareLow => "available spare low".into(),
+        Indicator::NvmeCriticalWarning(b) => format!("NVMe critical warning bit {b}"),
+        Indicator::NvmePercentageUsed => "endurance used".into(),
+        Indicator::NvmeMediaErrors => "media and data integrity errors".into(),
+        Indicator::NvmeThermalHistory => "time spent above temperature thresholds".into(),
+        Indicator::ScsiFailurePrediction => "drive predicts failure (informational exception)".into(),
+        Indicator::ScsiWarning => "drive warning (informational exception)".into(),
+        Indicator::ScsiUncorrected => "uncorrected read/write/verify errors".into(),
+        Indicator::ScsiSsdWear => "SSD wear".into(),
+    }
+}
+
+fn info(d: &Detected) -> String {
+    let id = &d.drive.identity;
+    let r = health_of(d);
+    let t = evaluate_temperature(&d.drive);
+    let mut o = String::new();
+    let _ = writeln!(o, "Drive {}  ({}, via {})", d.index, d.path, d.via);
+    let _ = writeln!(o, "  Model      {}", id.model);
+    let _ = writeln!(o, "  Serial     {}", id.serial);
+    let _ = writeln!(o, "  Firmware   {}", id.firmware);
+    let _ = writeln!(o, "  Capacity   {} ({} bytes)", gb(id.capacity_bytes), id.capacity_bytes);
+    let _ = writeln!(o, "  Bus/media  {:?} / {:?}{}", id.bus, id.media, id.rpm.map(|r| format!(", {r} rpm")).unwrap_or_default());
+    match r.health {
+        Some(h) => {
+            let _ = writeln!(o, "  Health     {h}% — {}", status_word(&r));
+            for reason in &r.reasons {
+                let _ = writeln!(o, "               -{:>3}  {} (value {})", reason.penalty, indicator_text(reason.indicator), reason.value);
+            }
+            if r.reasons.is_empty() {
+                let _ = writeln!(o, "               no problems found");
+            }
+        }
+        None => {
+            let _ = writeln!(o, "  Health     unknown (no SMART data — run as Administrator/root)");
+        }
+    }
+    let state = match t.state {
+        TempState::Unknown => "unknown",
+        TempState::Normal => "normal",
+        TempState::Warning => "WARNING",
+        TempState::Critical => "CRITICAL",
+    };
+    let _ = writeln!(
+        o,
+        "  Temp       {} ({state}; warning {}°C, critical {}°C)",
+        t.current_c.map(|c| format!("{c}°C")).unwrap_or_else(|| "-".into()),
+        t.limits.warning_c,
+        t.limits.critical_c
+    );
+    if let Some(h) = d.drive.power_on_hours {
+        let _ = writeln!(o, "  Power-on   {h} h ({:.1} years)", h as f64 / 8766.0);
+    }
+    if let Some(c) = d.drive.power_cycles {
+        let _ = writeln!(o, "  Cycles     {c}");
+    }
+    for n in &d.notes {
+        let _ = writeln!(o, "  note: {n}");
+    }
+    o
+}
+
+fn smart(d: &Detected) -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "Drive {}: {}", d.index, d.drive.identity.model);
+    match &d.drive.smart {
+        SmartSource::Ata(s) => {
+            let _ = writeln!(o, "  {:>3}  {:<34} {:>4} {:>4} {:>4} {:>14}  type", "id", "attribute", "cur", "wst", "thr", "raw");
+            for a in s.iter() {
+                let _ = writeln!(
+                    o,
+                    "  {:>3}  {:<34} {:>4} {:>4} {:>4} {:>14}  {}{}",
+                    a.id,
+                    trunc(generic_name(a.id).unwrap_or("Vendor specific"), 34),
+                    a.current,
+                    a.worst,
+                    a.threshold.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                    a.raw48(),
+                    if a.prefailure() { "pre-fail" } else { "advisory" },
+                    if a.failing_now() { "  FAILING" } else { "" },
+                );
+            }
+        }
+        SmartSource::Nvme(h) => {
+            let rows: [(&str, String); 16] = [
+                ("Critical warning", format!("0x{:02X}", h.critical_warning)),
+                ("Composite temperature", h.temperature_c().map(|c| format!("{c} °C")).unwrap_or_else(|| "-".into())),
+                ("Available spare", format!("{} %", h.available_spare)),
+                ("Available spare threshold", format!("{} %", h.available_spare_threshold)),
+                ("Percentage used", format!("{} %", h.percentage_used)),
+                ("Data read", format!("{:.2} TB", h.bytes_read() as f64 / 1e12)),
+                ("Data written", format!("{:.2} TB", h.bytes_written() as f64 / 1e12)),
+                ("Host read commands", h.host_read_commands.to_string()),
+                ("Host write commands", h.host_write_commands.to_string()),
+                ("Controller busy time", format!("{} min", h.controller_busy_minutes)),
+                ("Power cycles", h.power_cycles.to_string()),
+                ("Power-on hours", h.power_on_hours.to_string()),
+                ("Unsafe shutdowns", h.unsafe_shutdowns.to_string()),
+                ("Media / integrity errors", h.media_errors.to_string()),
+                ("Error log entries", h.error_log_entries.to_string()),
+                ("Warning / critical temp time", format!("{} / {} min", h.warning_temp_minutes, h.critical_temp_minutes)),
+            ];
+            for (k, v) in rows {
+                let _ = writeln!(o, "  {k:<30} {v}");
+            }
+            for (i, k) in h.temp_sensors_k.iter().enumerate().filter(|(_, k)| **k != 0) {
+                let _ = writeln!(o, "  {:<30} {} °C", format!("Temperature sensor {}", i + 1), i32::from(*k) - 273);
+            }
+        }
+        SmartSource::Scsi(s) => {
+            let _ = writeln!(o, "  {s:#?}");
+        }
+        SmartSource::None => {
+            let _ = writeln!(o, "  no SMART data (run as Administrator/root)");
+        }
+    }
+    o
+}
+
+fn need_drive(pick: Option<u32>, what: &str) -> Option<u32> {
+    if pick.is_none() {
+        eprintln!("dvg {what}: give a drive number from `dvg list`");
+    }
+    pick
+}
+
+/// Read-only surface scan: every 1 MiB block (or every 100th with --quick), latency buckets, unreadable blocks.
+fn surface(pick: Option<u32>, quick: bool) -> ExitCode {
+    let Some(n) = need_drive(pick, "surface") else { return ExitCode::from(2) };
+    let mut r = match dv_detect::open_reader(n) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cannot open drive {n} for reading: {e} (run as Administrator/root)");
+            return ExitCode::from(1);
+        }
+    };
+    let opt = dv_tests::ScanOptions { stride: if quick { 100 } else { 1 }, ..Default::default() };
+    eprintln!("read-only surface scan of drive {n} ({}){} — Ctrl+C to stop", gb(r.size_bytes()), if quick { ", quick (1%)" } else { "" });
+    let mut last = std::time::Instant::now();
+    let rep = dv_tests::surface_scan(&mut r, opt, |p| {
+        let (done, total) = (p.done, p.total);
+        if last.elapsed().as_millis() >= 500 {
+            eprint!("\r  {:5.1}%  ({done}/{total} blocks)", done as f64 * 100.0 / total.max(1) as f64);
+            last = std::time::Instant::now();
+        }
+        true
+    });
+    eprintln!();
+    let mut o = String::new();
+    let _ = writeln!(o, "blocks read  {} of {} ({} MiB each){}", rep.blocks_read, rep.blocks_total, rep.block_bytes >> 20, if rep.stopped_early { "  [stopped early]" } else { "" });
+    let labels = ["<=5 ms", "<=20 ms", "<=50 ms", "<=150 ms", "<=500 ms", "slower/err"];
+    for (l, c) in labels.iter().zip(rep.buckets) {
+        let _ = writeln!(o, "  {l:>11}  {c}");
+    }
+    let _ = writeln!(o, "throughput   avg {:.0} MB/s, min {:.0} MB/s, max {:.0} MB/s, {:.1} s", rep.avg_mb_s, rep.min_mb_s, rep.max_mb_s, rep.elapsed.as_secs_f64());
+    if rep.bad_offsets.is_empty() {
+        let _ = writeln!(o, "result       no unreadable blocks");
+    } else {
+        let _ = writeln!(o, "result       {} UNREADABLE block(s):", rep.bad_offsets.len());
+        for off in &rep.bad_offsets {
+            let _ = writeln!(o, "  LBA {} (byte offset {off})", off / 512);
+        }
+    }
+    print(&o);
+    if rep.bad_offsets.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(3) }
+}
+
+/// Read benchmark: sequential 1 MiB and random 4 KiB reads, Q1T1, 5 s each.
+fn bench(pick: Option<u32>) -> ExitCode {
+    let Some(n) = need_drive(pick, "bench") else { return ExitCode::from(2) };
+    let mut r = match dv_detect::open_reader(n) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cannot open drive {n} for reading: {e} (run as Administrator/root)");
+            return ExitCode::from(1);
+        }
+    };
+    let d = std::time::Duration::from_secs(5);
+    let seq = dv_tests::bench_sequential(&mut r, 1 << 20, d);
+    let rnd = dv_tests::bench_random_4k(&mut r, d, 0x5EED);
+    match (seq, rnd) {
+        (Ok(s), Ok(x)) => {
+            println!("SEQ1M Q1T1 read   {:>9.1} MB/s", s.mb_s);
+            println!("RND4K Q1T1 read   {:>9.2} MB/s  {:>9.0} IOPS  {:>7.1} µs", x.mb_s, x.iops, x.avg_latency_us);
+            ExitCode::SUCCESS
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("benchmark failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Where history files live: `$DVG_DATA`, else `%ProgramData%\DiskVanguard` / `$XDG_DATA_HOME/disk-vanguard` /
+/// `~/.local/share/disk-vanguard`.
+fn data_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if let Some(d) = std::env::var_os("DVG_DATA") {
+        return PathBuf::from(d);
+    }
+    if cfg!(windows) {
+        let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        return base.join("DiskVanguard");
+    }
+    if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(x).join("disk-vanguard");
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/disk-vanguard")).unwrap_or_else(|| PathBuf::from("/var/lib/disk-vanguard"))
+}
+
+fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Problem counter tracked over time: reallocated + pending + offline uncorrectable (ATA), media errors (NVMe),
+/// uncorrected errors (SCSI).
+fn problems(d: &dv_core::Drive) -> u32 {
+    let v: u64 = match &d.smart {
+        SmartSource::Ata(s) => [5u8, 197, 198].iter().filter_map(|id| s.get(*id)).map(|a| a.raw48() & 0xFFFF_FFFF).sum(),
+        SmartSource::Nvme(h) => u64::try_from(h.media_errors).unwrap_or(u64::MAX),
+        SmartSource::Scsi(s) => [s.uncorrected_read, s.uncorrected_write, s.uncorrected_verify].iter().flatten().sum(),
+        SmartSource::None => 0,
+    };
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+fn record_of(d: &Detected, r: &HealthReport) -> dv_history::Record {
+    let (read_mb, written_mb) = match &d.drive.smart {
+        SmartSource::Nvme(h) => (u64::try_from(h.bytes_read() / 1_000_000).unwrap_or(u64::MAX), u64::try_from(h.bytes_written() / 1_000_000).unwrap_or(u64::MAX)),
+        _ => (0, 0),
+    };
+    dv_history::Record {
+        seq: 0,
+        time_s: now_s(),
+        health: r.health,
+        status: match r.status() {
+            Some(Status::Good) => 0,
+            Some(Status::Warning) => 1,
+            Some(Status::Critical) => 2,
+            None => 3,
+        },
+        temp_c: d.drive.temperature_c,
+        power_on_hours: d.drive.power_on_hours.map(|h| u32::try_from(h).unwrap_or(u32::MAX)).unwrap_or(0),
+        read_mb,
+        written_mb,
+        problems: problems(&d.drive),
+    }
+}
+
+/// Compares two samples and describes what got worse.
+fn changes(prev: &dv_history::Record, cur: &dv_history::Record, temp: TempState) -> Vec<String> {
+    let mut v = Vec::new();
+    if let (Some(a), Some(b)) = (prev.health, cur.health)
+        && b < a {
+            v.push(format!("health dropped {a}% -> {b}%"));
+        }
+    if cur.status != prev.status && cur.status != 3 && cur.status > prev.status {
+        v.push(format!("status became {}", ["good", "WARNING", "CRITICAL", "unknown"][usize::from(cur.status.min(3))]));
+    }
+    if cur.problems > prev.problems {
+        v.push(format!("problem counter rose {} -> {}", prev.problems, cur.problems));
+    }
+    if matches!(temp, TempState::Warning | TempState::Critical) {
+        v.push(format!("temperature {} ({temp:?})", cur.temp_c.map(|t| format!("{t}°C")).unwrap_or_default()));
+    }
+    v
+}
+
+/// Polls every drive, appends one sample per drive to its ring file and prints/executes alerts on changes.
+fn watch(args: &[String]) -> ExitCode {
+    let interval = arg_value(args, "--interval").and_then(|s| s.parse::<u64>().ok()).unwrap_or(600).max(10);
+    let once = args.iter().any(|a| a == "--once");
+    let exec = arg_value(args, "--exec");
+    let hook = arg_value(args, "--webhook");
+    let dir = data_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("cannot create {}: {e}", dir.display());
+        return ExitCode::from(1);
+    }
+    eprintln!("dvg watch: every {interval} s, history in {}", dir.display());
+    loop {
+        for d in detect_all() {
+            let r = health_of(&d);
+            let t = evaluate_temperature(&d.drive);
+            let cur = record_of(&d, &r);
+            let path = dir.join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
+            let mut ring = match dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY) {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("history {}: {e}", path.display());
+                    continue;
+                }
+            };
+            let prev = ring.last().ok().flatten();
+            let _ = ring.append(cur).and_then(|_| ring.sync());
+            let events = prev.map(|p| changes(&p, &cur, t.state)).unwrap_or_default();
+            let when = now_s();
+            println!(
+                "[{when}] drive {} {}: health {} temp {} {}",
+                d.index,
+                d.drive.identity.model,
+                r.health.map(|h| format!("{h}%")).unwrap_or_else(|| "-".into()),
+                d.drive.temperature_c.map(|c| format!("{c}°C")).unwrap_or_else(|| "-".into()),
+                if events.is_empty() { "ok".to_string() } else { format!("ALERT: {}", events.join("; ")) }
+            );
+            if let (Some(cmd), false) = (exec, events.is_empty()) {
+                run_alert(cmd, &d, &events);
+            }
+            if let (Some(url), false) = (hook, events.is_empty()) {
+                let id = &d.drive.identity;
+                let json = notify::payload(&id.model, &id.serial, d.index, r.health, d.drive.temperature_c, &events);
+                let plain = format!("Drive {} {}: {}", d.index, id.model, events.join("; "));
+                if let Err(e) = notify::webhook(url, &plain, &json) {
+                    eprintln!("webhook failed: {e}");
+                }
+            }
+        }
+        if once {
+            return ExitCode::SUCCESS;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
+}
+
+/// Runs the user's alert command with details in environment variables (no shell interpolation of drive data).
+fn run_alert(cmd: &str, d: &Detected, events: &[String]) {
+    let mut parts = cmd.split_whitespace();
+    let Some(prog) = parts.next() else { return };
+    let res = std::process::Command::new(prog)
+        .args(parts)
+        .env("DVG_DRIVE_INDEX", d.index.to_string())
+        .env("DVG_MODEL", &d.drive.identity.model)
+        .env("DVG_SERIAL", &d.drive.identity.serial)
+        .env("DVG_EVENTS", events.join("; "))
+        .status();
+    if let Err(e) = res {
+        eprintln!("alert command failed: {e}");
+    }
+}
+
+/// Shows the recorded history of drive N and the remaining-lifetime estimate.
+fn history(pick: Option<u32>, _args: &[String]) -> ExitCode {
+    let Some(n) = need_drive(pick, "history") else { return ExitCode::from(2) };
+    let Some(d) = detect_all().into_iter().find(|d| d.index == n) else {
+        eprintln!("no drive {n}");
+        return ExitCode::from(1);
+    };
+    let path = data_dir().join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
+    let recs = match dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY).and_then(|mut r| r.read_all()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("no history for drive {n} ({}): {e} — run `dvg watch` first", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    println!("{} samples for {} in {}", recs.len(), d.drive.identity.model, path.display());
+    for r in recs.iter().rev().take(10).rev() {
+        println!(
+            "  t={}  health {:>4}  temp {:>5}  problems {}  power-on {} h",
+            r.time_s,
+            r.health.map(|h| format!("{h}%")).unwrap_or_else(|| "-".into()),
+            r.temp_c.map(|c| format!("{c}°C")).unwrap_or_else(|| "-".into()),
+            r.problems,
+            r.power_on_hours
+        );
+    }
+    let samples: Vec<dv_core::life::Sample> = recs.iter().filter_map(|r| r.health.map(|h| dv_core::life::Sample { t_s: r.time_s, health: h })).collect();
+    let input = dv_core::LifetimeInput {
+        power_on_seconds: d.drive.power_on_hours.unwrap_or(0).saturating_mul(3600),
+        health: health_of(&d).health,
+        samples: &samples,
+        thermal_penalty_days: 0,
+    };
+    let e = dv_core::estimate_lifetime(&input, &dv_core::LifetimeParams::default());
+    println!(
+        "estimated remaining lifetime: {}{} days ({:?}{}{})",
+        if e.more_than_cap { "more than " } else { "" },
+        e.remaining_days,
+        e.basis,
+        if e.confident { ", measured trend" } else { ", not enough history for a trend" },
+        e.slope_per_day.map(|s| format!(", {s:+.3} health/day")).unwrap_or_default()
+    );
+    ExitCode::SUCCESS
+}
+
+/// Installs or removes the background monitor (needs Administrator / root).
+fn service_cmd(args: &[String]) -> ExitCode {
+    let action = args.get(1).map(String::as_str).unwrap_or("");
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "dvg".into());
+    let interval = arg_value(args, "--interval").and_then(|s| s.parse().ok()).unwrap_or(600u64);
+    let wargs = service::watch_args(interval, arg_value(args, "--webhook"));
+    let run = |prog: &str, a: &[String]| match std::process::Command::new(prog).args(a).status() {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(s) => {
+            eprintln!("{prog} failed ({s}); run from an elevated shell");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("cannot run {prog}: {e}");
+            ExitCode::from(1)
+        }
+    };
+    match (action, cfg!(windows)) {
+        ("install", true) => run("schtasks", &service::windows_install_args(&exe, &wargs)),
+        ("uninstall", true) => run("schtasks", &service::windows_uninstall_args()),
+        ("install", false) => match std::fs::write(service::UNIT_PATH, service::systemd_unit(&exe, &wargs)) {
+            Ok(()) => run("systemctl", &["enable".into(), "--now".into(), "disk-vanguard.service".into()]),
+            Err(e) => {
+                eprintln!("cannot write {}: {e} (run as root)", service::UNIT_PATH);
+                ExitCode::from(1)
+            }
+        },
+        ("uninstall", false) => {
+            let c = run("systemctl", &["disable".into(), "--now".into(), "disk-vanguard.service".into()]);
+            let _ = std::fs::remove_file(service::UNIT_PATH);
+            c
+        }
+        _ => {
+            eprintln!("usage: dvg service install|uninstall [--interval SECONDS] [--webhook URL]");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Device self-test: `status` is read-only; starting or aborting needs the drive serial typed as confirmation.
+fn selftest(pick: Option<u32>, args: &[String]) -> ExitCode {
+    let Some(n) = need_drive(pick, "selftest") else { return ExitCode::from(2) };
+    let action = args.get(2).map(String::as_str).unwrap_or("status");
+    let mut c = match dv_detect::open_control(n) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("drive {n}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if action == "status" {
+        return match c.status() {
+            Ok(s) => {
+                match s.running {
+                    Some(p) => println!("self-test running: {p}% complete"),
+                    None => println!("no self-test running"),
+                }
+                match s.last {
+                    Some((kind, result, hours, lba)) => println!("last: {kind} test, {result}, at {hours} power-on hours{}", lba.map(|l| format!(", first failing LBA {l}")).unwrap_or_default()),
+                    None => println!("no completed self-tests recorded"),
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("status: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    let Some(test) = dv_detect::SelfTest::parse(action) else {
+        eprintln!("unknown self-test {action:?}: use status, short, extended or abort");
+        return ExitCode::from(2);
+    };
+    let id = &c.drive.identity;
+    eprintln!("{action} self-test on {} (S/N {}).", id.model, id.serial);
+    eprintln!("The drive stays usable while the test runs in the background; it does not modify data.");
+    let typed = match arg_value(args, "--confirm") {
+        Some(s) => s.to_string(),
+        None => {
+            eprint!("Type the serial number to confirm: ");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            line
+        }
+    };
+    let Some(conf) = dv_safety::Confirmation::check(c.drive.id, &id.serial, &typed) else {
+        eprintln!("serial number did not match; nothing was sent");
+        return ExitCode::from(3);
+    };
+    let cap = dv_safety::Capability::confirmed(conf, dv_safety::Class::StateChanging);
+    match c.start(test, &cap) {
+        Ok(()) => {
+            println!("{action} self-test started; check progress with `dvg selftest {n} status`");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("could not start the self-test: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Writes a report of every drive (default: HTML to dvg-report-<time>.html).
+fn report(args: &[String]) -> ExitCode {
+    let fmt = arg_value(args, "--format").and_then(dv_report::Format::parse).unwrap_or(dv_report::Format::Html);
+    let opts = dv_report::Options { redact_serials: args.iter().any(|a| a == "--redact"), generated_at: now_s() };
+    let text = dv_report::render(&detect_all(), fmt, &opts);
+    let out = arg_value(args, "--out").map(String::from).unwrap_or_else(|| format!("dvg-report-{}.{}", opts.generated_at, fmt.extension()));
+    if out == "-" {
+        print(&text);
+        return ExitCode::SUCCESS;
+    }
+    match std::fs::write(&out, text) {
+        Ok(()) => {
+            println!("report written to {out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("cannot write {out}: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_else(|| "null".into())
+}
+
+fn json(all: &[Detected]) -> String {
+    let mut o = String::from("[\n");
+    for (i, d) in all.iter().enumerate() {
+        let id = &d.drive.identity;
+        let r = health_of(d);
+        let t = evaluate_temperature(&d.drive);
+        let reasons: Vec<String> = r
+            .reasons
+            .iter()
+            .map(|x| format!("{{\"indicator\":{},\"value\":{},\"penalty\":{}}}", esc(&format!("{:?}", x.indicator)), x.value, x.penalty))
+            .collect();
+        let _ = write!(
+            o,
+            "  {{\"index\":{},\"path\":{},\"via\":{},\"model\":{},\"serial\":{},\"firmware\":{},\"capacity_bytes\":{},\"bus\":{},\"media\":{},\"health\":{},\"status\":{},\"reasons\":[{}],\"temperature_c\":{},\"temperature_state\":{},\"power_on_hours\":{},\"power_cycles\":{},\"notes\":[{}]}}",
+            d.index,
+            esc(&d.path),
+            esc(d.via),
+            esc(&id.model),
+            esc(&id.serial),
+            esc(&id.firmware),
+            id.capacity_bytes,
+            esc(&format!("{:?}", id.bus)),
+            esc(&format!("{:?}", id.media)),
+            opt(r.health),
+            esc(status_word(&r)),
+            reasons.join(","),
+            opt(t.current_c),
+            esc(&format!("{:?}", t.state)),
+            opt(d.drive.power_on_hours),
+            opt(d.drive.power_cycles),
+            d.notes.iter().map(|n| esc(n)).collect::<Vec<_>>().join(","),
+        );
+        o.push_str(if i + 1 < all.len() { ",\n" } else { "\n" });
+    }
+    o.push_str("]\n");
+    o
+}

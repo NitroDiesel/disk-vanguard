@@ -1,0 +1,213 @@
+//! Detection: platform enumeration, transport probing, and reading identity + health into `dv_core::Drive`.
+//!
+//! [`detect_all`] is read-only end to end: it sends only commands `dv-safety` classifies as read-only and never holds
+//! a capability.
+
+pub mod block;
+pub mod control;
+pub mod read;
+
+pub use block::{open_reader, BlockRead};
+pub use control::{open_control, Control, SelfTest, SelfTestStatus};
+pub use read::{read_ata, read_nvme, read_scsi, ReadError};
+use dv_core::Drive;
+
+/// One drive found on this machine.
+#[derive(Debug, Clone)]
+pub struct Detected {
+    /// OS-level index (`PhysicalDriveN` on Windows, sorted position on Linux).
+    pub index: u32,
+    /// Device path used.
+    pub path: String,
+    /// Transport that produced the data ("nvme", "ata-pt", "smart-ioctl", "sat", "scsi", "descriptor").
+    pub via: &'static str,
+    pub drive: Drive,
+    /// Problems met while reading (the drive is still listed with what was available).
+    pub notes: Vec<String>,
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use dv_core::{BusKind, Identity, MediaKind, SmartSource};
+    use dv_win::{probe, BusType, DriveInfo};
+
+    fn bus_kind(b: BusType) -> BusKind {
+        match b {
+            BusType::Nvme => BusKind::Nvme,
+            BusType::Sata => BusKind::Sata,
+            BusType::Ata | BusType::Atapi => BusKind::Ata,
+            BusType::Usb => BusKind::Usb,
+            BusType::Sas => BusKind::Sas,
+            BusType::Scsi | BusType::Raid | BusType::Fibre | BusType::Iscsi => BusKind::Scsi,
+            BusType::Sd | BusType::Mmc => BusKind::Mmc,
+            _ => BusKind::Unknown,
+        }
+    }
+
+    /// Identity from the storage descriptor alone, for drives no pass-through reaches.
+    fn from_descriptor(info: &DriveInfo) -> Drive {
+        let d = &info.device;
+        let mut model = d.vendor.clone();
+        if !model.is_empty() && !d.product.is_empty() {
+            model.push(' ');
+        }
+        model.push_str(&d.product);
+        let identity = Identity {
+            model,
+            serial: d.serial.trim_end_matches('.').to_string(),
+            firmware: d.revision.clone(),
+            capacity_bytes: info.size_bytes.unwrap_or(0),
+            bus: bus_kind(d.bus_type),
+            media: if d.bus_type == BusType::Nvme { MediaKind::Nvme } else { MediaKind::Unknown },
+            rpm: None,
+        };
+        Drive::new(identity, SmartSource::None)
+    }
+
+    pub fn detect_all() -> Vec<Detected> {
+        dv_win::enumerate().into_iter().map(detect_one).collect()
+    }
+
+    fn detect_one(info: DriveInfo) -> Detected {
+        let mut notes = Vec::new();
+        let mut set = probe(info.index, info.device.bus_type);
+        let out = |via: &'static str, r: Result<Drive, ReadError>, notes: &mut Vec<String>| match r {
+            Ok(mut d) => {
+                if d.identity.capacity_bytes == 0 {
+                    d.identity.capacity_bytes = info.size_bytes.unwrap_or(0);
+                }
+                if d.identity.bus == BusKind::Sata && info.device.bus_type == BusType::Usb {
+                    d.identity.bus = BusKind::Usb;
+                }
+                Some((via, d))
+            }
+            Err(e) => {
+                notes.push(format!("{via}: {e}"));
+                None
+            }
+        };
+        let identify = core::mem::take(&mut set.identify);
+        let found = if let Some(t) = set.nvme.as_mut() {
+            out("nvme", read_nvme(t, Some(&identify)), &mut notes)
+        } else if let Some(t) = set.ata.as_mut() {
+            out("ata-pt", read_ata(t, Some(&identify)), &mut notes)
+        } else if let Some(t) = set.smart.as_mut() {
+            out("smart-ioctl", read_ata(t, Some(&identify)), &mut notes)
+        } else if let Some(t) = set.sat.as_mut() {
+            out("sat", read_ata(t, Some(&identify)), &mut notes)
+        } else if let Some(t) = set.usb_nvme.as_mut() {
+            out("usb-nvme", read_nvme(t, Some(&identify)), &mut notes)
+        } else if let Some(t) = set.scsi.as_mut() {
+            out("scsi", read_scsi(t), &mut notes)
+        } else {
+            notes.push("no pass-through transport answered (run as Administrator for SMART data)".into());
+            None
+        };
+        // Extended compatibility backend: only when the native engine got nothing and smartmontools is installed.
+        let found = found.or_else(|| {
+            let c = dv_compat::Compat::locate()?;
+            match c.read(&dv_compat::Compat::device_for(info.index, None), None) {
+                Ok(d) => Some(("compat", d)),
+                Err(e) => {
+                    notes.push(format!("compat: {e}"));
+                    None
+                }
+            }
+        });
+        let (via, drive) = found.unwrap_or(("descriptor", from_descriptor(&info)));
+        set.set_device_id(drive.id);
+        Detected { index: info.index, path: info.path, via, drive, notes }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use dv_core::{Identity, MediaKind, SmartSource};
+    use dv_linux::{enumerate, DevKind, NvmeDevice, SgDevice};
+    use dv_safety::DeviceId;
+    use dv_transport::SatOverScsi;
+
+    pub fn detect_all() -> Vec<Detected> {
+        let Ok(devs) = enumerate() else { return Vec::new() };
+        devs.into_iter()
+            .enumerate()
+            .map(|(i, dev)| {
+                let tmp = DeviceId(0x5EED_0000_0000_0000 | i as u64);
+                let mut notes = Vec::new();
+                let res = match dev.kind {
+                    DevKind::Nvme => NvmeDevice::open(&dev.command_node, tmp)
+                        .map_err(|e| notes.push(format!("open: {e}")))
+                        .ok()
+                        .and_then(|mut t| read_nvme(&mut t, None).map_err(|e| notes.push(e.to_string())).ok())
+                        .map(|d| ("nvme", d)),
+                    DevKind::Scsi | DevKind::Mmc => SgDevice::open(&dev.command_node, tmp)
+                        .map_err(|e| notes.push(format!("open: {e}")))
+                        .ok()
+                        .and_then(|t| {
+                            let mut sat = SatOverScsi(t);
+                            match read_ata(&mut sat, None) {
+                                Ok(d) => Some(("sat", d)),
+                                Err(e) => {
+                                    notes.push(format!("sat: {e}"));
+                                    // NVMe SSD in a USB enclosure: try the bridge vendor commands (read-only).
+                                    let mut inner = sat.0;
+                                    for bridge in [dv_proto::usb::NvmeBridge::ASMedia, dv_proto::usb::NvmeBridge::Realtek, dv_proto::usb::NvmeBridge::JMicron] {
+                                        let mut b = dv_transport::NvmeOverUsb { inner, bridge };
+                                        if let Ok(d) = read_nvme(&mut b, None) {
+                                            if !d.identity.model.is_empty() {
+                                                return Some(("usb-nvme", d));
+                                            }
+                                        }
+                                        inner = b.inner;
+                                    }
+                                    read_scsi(&mut inner).map_err(|e| notes.push(e.to_string())).ok().map(|d| ("scsi", d))
+                                }
+                            }
+                        }),
+                };
+                let res = res.or_else(|| {
+                    let c = dv_compat::Compat::locate()?;
+                    c.read(&dev.command_node.display().to_string(), None).map_err(|e| notes.push(format!("compat: {e}"))).ok().map(|d| ("compat", d))
+                });
+                let (via, drive) = res.unwrap_or_else(|| {
+                    let identity = Identity {
+                        model: format!("{} {}", dev.vendor, dev.model).trim().to_string(),
+                        serial: dev.serial.clone(),
+                        firmware: String::new(),
+                        capacity_bytes: dev.size_bytes,
+                        bus: dv_core::BusKind::Unknown,
+                        media: match (dev.kind, dev.rotational) {
+                            (DevKind::Nvme, _) => MediaKind::Nvme,
+                            (_, Some(true)) => MediaKind::Hdd,
+                            (_, Some(false)) => MediaKind::Ssd,
+                            _ => MediaKind::Unknown,
+                        },
+                        rpm: None,
+                    };
+                    ("sysfs", Drive::new(identity, SmartSource::None))
+                });
+                Detected { index: i as u32, path: dev.command_node.display().to_string(), via, drive, notes }
+            })
+            .collect()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod platform {
+    use super::*;
+    pub fn detect_all() -> Vec<Detected> {
+        Vec::new()
+    }
+}
+
+/// Finds every drive and reads its identity and health (read-only). Hardware RAID members reported by an
+/// installed vendor tool are appended with indices from 1000.
+pub fn detect_all() -> Vec<Detected> {
+    let mut v = platform::detect_all();
+    for (i, m) in dv_raid::scan().into_iter().enumerate() {
+        v.push(Detected { index: 1000 + i as u32, path: m.location.clone(), via: m.tool, drive: m.to_drive(), notes: vec![format!("RAID member, state {}", m.state)] });
+    }
+    v
+}

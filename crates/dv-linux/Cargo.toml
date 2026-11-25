@@ -1,0 +1,18 @@
+[package]
+name = "dv-linux"
+description = "Linux storage I/O: SG_IO (SCSI, SAT), NVMe admin ioctl, sysfs enumeration. The only crate with unsafe code on Linux."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dv-proto.workspace = true
+dv-safety.workspace = true
+dv-transport.workspace = true
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

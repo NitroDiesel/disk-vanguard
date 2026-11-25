@@ -1,0 +1,13 @@
+[package]
+name = "dv-report"
+description = "Drive reports: self-contained HTML, JSON and Markdown."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dv-core.workspace = true
+dv-detect.workspace = true
+
+[lints]
+workspace = true

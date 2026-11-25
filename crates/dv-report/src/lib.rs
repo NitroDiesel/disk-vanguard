@@ -1,0 +1,322 @@
+//! Reports for one machine: a self-contained HTML page (no external assets, safe to e-mail or attach to a ticket),
+//! machine-readable JSON, and Markdown for issue trackers. Serial numbers can be redacted for public sharing.
+
+use std::fmt::Write as _;
+
+use dv_core::{assess, evaluate_temperature, generic_name, HealthParams, HealthReport, SmartSource, Status, TempState};
+use dv_detect::Detected;
+
+/// Output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Html,
+    Json,
+    Markdown,
+}
+
+impl Format {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "html" | "htm" => Format::Html,
+            "json" => Format::Json,
+            "md" | "markdown" => Format::Markdown,
+            _ => return None,
+        })
+    }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Html => "html",
+            Format::Json => "json",
+            Format::Markdown => "md",
+        }
+    }
+}
+
+/// Report options.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Replace serial numbers with a short non-reversible tag.
+    pub redact_serials: bool,
+    /// Seconds since the Unix epoch, printed as the report time.
+    pub generated_at: u64,
+}
+
+struct Row<'a> {
+    d: &'a Detected,
+    health: HealthReport,
+    serial: String,
+}
+
+fn rows<'a>(drives: &'a [Detected], o: &Options) -> Vec<Row<'a>> {
+    drives
+        .iter()
+        .map(|d| Row {
+            d,
+            health: assess(&d.drive, &HealthParams::default()),
+            serial: if o.redact_serials { redact(&d.drive.identity.serial) } else { d.drive.identity.serial.clone() },
+        })
+        .collect()
+}
+
+/// `****` plus the last 4 characters of a short hash, so two drives stay distinguishable.
+pub fn redact(serial: &str) -> String {
+    let h = serial.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("****{:04X}", h & 0xFFFF)
+}
+
+fn status(r: &HealthReport) -> &'static str {
+    match r.status() {
+        Some(Status::Good) => "Healthy",
+        Some(Status::Warning) => "Degraded",
+        Some(Status::Critical) => "Critical",
+        None => "Unknown",
+    }
+}
+
+fn esc_html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn esc_json(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "—".into();
+    }
+    let g = bytes as f64 / 1e9;
+    if g >= 1000.0 { format!("{:.2} TB", g / 1000.0) } else { format!("{g:.1} GB") }
+}
+
+/// Renders the report.
+pub fn render(drives: &[Detected], format: Format, o: &Options) -> String {
+    match format {
+        Format::Html => html(drives, o),
+        Format::Json => json(drives, o),
+        Format::Markdown => markdown(drives, o),
+    }
+}
+
+fn json(drives: &[Detected], o: &Options) -> String {
+    let mut s = format!("{{\n  \"generator\": \"Disk Vanguard {}\",\n  \"generated_at\": {},\n  \"drives\": [\n", env!("CARGO_PKG_VERSION"), o.generated_at);
+    let rs = rows(drives, o);
+    for (i, r) in rs.iter().enumerate() {
+        let id = &r.d.drive.identity;
+        let t = evaluate_temperature(&r.d.drive);
+        let reasons: Vec<String> = r.health.reasons.iter().map(|x| format!("{{\"indicator\":{},\"value\":{},\"penalty\":{}}}", esc_json(&format!("{:?}", x.indicator)), x.value, x.penalty)).collect();
+        let smart = match &r.d.drive.smart {
+            SmartSource::Ata(sd) => {
+                let a: Vec<String> = sd
+                    .iter()
+                    .map(|a| format!("{{\"id\":{},\"name\":{},\"current\":{},\"worst\":{},\"threshold\":{},\"raw\":{},\"prefailure\":{},\"failing\":{}}}", a.id, esc_json(generic_name(a.id).unwrap_or("Vendor specific")), a.current, a.worst, a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), a.raw48(), a.prefailure(), a.failing_now()))
+                    .collect();
+                format!("{{\"type\":\"ata\",\"attributes\":[{}]}}", a.join(","))
+            }
+            SmartSource::Nvme(h) => format!(
+                "{{\"type\":\"nvme\",\"critical_warning\":{},\"temperature_k\":{},\"available_spare\":{},\"available_spare_threshold\":{},\"percentage_used\":{},\"data_units_read\":{},\"data_units_written\":{},\"power_cycles\":{},\"power_on_hours\":{},\"unsafe_shutdowns\":{},\"media_errors\":{},\"error_log_entries\":{}}}",
+                h.critical_warning, h.temperature_k, h.available_spare, h.available_spare_threshold, h.percentage_used, h.data_units_read, h.data_units_written, h.power_cycles, h.power_on_hours, h.unsafe_shutdowns, h.media_errors, h.error_log_entries
+            ),
+            SmartSource::Scsi(_) => "{\"type\":\"scsi\"}".into(),
+            SmartSource::None => "null".into(),
+        };
+        let _ = write!(
+            s,
+            "    {{\"index\":{},\"model\":{},\"serial\":{},\"firmware\":{},\"capacity_bytes\":{},\"bus\":{},\"media\":{},\"health\":{},\"status\":{},\"reasons\":[{}],\"temperature_c\":{},\"temperature_state\":{},\"power_on_hours\":{},\"power_cycles\":{},\"smart\":{}}}",
+            r.d.index,
+            esc_json(&id.model),
+            esc_json(&r.serial),
+            esc_json(&id.firmware),
+            id.capacity_bytes,
+            esc_json(&format!("{:?}", id.bus)),
+            esc_json(&format!("{:?}", id.media)),
+            r.health.health.map(|h| h.to_string()).unwrap_or_else(|| "null".into()),
+            esc_json(status(&r.health)),
+            reasons.join(","),
+            t.current_c.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            esc_json(&format!("{:?}", t.state)),
+            r.d.drive.power_on_hours.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            r.d.drive.power_cycles.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            smart
+        );
+        s.push_str(if i + 1 < rs.len() { ",\n" } else { "\n" });
+    }
+    s.push_str("  ]\n}\n");
+    s
+}
+
+fn markdown(drives: &[Detected], o: &Options) -> String {
+    let mut s = format!("# Disk Vanguard report\n\nGenerated by Disk Vanguard {} at unix time {}.\n\n", env!("CARGO_PKG_VERSION"), o.generated_at);
+    s.push_str("| # | Model | Serial | Capacity | Bus | Health | Status | Temp | Power-on |\n|---|---|---|---|---|---|---|---|---|\n");
+    let rs = rows(drives, o);
+    for r in &rs {
+        let id = &r.d.drive.identity;
+        let _ = writeln!(
+            s,
+            "| {} | {} | `{}` | {} | {:?} | {} | {} | {} | {} |",
+            r.d.index,
+            id.model,
+            r.serial,
+            size(id.capacity_bytes),
+            id.bus,
+            r.health.health.map(|h| format!("{h}%")).unwrap_or_else(|| "—".into()),
+            status(&r.health),
+            r.d.drive.temperature_c.map(|t| format!("{t} °C")).unwrap_or_else(|| "—".into()),
+            r.d.drive.power_on_hours.map(|h| format!("{h} h")).unwrap_or_else(|| "—".into()),
+        );
+    }
+    for r in &rs {
+        if r.health.reasons.is_empty() {
+            continue;
+        }
+        let _ = writeln!(s, "\n## {}: why the score is {}%\n", r.d.drive.identity.model, r.health.health.unwrap_or(0));
+        for x in &r.health.reasons {
+            let _ = writeln!(s, "- −{} · {:?} (value {})", x.penalty, x.indicator, x.value);
+        }
+    }
+    s
+}
+
+const CSS: &str = "*{box-sizing:border-box}body{margin:0;background:#07080b;color:#e6eaf1;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif;padding:40px 24px}main{max-width:1080px;margin:0 auto}h1{font-weight:600;font-size:28px;margin:0 0 4px}.sub{color:#6b7688;margin:0 0 28px}.card{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:18px;padding:6px;margin-bottom:18px}.core{background:#0e1117;border-radius:14px;padding:22px}.top{display:flex;gap:22px;align-items:center}.ring{width:96px;height:96px;border-radius:50%;display:grid;place-items:center;font:600 26px ui-monospace,Consolas,monospace}.model{font-size:19px;font-weight:600}.meta{color:#a4aebe;font:12.5px ui-monospace,Consolas,monospace}.pill{display:inline-block;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:600;margin-right:6px}.eyebrow{text-transform:uppercase;letter-spacing:.18em;font-size:10.5px;color:#6b7688;margin:18px 0 8px}table{width:100%;border-collapse:collapse;font:12.5px ui-monospace,Consolas,monospace}td,th{padding:6px 8px;text-align:left;border-bottom:1px solid rgba(255,255,255,.05)}th{color:#6b7688;font-weight:500;font-family:ui-sans-serif,system-ui,sans-serif;text-transform:uppercase;letter-spacing:.08em;font-size:10.5px}.ok{color:#34d399}.warn{color:#f5b041}.crit{color:#fb607a}footer{color:#6b7688;font-size:12px;margin-top:28px}";
+
+fn color_for(h: Option<u8>) -> (&'static str, &'static str) {
+    match h {
+        Some(h) if h >= 75 => ("#34d399", "ok"),
+        Some(h) if h >= 40 => ("#f5b041", "warn"),
+        Some(_) => ("#fb607a", "crit"),
+        None => ("#6b7688", ""),
+    }
+}
+
+fn html(drives: &[Detected], o: &Options) -> String {
+    let mut s = String::with_capacity(16 * 1024);
+    let _ = write!(s, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Disk Vanguard report</title><style>{CSS}</style></head><body><main>");
+    let _ = write!(s, "<h1>Disk Vanguard report</h1><p class=\"sub\">{} drive(s) · generated by Disk Vanguard {} · unix time {}</p>", drives.len(), env!("CARGO_PKG_VERSION"), o.generated_at);
+    for r in rows(drives, o) {
+        let id = &r.d.drive.identity;
+        let (col, cls) = color_for(r.health.health);
+        let h = r.health.health.unwrap_or(0);
+        let t = evaluate_temperature(&r.d.drive);
+        let tcls = match t.state {
+            TempState::Critical => "crit",
+            TempState::Warning => "warn",
+            _ => "ok",
+        };
+        let _ = write!(
+            s,
+            "<section class=\"card\"><div class=\"core\"><div class=\"top\"><div class=\"ring\" style=\"background:conic-gradient({col} {h}%, #1a1f2a 0);\"><div style=\"width:78px;height:78px;border-radius:50%;background:#0e1117;display:grid;place-items:center\">{}</div></div><div><div class=\"model\">{}</div><div class=\"meta\">S/N {} · FW {} · {} · {:?} · {:?}</div><div style=\"margin-top:8px\"><span class=\"pill {cls}\" style=\"border:1px solid {col}55;background:{col}18\">{}</span><span class=\"pill {tcls}\" style=\"border:1px solid #ffffff22\">{}</span><span class=\"pill\" style=\"border:1px solid #ffffff22;color:#a4aebe\">{}</span></div></div></div>",
+            r.health.health.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+            esc_html(&id.model),
+            esc_html(&r.serial),
+            esc_html(&id.firmware),
+            size(id.capacity_bytes),
+            id.bus,
+            id.media,
+            status(&r.health),
+            t.current_c.map(|v| format!("{v} °C")).unwrap_or_else(|| "temp —".into()),
+            r.d.drive.power_on_hours.map(|v| format!("{v} h powered on")).unwrap_or_default(),
+        );
+        s.push_str("<div class=\"eyebrow\">Why this score</div>");
+        if r.health.reasons.is_empty() {
+            s.push_str("<div class=\"ok\">No deductions.</div>");
+        } else {
+            s.push_str("<table><tr><th>Penalty</th><th>Indicator</th><th>Value</th></tr>");
+            for x in &r.health.reasons {
+                let _ = write!(s, "<tr><td class=\"warn\">−{}</td><td>{:?}</td><td>{}</td></tr>", x.penalty, x.indicator, x.value);
+            }
+            s.push_str("</table>");
+        }
+        match &r.d.drive.smart {
+            SmartSource::Ata(sd) => {
+                s.push_str("<div class=\"eyebrow\">S.M.A.R.T. attributes</div><table><tr><th>ID</th><th>Attribute</th><th>Cur</th><th>Worst</th><th>Thr</th><th>Raw</th><th>State</th></tr>");
+                for a in sd.iter() {
+                    let _ = write!(
+                        s,
+                        "<tr><td>{:02X}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td></tr>",
+                        a.id,
+                        esc_html(generic_name(a.id).unwrap_or("Vendor specific")),
+                        a.current,
+                        a.worst,
+                        a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                        a.raw48(),
+                        if a.failing_now() { "crit" } else { "ok" },
+                        if a.failing_now() { "FAILING" } else { "ok" }
+                    );
+                }
+                s.push_str("</table>");
+            }
+            SmartSource::Nvme(hl) => {
+                s.push_str("<div class=\"eyebrow\">NVMe health log</div><table>");
+                let rows = [
+                    ("Critical warning", format!("0x{:02X}", hl.critical_warning)),
+                    ("Percentage used", format!("{} %", hl.percentage_used)),
+                    ("Available spare", format!("{} % (threshold {} %)", hl.available_spare, hl.available_spare_threshold)),
+                    ("Data read", format!("{:.2} TB", hl.bytes_read() as f64 / 1e12)),
+                    ("Data written", format!("{:.2} TB", hl.bytes_written() as f64 / 1e12)),
+                    ("Power cycles", hl.power_cycles.to_string()),
+                    ("Power-on hours", hl.power_on_hours.to_string()),
+                    ("Unsafe shutdowns", hl.unsafe_shutdowns.to_string()),
+                    ("Media / integrity errors", hl.media_errors.to_string()),
+                    ("Error log entries", hl.error_log_entries.to_string()),
+                ];
+                for (k, v) in rows {
+                    let _ = write!(s, "<tr><th style=\"width:40%\">{k}</th><td>{v}</td></tr>");
+                }
+                s.push_str("</table>");
+            }
+            _ => {}
+        }
+        s.push_str("</div></section>");
+    }
+    s.push_str("<footer>Read-only report. Every command Disk Vanguard sends is checked by a default-deny safety classifier.</footer></main></body></html>\n");
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dv_core::{BusKind, Drive, Identity, MediaKind};
+
+    fn sample() -> Vec<Detected> {
+        let id = Identity { model: "Test <SSD>".into(), serial: "SN\"1".into(), firmware: "1.0".into(), capacity_bytes: 500_000_000_000, bus: BusKind::Nvme, media: MediaKind::Nvme, rpm: None };
+        vec![Detected { index: 0, path: "test".into(), via: "fixture", drive: Drive::new(id, SmartSource::None), notes: vec![] }]
+    }
+
+    #[test]
+    fn html_escapes_and_is_self_contained() {
+        let h = render(&sample(), Format::Html, &Options::default());
+        assert!(h.contains("Test &lt;SSD&gt;"));
+        assert!(!h.contains("<script"));
+        assert!(!h.contains("http://") && !h.contains("https://"), "no external assets");
+    }
+
+    #[test]
+    fn json_escapes_and_redacts() {
+        let j = render(&sample(), Format::Json, &Options { redact_serials: true, generated_at: 1 });
+        assert!(j.contains("\"model\":\"Test <SSD>\""));
+        assert!(!j.contains("SN\\\"1"));
+        assert!(j.contains("\"serial\":\"****"));
+        assert!(j.contains("\"health\":null"));
+    }
+
+    #[test]
+    fn format_parsing() {
+        assert_eq!(Format::parse("MD"), Some(Format::Markdown));
+        assert_eq!(Format::parse("xml"), None);
+        assert_eq!(redact("A"), redact("A"));
+        assert_ne!(redact("A"), redact("B"));
+    }
+}

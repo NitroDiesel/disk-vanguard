@@ -1,0 +1,22 @@
+[package]
+name = "dv-cli"
+description = "dvg: Disk Vanguard command-line interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dvg"
+path = "src/main.rs"
+
+[dependencies]
+dv-core.workspace = true
+dv-detect.workspace = true
+dv-proto.workspace = true
+dv-tests.workspace = true
+dv-history.workspace = true
+dv-report.workspace = true
+dv-safety.workspace = true
+
+[lints]
+workspace = true
