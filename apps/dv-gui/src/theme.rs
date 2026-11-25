@@ -258,7 +258,7 @@ pub fn small(s: impl Into<String>, c: Color32) -> RichText {
     RichText::new(s).font(FontId::new(11.5, FontFamily::Proportional)).color(c)
 }
 
-/// Status colour for a health percentage (HDS bands: ≥ 75 good, ≥ 40 warning, below that critical).
+/// Status colour for a health percentage (bands: ≥ 75 good, ≥ 40 warning, below that critical).
 pub fn health_color(h: Option<u8>) -> Color32 {
     match h {
         Some(h) if h >= 75 => p().good,
@@ -325,7 +325,7 @@ pub fn tool(ui: &mut Ui, icon: &str, tip: &str, enabled: bool) -> egui::Response
 
 // ------------------------------------------------------------------------------------------------ bars and charts
 
-/// Solid status bar with the value drawn centred on it (the HDS "Health: [ 92 % ]" bar).
+/// Solid status bar with the value drawn centred on it (the "Health: [ 92 % ]" bar on disk cards).
 pub fn value_bar(ui: &mut Ui, w: f32, h: f32, frac: f32, color: Color32, text: &str) -> Rect {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
     paint_value_bar(ui.painter(), rect, frac, color, text, (h * 0.62).clamp(10.0, 14.0));
@@ -363,7 +363,7 @@ pub fn paint_meter(pt: &egui::Painter, rect: Rect, frac: f32, color: Color32) {
     }
 }
 
-/// Line chart with point markers and value labels (the HDS health / temperature graph). `labels` are x-axis texts.
+/// Line chart with point markers and value labels (health and temperature history). `labels` are x-axis texts.
 pub fn line_chart(ui: &mut Ui, height: f32, values: &[f32], max: f32, color: Color32, labels: &[String]) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     let pt = ui.painter();
