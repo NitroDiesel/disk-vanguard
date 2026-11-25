@@ -100,6 +100,37 @@ impl<T: ScsiTransport> AtaTransport for SatOverScsi<T> {
     }
 }
 
+/// IDENTIFY and SMART reads through a legacy USB-to-ATA bridge (JMicron JM203xx, Cypress, Sunplus, I-O DATA, Logitec,
+/// Prolific), carried in the bridge's vendor SCSI CDB. As with [`NvmeOverUsb`], the ATA command is authorized by
+/// `send_ata`; the vendor CDB is only built here, and only for the single-sector reads in
+/// [`dv_proto::usb::ata_supported`].
+#[derive(Debug)]
+pub struct AtaOverUsb<T> {
+    pub inner: T,
+    pub bridge: dv_proto::usb::AtaBridge,
+}
+
+impl<T: Target> Target for AtaOverUsb<T> {
+    fn device_id(&self) -> DeviceId {
+        self.inner.device_id()
+    }
+}
+
+impl<T: ScsiTransport> AtaTransport for AtaOverUsb<T> {
+    fn raw_ata(&mut self, cmd: &AtaCommand, buf: &mut [u8]) -> Result<(AtaStatus, usize)> {
+        use dv_proto::usb;
+        if !usb::ata_supported(cmd) || buf.len() < 512 {
+            return Err(Error::Unsupported);
+        }
+        let mut sense = [0u8; 32];
+        let n = self.inner.raw_scsi(&usb::ata_cdb(self.bridge, cmd), &mut buf[..512], &mut sense)?;
+        if n < 512 || (cmd.command == dv_proto::ata::op::IDENTIFY_DEVICE && !usb::plausible_identify(buf)) {
+            return Err(Error::BadResponse("bridge did not return ATA data"));
+        }
+        Ok((AtaStatus::default(), n))
+    }
+}
+
 /// NVMe Identify and SMART / Health reads through a USB-to-NVMe bridge (JMicron, ASMedia, Realtek), carried in the
 /// bridge's vendor SCSI CDBs. The NVMe command is authorized by `send_nvme` first; the vendor CDBs themselves are
 /// unknown to the SCSI classifier, so they are only ever built here, from an already authorized read.
@@ -132,5 +163,45 @@ impl<T: ScsiTransport> NvmeTransport for NvmeOverUsb<T> {
             }
         };
         Ok((Completion::default(), n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dv_proto::usb::AtaBridge;
+    use fixture::{Fixture, Reply};
+
+    fn identify_bytes() -> [u8; 512] {
+        let mut b = [0u8; 512];
+        b[54..70].copy_from_slice(b"AMPLE SKIDSIRVE "); // byte-swapped model text
+        b
+    }
+
+    #[test]
+    fn legacy_bridge_identify_and_refusals() {
+        let id = identify_bytes();
+        let zeros = [0u8; 512];
+        let replies = [Reply::Scsi { opcode: 0xDF, page: None, data: &id }, Reply::Scsi { opcode: 0xF8, page: None, data: &zeros }];
+        let dev = DeviceId(7);
+        let mut buf = [0u8; 512];
+
+        // JMicron answers IDENTIFY through its vendor CDB.
+        let mut t = AtaOverUsb { inner: Fixture::new(dev, &replies), bridge: AtaBridge::JMicron };
+        assert_eq!(t.send_ata(&AtaCommand::identify(), &mut buf, None).map(|(_, n)| n), Ok(512));
+        assert_eq!(&buf[54..60], b"AMPLE ");
+
+        // A bridge that does not know the CDB fails; one that returns zeros is rejected as noise.
+        let mut t = AtaOverUsb { inner: Fixture::new(dev, &replies), bridge: AtaBridge::Cypress };
+        assert_eq!(t.send_ata(&AtaCommand::identify(), &mut buf, None), Err(Error::Unsupported));
+        let mut t = AtaOverUsb { inner: Fixture::new(dev, &replies), bridge: AtaBridge::Sunplus };
+        assert!(matches!(t.send_ata(&AtaCommand::identify(), &mut buf, None), Err(Error::BadResponse(_))));
+
+        // State-changing commands never reach the bridge: the safety gate refuses them, and the bridge layer
+        // refuses everything except single-sector reads even if called directly.
+        let mut t = AtaOverUsb { inner: Fixture::new(dev, &replies), bridge: AtaBridge::JMicron };
+        assert!(matches!(t.send_ata(&AtaCommand::smart_self_test(1), &mut buf, None), Err(Error::Denied(_))));
+        assert_eq!(t.raw_ata(&AtaCommand::smart_self_test(1), &mut buf), Err(Error::Unsupported));
+        assert_eq!(t.inner.sent, 0);
     }
 }

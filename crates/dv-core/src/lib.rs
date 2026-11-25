@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod attr;
+mod vendor_names;
 pub mod health;
 pub mod life;
 pub mod model;
@@ -21,7 +22,7 @@ pub mod temp;
 
 mod fmath;
 
-pub use attr::{NameOverride, attribute_name, generic_name};
+pub use attr::{Family, NameOverride, attribute_name, attribute_name_for, generic_name, ssd_family};
 pub use health::{HealthParams, HealthReport, Indicator, Reason, Status, assess};
 pub use life::{LifetimeEstimate, LifetimeInput, LifetimeParams, Sample, ThermalPolicy, estimate as estimate_lifetime};
 pub use model::{BusKind, Drive, Identity, MediaKind, ScsiHealth, SmartSource, device_id};

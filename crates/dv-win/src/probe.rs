@@ -21,6 +21,8 @@ pub struct DriveHandleSet {
     pub scsi: Option<ScsiPassThrough>,
     /// NVMe drive behind a USB bridge (JMicron / ASMedia / Realtek).
     pub usb_nvme: Option<crate::UsbNvme>,
+    /// ATA drive behind a legacy USB bridge that predates SAT (JMicron JM203xx, Cypress, Sunplus, ...).
+    pub usb_ata: Option<dv_transport::AtaOverUsb<ScsiPassThrough>>,
     /// IDENTIFY DEVICE (ATA) or Identify Controller (NVMe) bytes from the probe, so callers need not resend.
     pub identify: Vec<u8>,
 }
@@ -34,6 +36,7 @@ pub struct Available {
     pub sat: bool,
     pub scsi: bool,
     pub usb_nvme: bool,
+    pub usb_ata: bool,
 }
 
 impl DriveHandleSet {
@@ -45,6 +48,7 @@ impl DriveHandleSet {
             sat: self.sat.is_some(),
             scsi: self.scsi.is_some(),
             usb_nvme: self.usb_nvme.is_some(),
+            usb_ata: self.usb_ata.is_some(),
         }
     }
     /// Rebinds every transport to the drive's real identity once model/serial are known.
@@ -66,6 +70,9 @@ impl DriveHandleSet {
         }
         if let Some(t) = &mut self.usb_nvme {
             t.set_device_id(id);
+        }
+        if let Some(t) = &mut self.usb_ata {
+            t.inner.set_device_id(id);
         }
     }
 }
@@ -131,6 +138,18 @@ pub fn probe(index: u32, bus: BusType) -> DriveHandleSet {
             if ok {
                 set.identify = id;
                 set.usb_nvme = Some(t);
+                break;
+            }
+        }
+    }
+    // Legacy USB-to-ATA bridges (before SAT): vendor CDBs, IDENTIFY only, answer checked for plausibility.
+    if set.identify.is_empty() && bus == BusType::Usb {
+        for bridge in dv_proto::usb::AtaBridge::ALL {
+            let Some(h) = open() else { break };
+            let mut t = dv_transport::AtaOverUsb { inner: ScsiPassThrough::new(h, tmp), bridge };
+            if t.send_ata(&AtaCommand::identify(), &mut buf[..512], None).is_ok_and(|(_, n)| n == 512) {
+                set.identify = buf[..512].to_vec();
+                set.usb_ata = Some(t);
                 break;
             }
         }

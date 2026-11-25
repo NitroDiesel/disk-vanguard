@@ -20,12 +20,14 @@ evidence behind a verdict:
 - **Explainable health.** The health percentage comes with each deduction, the indicator that caused it and the
   observed value. You can check why a drive is at 92 %.
 - **Native engine.** It talks to drives directly: ATA pass-through, the SMART IOCTL, SAT over SCSI, SCSI log pages,
-  the NVMe protocol-specific query, and the JMicron, ASMedia and Realtek USB-to-NVMe bridges. It needs no driver and no
-  helper service.
+  the NVMe protocol-specific query, the JMicron, ASMedia and Realtek USB-to-NVMe bridges, and six legacy USB-to-ATA
+  bridge families. It needs no driver and no helper service.
+- **Your NAS too.** `dvg remote nas` reads every disk in a Synology, QNAP, TrueNAS, Unraid or OpenMediaVault box over
+  SSH, read-only. `dvg watch --remote nas` gives those disks history and alerts like local ones.
 - **Safe by construction.** Commands are classified as read-only, state-changing or destructive. Anything that is not
   read-only needs a capability token, and the only way to mint one is to type the drive's serial number. Surface scans
   and benchmarks are read-only.
-- **Light.** The CLI is about 0.5 MB. The background monitor runs in about 4 MB of RAM. History is a fixed-size,
+- **Light.** The CLI is about 0.55 MB. The background monitor runs in about 4 MB of RAM. History is a fixed-size,
   checksummed ring file per drive, so it never grows.
 
 ## Screenshots
@@ -35,7 +37,10 @@ evidence behind a verdict:
 | ![S.M.A.R.T.](docs/images/smart.png) | ![Surface scan](docs/images/tests-surface.png) |
 | **S.M.A.R.T.**: grouped NVMe health log, ATA attribute table or SCSI log pages | **Surface scan**: latency map, unreadable LBAs, transfer-rate curve |
 | ![Benchmark](docs/images/tests-bench.png) | ![History](docs/images/history.png) |
-| **Benchmark**: SEQ1M and RND4K, Q1T1, unbuffered | **History**: health and temperature timeline, lifetime estimate |
+| **Benchmark**: SEQ1M and RND4K, Q1T1, unbuffered raw-device reads | **History**: health and temperature timeline, lifetime estimate |
+
+![Volume benchmark](docs/images/tests-volume.png)
+*Volume benchmark: reads and writes at Q1 to Q32 through the file system, on any volume or network share.*
 
 ![Self-test confirmation](docs/images/selftest-confirm.png)
 *A state-changing command, such as starting a self-test, runs only after you type the serial number of the target drive.*
@@ -44,10 +49,11 @@ evidence behind a verdict:
 
 | Area | What you get |
 |---|---|
-| **Detection** | SATA/PATA (ATA pass-through, SMART IOCTL), SAS/SCSI, NVMe (inbox Windows driver, Linux admin ioctl), USB SATA (SAT-12/16), USB NVMe (JMicron JMS583, ASMedia ASM236x, Realtek RTL92xx), hardware RAID members through StorCLI/PERCCLI or SSACLI when installed, and an optional extended compatibility backend for anything else |
+| **Detection** | SATA/PATA (ATA pass-through, SMART IOCTL), SAS/SCSI, NVMe (inbox Windows driver, Linux admin ioctl), USB SATA (SAT-12/16), USB NVMe (JMicron JMS583, ASMedia ASM236x, Realtek RTL92xx), legacy USB-ATA bridges (JMicron JM203xx, Cypress, Sunplus, I-O DATA, Logitec, Prolific), NAS and Linux servers over SSH, hardware RAID members through StorCLI/PERCCLI or SSACLI when installed, and an optional extended compatibility backend for anything else |
+| **Attributes** | Vendor attribute names for 29 SSD families (Samsung, Crucial/Micron, Intel/Solidigm, Kingston, SanDisk, WD, Seagate, SK hynix, Kioxia, …), and generic names for the rest |
 | **Health** | Explainable 0–100 score from reallocated/pending/uncorrectable sectors, CRC errors, spin retries, NVMe spare/wear/media errors/thermal throttling, SCSI failure prediction and wear |
 | **Temperature** | Per-drive warning and critical limits (the drive's own WCTEMP/CCTEMP where reported), time above the limits, sensor list |
-| **Diagnostics** | Read-only surface scan (quick 1 % or full), with a latency-bucket map and an unreadable-LBA list. Sequential and random read benchmarks. ATA, NVMe and SCSI self-tests (short, extended, abort) behind serial confirmation, with status and result log |
+| **Diagnostics** | Read-only surface scan (quick 1 % or full), with a latency-bucket map and an unreadable-LBA list. Raw-device read benchmark (SEQ1M and RND4K, Q1T1). Volume benchmark with reads and writes at Q1 to Q32 (SEQ1M Q8T1 and Q1T1, RND4K Q32T1 and Q1T1), also on network shares. ATA, NVMe and SCSI self-tests (short, extended, abort) behind serial confirmation, with status and result log |
 | **History** | Ring file per drive with per-record CRC-32. Health and temperature timeline. Lifetime estimate from a robust trend fit |
 | **Alerts** | Health drop, status change, new problem sectors, temperature over limit. Delivered to a webhook (Slack, Discord, Teams, ntfy, any JSON endpoint) or to your own command |
 | **Service** | `dvg service install` registers a boot-time monitor: a SYSTEM scheduled task on Windows, a hardened systemd unit on Linux |
@@ -61,7 +67,9 @@ dvg list                       # every drive, with bus, transport, temperature a
 dvg info 0                     # identity, explainable health, temperature, power-on time
 dvg smart 0                    # raw S.M.A.R.T. / NVMe health log / SCSI log values
 dvg surface 0 --quick          # read-only surface scan
-dvg bench 0                    # SEQ1M + RND4K read benchmark
+dvg bench 0                    # SEQ1M + RND4K raw read benchmark
+dvg benchfs D:\ --size 1024    # volume benchmark: reads and writes, Q1 to Q32
+dvg remote admin@nas --sudo    # every disk in a NAS, over SSH
 dvg selftest 0 short --confirm <SERIAL>
 dvg watch --interval 300 --webhook https://ntfy.sh/my-disks
 dvg report --format html --out disks.html --redact
@@ -96,16 +104,16 @@ Disk Vanguard is **0.1, early**.
 - **Windows:** verified on real NVMe hardware.
 - **Linux:** the backend (SG_IO, NVMe ioctl, sysfs, O_DIRECT) builds and type-checks in CI, but has not yet been run
   on Linux hardware.
-- **USB bridges and RAID:** the bridge, RAID-tool and compatibility paths are covered by unit tests against reference
-  layouts and sample tool output.
+- **USB bridges, RAID and NAS:** the bridge, RAID-tool, SSH and compatibility paths are covered by unit tests against
+  reference layouts and sample tool output. They have not yet been run against real bridges, controllers or NAS units.
 
 Reports from other hardware are very welcome.
 
 ### Coming soon
 
 - **Pre-OS edition:** a UEFI application and a bootable Linux image, for drives in machines that will not boot.
-- Multi-queue and write benchmarks, behind the safety gate.
-- Legacy USB-ATA bridges (JMicron 20329, Cypress, Sunplus), Intel RST/VROC and CSMI.
+- Intel RST/VROC and CSMI.
+- A NAS view in the desktop app.
 - Tray agent and e-mail alerts.
 
 ## License

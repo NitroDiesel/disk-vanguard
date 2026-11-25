@@ -1,6 +1,6 @@
 //! Pages and panels. Pure view code: reads `App` state, starts background work, never blocks the UI thread.
-//! Motion is event-driven: an entry animation runs for ~0.9 s after the selection or page changes, then the UI
-//! idles without repainting.
+//! Motion is event-driven: a short fade runs after the selection or page changes, then the UI idles without
+//! repainting.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,10 +9,12 @@ use dv_core::{assess, evaluate_temperature, generic_name, HealthParams, HealthRe
 use dv_detect::Detected;
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense, Stroke, Ui};
 
-use crate::theme::{self as t, icon, ACCENT, CRIT, GOOD, MUTED, TEXT, TEXT_2, TRACK, VIOLET, WARN};
+use crate::theme::{self as t, icon, ACCENT, ACCENT_2, CORE_HI, CRIT, GOOD, HAIRLINE, MUTED, RAIL, TEXT, TEXT_2, WARN};
 use crate::{App, Tab, TestState, MAP_CELLS};
 
-const ANIM: f32 = 0.9;
+const ANIM: f32 = 0.22;
+/// Gap between panels.
+const GAP: f32 = 12.0;
 
 fn health(d: &Detected) -> HealthReport {
     assess(&d.drive, &HealthParams::default())
@@ -31,17 +33,36 @@ fn tb(bytes: u128) -> String {
     if v >= 1.0 { format!("{v:.2} TB") } else { format!("{:.0} GB", bytes as f64 / 1e9) }
 }
 
+/// Thousands separators for counters.
+fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut o = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            o.push(',');
+        }
+        o.push(c);
+    }
+    o
+}
+
 fn status_word(r: &HealthReport) -> &'static str {
     match r.status() {
-        Some(Status::Good) => "Healthy",
+        Some(Status::Good) => "Good",
         Some(Status::Warning) => "Degraded",
         Some(Status::Critical) => "Critical",
         None => "Unknown",
     }
 }
 
-/// A metric row: label, value and an optional (fraction, colour) meter.
-type Row = (String, String, Option<(f32, Color32)>);
+fn temp_color(s: TempState) -> Color32 {
+    match s {
+        TempState::Critical => CRIT,
+        TempState::Warning => WARN,
+        TempState::Normal => GOOD,
+        TempState::Unknown => MUTED,
+    }
+}
 
 /// Masks serial numbers on screen (`--redact`, for documentation images). Drive records keep the real serial.
 pub static REDACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -55,10 +76,21 @@ fn sn(s: &str) -> String {
 }
 
 fn small(s: impl Into<String>, c: Color32) -> RichText {
-    RichText::new(s).font(FontId::new(11.0, FontFamily::Proportional)).color(c)
+    RichText::new(s).font(FontId::new(11.5, FontFamily::Proportional)).color(c)
 }
 
-/// Progress 0..1 of the entry animation, requesting repaints only while it runs.
+fn mono_small(s: impl Into<String>, c: Color32) -> RichText {
+    RichText::new(s).font(FontId::new(11.5, FontFamily::Monospace)).color(c)
+}
+
+/// Single-line galley cut with an ellipsis at `width`.
+fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping { max_width: width.max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    ui.painter().layout_job(job)
+}
+
+/// Progress 0..1 of the page fade, requesting repaints only while it runs.
 fn entry(app: &App, ctx: &egui::Context) -> f32 {
     let el = app.anim_start.elapsed().as_secs_f32();
     if el < ANIM {
@@ -67,37 +99,61 @@ fn entry(app: &App, ctx: &egui::Context) -> f32 {
     t::ease(el / ANIM)
 }
 
+/// Fleet group of a drive, from its index range (local < 1000 ≤ RAID < 2000 ≤ NAS).
+fn group_of(d: &Detected) -> &'static str {
+    match d.index {
+        0..1000 => "Local",
+        1000..2000 => "RAID",
+        _ => "NAS",
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ chrome
 
-/// Floating header: brand, fleet status, rescan.
+/// Header bar: brand, safety state, fleet summary, actions.
 pub fn top_bar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
-    egui::Panel::top("top").frame(egui::Frame::new().inner_margin(egui::Margin { left: 20, right: 20, top: 14, bottom: 4 })).show(ui, |ui| {
+    let r = egui::Panel::top("top").frame(egui::Frame::new().fill(RAIL).inner_margin(egui::Margin { left: 16, right: 12, top: 8, bottom: 8 })).show(ui, |ui| {
         ui.horizontal(|ui| {
             logo(ui);
-            ui.label(t::display("Disk Vanguard", 17.0));
-            ui.label(t::light(format!("v{}", env!("CARGO_PKG_VERSION")), 12.0).color(MUTED));
+            ui.label(t::display("Disk Vanguard", 14.0));
+            ui.label(mono_small(format!("v{}", env!("CARGO_PKG_VERSION")), MUTED));
+            ui.add_space(8.0);
+            vrule(ui, 16.0);
+            ui.add_space(8.0);
+            t::pill(ui, Some(icon::LOCK), "Guarded", ACCENT);
+            ui.add_space(4.0);
+            let n = app.drives.len();
+            let reports: Vec<HealthReport> = app.drives.iter().map(health).collect();
+            let warn = reports.iter().filter(|r| r.status() == Some(Status::Warning)).count();
+            let crit = reports.iter().filter(|r| r.status() == Some(Status::Critical)).count();
+            ui.label(RichText::new(format!("{n} drive{}", if n == 1 { "" } else { "s" })).color(TEXT_2));
+            if crit > 0 {
+                ui.label(RichText::new(format!("· {crit} critical")).color(CRIT));
+            }
+            if warn > 0 {
+                ui.label(RichText::new(format!("· {warn} warning")).color(WARN));
+            }
+            if crit == 0 && warn == 0 && n > 0 {
+                ui.label(RichText::new("· all healthy").color(GOOD));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let busy = app.loading.is_some();
-                if t::action(ui, if busy { "Scanning" } else { "Rescan" }, icon::REFRESH, false, !busy).clicked() {
+                if t::action(ui, if busy { "Scanning…" } else { "Rescan" }, icon::REFRESH, false, !busy).clicked() {
                     app.refresh(ctx);
                 }
                 if t::action(ui, "Export report", icon::WRITE, false, !app.drives.is_empty()).clicked() {
                     app.exported = Some(export_report(&app.drives));
                 }
-                ui.add_space(4.0);
-                let n = app.drives.len();
-                let worst = app.drives.iter().filter_map(|d| health(d).health).min();
-                let (txt, col, ic) = match worst {
-                    Some(h) if h >= 75 => (format!("{n} drives · all healthy"), GOOD, icon::SHIELD),
-                    Some(h) if h >= 40 => (format!("{n} drives · attention"), WARN, icon::WARNING),
-                    Some(_) => (format!("{n} drives · critical"), CRIT, icon::WARNING),
-                    None => (format!("{n} drives"), MUTED, icon::DRIVES),
-                };
-                t::pill(ui, Some(ic), &txt, col);
-                t::pill(ui, Some(icon::LOCK), "guarded", ACCENT);
             });
         });
     });
+    let rect = r.response.rect;
+    ctx.layer_painter(egui::LayerId::background()).hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, HAIRLINE));
+}
+
+fn vrule(ui: &mut Ui, h: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, h), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, HAIRLINE);
 }
 
 /// Writes a self-contained HTML report to the user's Documents folder (or the temp folder) and opens it.
@@ -114,90 +170,88 @@ fn export_report(drives: &[Detected]) -> String {
         Ok(()) => {
             let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
             let _ = std::process::Command::new(opener).arg(&path).spawn();
-            format!("report saved to {}", path.display())
+            format!("Report saved to {}", path.display())
         }
-        Err(e) => format!("could not save the report: {e}"),
+        Err(e) => format!("Could not save the report: {e}"),
     }
 }
 
 pub fn status_bar(app: &mut App, ui: &mut Ui) {
-    egui::Panel::bottom("status").frame(egui::Frame::new().inner_margin(egui::Margin { left: 22, right: 22, top: 4, bottom: 8 })).show(ui, |ui| {
+    let ctx = ui.ctx().clone();
+    let r = egui::Panel::bottom("status").frame(egui::Frame::new().fill(RAIL).inner_margin(egui::Margin { left: 16, right: 16, top: 5, bottom: 5 })).show(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.label(t::icon_text(icon::SHIELD, 12.0, MUTED));
             ui.label(small("Every device command passes the default-deny safety classifier", MUTED));
             if let Some(e) = &app.exported {
                 ui.label(small(format!("·  {e}"), ACCENT));
             }
             if !app.drives.is_empty() && app.drives.iter().all(|d| d.via == "descriptor") {
-                ui.label(small("·  run as Administrator for S.M.A.R.T. data", WARN));
+                ui.label(small("·  Run as Administrator for S.M.A.R.T. data", WARN));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(s) = app.last_scan {
-                    ui.label(small(format!("last scan {} s ago", s.elapsed().as_secs()), MUTED));
+                    ui.label(mono_small(format!("last scan {} s ago", s.elapsed().as_secs()), MUTED));
                 }
-                ui.label(small("pre-OS edition (UEFI · bootable Linux) coming soon  ·", MUTED));
+                ui.label(small("Pre-OS edition (UEFI, bootable Linux) coming soon  ·", MUTED));
             });
         });
     });
+    let rect = r.response.rect;
+    ctx.layer_painter(egui::LayerId::background()).hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, HAIRLINE));
 }
 
 fn logo(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
     let c = rect.center();
     let p = ui.painter();
-    p.circle_filled(c, 13.0, t::alpha(ACCENT, 0.12));
-    let pts = vec![c + egui::vec2(0.0, -9.5), c + egui::vec2(8.0, -5.0), c + egui::vec2(6.5, 5.5), c + egui::vec2(0.0, 10.0), c + egui::vec2(-6.5, 5.5), c + egui::vec2(-8.0, -5.0)];
-    p.add(egui::Shape::closed_line(pts, Stroke::new(1.4, ACCENT)));
-    p.line_segment([c + egui::vec2(-3.8, -0.5), c + egui::vec2(-0.4, 3.6)], Stroke::new(1.6, ACCENT));
-    p.line_segment([c + egui::vec2(-0.4, 3.6), c + egui::vec2(4.4, -3.6)], Stroke::new(1.6, ACCENT));
+    let pts = vec![c + egui::vec2(0.0, -8.5), c + egui::vec2(7.0, -4.5), c + egui::vec2(5.8, 5.0), c + egui::vec2(0.0, 9.0), c + egui::vec2(-5.8, 5.0), c + egui::vec2(-7.0, -4.5)];
+    p.add(egui::Shape::convex_polygon(pts.clone(), t::alpha(ACCENT, 0.14), Stroke::NONE));
+    p.add(egui::Shape::closed_line(pts, Stroke::new(1.3, ACCENT)));
+    p.line_segment([c + egui::vec2(-3.4, -0.2), c + egui::vec2(-0.4, 3.2)], Stroke::new(1.5, ACCENT));
+    p.line_segment([c + egui::vec2(-0.4, 3.2), c + egui::vec2(4.0, -3.2)], Stroke::new(1.5, ACCENT));
 }
 
-/// Fleet sidebar: one card per drive with a mini health ring.
+/// Fleet rail: drives grouped Local / RAID / NAS, one dense row each with a status edge.
 pub fn drive_list(app: &mut App, ui: &mut Ui) {
-    egui::Panel::left("drives").exact_size(304.0).resizable(false).frame(egui::Frame::new().inner_margin(egui::Margin { left: 18, right: 8, top: 12, bottom: 10 })).show(ui, |ui| {
-        ui.label(t::eyebrow("Fleet"));
-        ui.add_space(2.0);
+    let ctx = ui.ctx().clone();
+    let r = egui::Panel::left("drives").exact_size(288.0).resizable(false).frame(egui::Frame::new().fill(RAIL).inner_margin(egui::Margin { left: 0, right: 0, top: 12, bottom: 8 })).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.label(t::caps("Fleet"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(16.0);
+                ui.label(mono_small(app.drives.len().to_string(), MUTED));
+            });
+        });
+        ui.add_space(4.0);
         if app.drives.is_empty() {
-            ui.label(RichText::new(if app.loading.is_some() { "Detecting drives…" } else { "No drives found" }).color(MUTED));
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                if app.loading.is_some() {
+                    ui.add(egui::Spinner::new().size(12.0).color(MUTED));
+                    ui.label(small("Detecting drives…", MUTED));
+                } else {
+                    ui.label(small("No drives found. Raw access needs Administrator or root.", MUTED));
+                }
+            });
         }
         let mut clicked = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            let mut last_group = "";
             for (i, d) in app.drives.iter().enumerate() {
-                let r = health(d);
-                let sel = i == app.selected;
-                let col = t::health_color(r.health);
-                let resp = ui
-                    .scope(|ui| {
-                        t::bezel(ui, sel.then_some(ACCENT), 12.0, |ui| {
-                            ui.horizontal(|ui| {
-                                let rect = t::ring(ui, 46.0, 4.0, f32::from(r.health.unwrap_or(0)) / 100.0, col);
-                                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, r.health.map(|h| h.to_string()).unwrap_or_else(|| "—".into()), FontId::new(13.0, t::fam(t::MONO_MEDIUM)), TEXT);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(&d.drive.identity.model).font(FontId::new(13.0, t::fam(t::MEDIUM))).color(if sel { TEXT } else { TEXT_2 }));
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let meta = |s: String| RichText::new(s).font(FontId::new(11.0, FontFamily::Monospace)).color(MUTED);
-                                        ui.label(meta(size(d.drive.identity.capacity_bytes)));
-                                        ui.label(meta(format!("{:?}", d.drive.identity.bus).to_uppercase()));
-                                        if let Some(c) = d.drive.temperature_c {
-                                            ui.label(t::icon_text(icon::THERMO, 11.0, MUTED));
-                                            ui.label(meta(format!("{c}°C")));
-                                        }
-                                    });
-                                });
-                            });
-                        });
-                    })
-                    .response;
-                let click = ui.interact(resp.rect, ui.scope_id().with(("drive", i)), Sense::click());
-                if click.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let g = group_of(d);
+                if g != last_group {
+                    last_group = g;
+                    ui.add_space(if i == 0 { 0.0 } else { 10.0 });
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(t::caps(g));
+                    });
+                    ui.add_space(2.0);
                 }
-                if click.clicked() {
+                if fleet_row(ui, d, i == app.selected, i).clicked() {
                     clicked = Some(i);
                 }
-                ui.add_space(2.0);
             }
         });
         if let Some(i) = clicked
@@ -207,96 +261,141 @@ pub fn drive_list(app: &mut App, ui: &mut Ui) {
                 app.anim_start = Instant::now();
             }
     });
+    let rect = r.response.rect;
+    ctx.layer_painter(egui::LayerId::background()).vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, HAIRLINE));
+}
+
+fn fleet_row(ui: &mut Ui, d: &Detected, selected: bool, i: usize) -> egui::Response {
+    let r = health(d);
+    let col = t::health_color(r.health);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), Sense::hover());
+    let resp = ui.interact(rect, ui.scope_id().with(("fleet", i)), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, CornerRadius::ZERO, CORE_HI);
+    } else if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::ZERO, t::alpha(CORE_HI, 0.6));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    p.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 8.0), egui::vec2(3.0, rect.height() - 16.0)), CornerRadius::same(1), col);
+    let x0 = rect.left() + 16.0;
+    p.text(egui::pos2(x0, rect.top() + 15.0), egui::Align2::LEFT_CENTER, r.health.map(|h| format!("{h}%")).unwrap_or_else(|| "—".into()), FontId::new(13.0, t::fam(t::MONO_MEDIUM)), col);
+    let name_x = x0 + 48.0;
+    let temp = d.drive.temperature_c.map(|c| format!("{c}°")).unwrap_or_default();
+    let temp_w = 34.0;
+    let name = elided(ui, &d.drive.identity.model, FontId::new(12.5, t::fam(t::MEDIUM)), if selected { TEXT } else { TEXT_2 }, rect.right() - 16.0 - temp_w - name_x);
+    p.galley(egui::pos2(name_x, rect.top() + 15.0 - name.size().y / 2.0), name, TEXT);
+    let bus = format!("{:?}", d.drive.identity.bus);
+    let meta = if d.via.eq_ignore_ascii_case(&bus) {
+        format!("{}  ·  {}", size(d.drive.identity.capacity_bytes), bus.to_uppercase())
+    } else {
+        format!("{}  ·  {}  ·  {}", size(d.drive.identity.capacity_bytes), bus.to_uppercase(), d.via)
+    };
+    let meta = elided(ui, &meta, FontId::new(11.0, FontFamily::Monospace), MUTED, rect.right() - 16.0 - name_x);
+    p.galley(egui::pos2(name_x, rect.top() + 33.0 - meta.size().y / 2.0), meta, MUTED);
+    p.text(egui::pos2(rect.right() - 16.0, rect.top() + 15.0), egui::Align2::RIGHT_CENTER, temp, FontId::new(12.0, FontFamily::Monospace), TEXT_2);
+    resp
 }
 
 // ------------------------------------------------------------------------------------------------ main
 
 pub fn main(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     let Some(d) = app.drives.get(app.selected).cloned() else {
-        ui.centered_and_justified(|ui| ui.label(t::light("Detecting drives…", 16.0).color(MUTED)));
+        ui.centered_and_justified(|ui| {
+            ui.label(t::light(if app.loading.is_some() { "Detecting drives…" } else { "No drive selected" }, 15.0).color(MUTED));
+        });
         return;
     };
-    // Constrain the page to the visible width (the scroll area must never be wider than the window).
-    let right = ctx.content_rect().right() - 22.0;
+    let right = ctx.content_rect().right() - 20.0;
     ui.set_max_width((right - ui.max_rect().left()).max(480.0));
     let id = &d.drive.identity;
-    ui.add_space(4.0);
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
-        t::pill(ui, Some(icon::DRIVE), &format!("{:?}", id.bus).to_uppercase(), ACCENT);
-        t::pill(ui, Some(icon::PLUG), &format!("via {}", d.via), TEXT_2);
-        t::pill(ui, None, &d.path, MUTED);
+        ui.label(t::display(&id.model, 22.0));
+        ui.add_space(4.0);
+        let r = health(&d);
+        t::pill(ui, None, status_word(&r), t::health_color(r.health));
     });
     ui.add_space(2.0);
-    ui.label(t::display(&id.model, 28.0));
-    ui.label(RichText::new(format!("S/N {}   ·   FW {}   ·   {}", sn(&id.serial), id.firmware, size(id.capacity_bytes))).font(FontId::new(12.5, FontFamily::Monospace)).color(TEXT_2));
-    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let sep = |ui: &mut Ui| {
+            ui.label(mono_small("·", MUTED));
+        };
+        ui.label(mono_small("S/N", MUTED));
+        ui.label(mono_small(sn(&id.serial), TEXT_2));
+        sep(ui);
+        ui.label(mono_small("FW", MUTED));
+        ui.label(mono_small(&id.firmware, TEXT_2));
+        sep(ui);
+        ui.label(mono_small(size(id.capacity_bytes), TEXT_2));
+        sep(ui);
+        ui.label(mono_small(format!("{:?}", id.bus).to_uppercase(), TEXT_2));
+        sep(ui);
+        ui.label(mono_small(format!("via {}", d.via), TEXT_2));
+        sep(ui);
+        ui.label(mono_small(&d.path, MUTED));
+    });
+    ui.add_space(10.0);
     tabs(app, ui, ctx);
     ui.add_space(14.0);
     let k = entry(app, ctx);
-    let page_w = (ctx.content_rect().right() - 30.0 - ui.cursor().left()).max(480.0);
+    let page_w = (ctx.content_rect().right() - 28.0 - ui.cursor().left()).max(480.0);
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
         ui.set_max_width(page_w);
-        ui.set_opacity(0.3 + 0.7 * k);
-        ui.add_space((1.0 - k) * 14.0);
+        ui.set_opacity(0.4 + 0.6 * k);
         match app.tab {
             Tab::Overview => overview(ui, &d, k),
             Tab::Smart => smart(ui, &d, k),
             Tab::Tests => tests(app, ui, ctx, &d),
             Tab::History => history(app, ui, &d, k),
         }
-        ui.add_space(18.0);
+        ui.add_space(16.0);
     });
 }
 
-/// Segmented control with a sliding indicator.
+/// Underline tabs with a sliding 2 px indicator and a hairline across the page.
 fn tabs(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
-    let items = [(Tab::Overview, icon::GAUGE, "Overview"), (Tab::Smart, icon::LIST, "S.M.A.R.T."), (Tab::Tests, icon::SCAN, "Diagnostics"), (Tab::History, icon::HISTORY, "History")];
+    let items = [(Tab::Overview, "Overview"), (Tab::Smart, "S.M.A.R.T."), (Tab::Tests, "Diagnostics"), (Tab::History, "History")];
     let font = FontId::new(13.0, t::fam(t::MEDIUM));
-    let widths: Vec<f32> = items.iter().map(|(_, _, l)| ui.painter().layout_no_wrap((*l).into(), font.clone(), TEXT).size().x + 50.0).collect();
-    let total: f32 = widths.iter().sum::<f32>() + 8.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 42.0), Sense::hover());
+    let widths: Vec<f32> = items.iter().map(|(_, l)| ui.painter().layout_no_wrap((*l).into(), font.clone(), TEXT).size().x).collect();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
     let p = ui.painter().clone();
-    p.rect(rect, CornerRadius::same(255), t::SHELL, Stroke::new(1.0, t::HAIRLINE), egui::StrokeKind::Inside);
-    let mut x = rect.left() + 4.0;
+    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, HAIRLINE));
+    let mut x = rect.left();
     let (mut sel_x, mut sel_w) = (x, widths[0]);
-    for (i, (tab, _, _)) in items.iter().enumerate() {
-        let r = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 4.0), egui::vec2(widths[i], 34.0));
-        if *tab == app.tab {
-            sel_x = x;
-            sel_w = widths[i];
-        }
+    for (i, (tab, label)) in items.iter().enumerate() {
+        let r = egui::Rect::from_min_size(egui::pos2(x - 4.0, rect.top()), egui::vec2(widths[i] + 8.0, rect.height()));
         let resp = ui.interact(r, ui.scope_id().with(("tab", i)), Sense::click());
         if resp.clicked() && app.tab != *tab {
             app.tab = *tab;
             app.anim_start = Instant::now();
         }
+        let on = *tab == app.tab;
+        if on {
+            sel_x = x;
+            sel_w = widths[i];
+        }
         if resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        x += widths[i];
+        let c = if on { TEXT } else if resp.hovered() { TEXT_2 } else { MUTED };
+        p.text(egui::pos2(x, rect.center().y - 2.0), egui::Align2::LEFT_CENTER, *label, font.clone(), c);
+        x += widths[i] + 28.0;
     }
-    let ax = ctx.animate_value_with_time(ui.scope_id().with("tab-x"), sel_x, 0.22);
-    let aw = ctx.animate_value_with_time(ui.scope_id().with("tab-w"), sel_w, 0.22);
-    let ind = egui::Rect::from_min_size(egui::pos2(ax, rect.top() + 4.0), egui::vec2(aw, 34.0));
-    p.rect(ind, CornerRadius::same(255), t::alpha(ACCENT, 0.14), Stroke::new(1.0, t::alpha(ACCENT, 0.45)), egui::StrokeKind::Inside);
-    let mut x = rect.left() + 4.0;
-    for (i, (tab, ic, label)) in items.iter().enumerate() {
-        let on = *tab == app.tab;
-        let cy = rect.center().y;
-        p.text(egui::pos2(x + 17.0, cy), egui::Align2::LEFT_CENTER, *ic, FontId::new(16.0, FontFamily::Proportional), if on { ACCENT } else { MUTED });
-        p.text(egui::pos2(x + 38.0, cy), egui::Align2::LEFT_CENTER, *label, font.clone(), if on { TEXT } else { MUTED });
-        x += widths[i];
-    }
+    let ax = ctx.animate_value_with_time(ui.scope_id().with("tab-x"), sel_x, 0.18);
+    let aw = ctx.animate_value_with_time(ui.scope_id().with("tab-w"), sel_w, 0.18);
+    p.rect_filled(egui::Rect::from_min_size(egui::pos2(ax, rect.bottom() - 2.0), egui::vec2(aw, 2.0)), CornerRadius::same(1), ACCENT);
 }
 
 fn indicator_text(i: Indicator) -> String {
     match i {
-        Indicator::ThresholdExceeded(id) => format!("Attribute {id} ({}) at/below failure threshold", generic_name(id).unwrap_or("vendor specific")),
+        Indicator::ThresholdExceeded(id) => format!("Attribute {id} ({}) at or below failure threshold", generic_name(id).unwrap_or("vendor specific")),
         Indicator::ReallocatedSectors => "Reallocated sectors".into(),
         Indicator::PendingSectors => "Sectors pending reallocation".into(),
         Indicator::OfflineUncorrectable => "Offline uncorrectable sectors".into(),
         Indicator::ReportedUncorrect => "Reported uncorrectable errors".into(),
-        Indicator::UdmaCrc => "Interface CRC errors · check cable and port".into(),
+        Indicator::UdmaCrc => "Interface CRC errors (check cable and port)".into(),
         Indicator::SpinRetry => "Spin-up retries".into(),
         Indicator::SsdWear(id) => format!("Flash wear (attribute {id})"),
         Indicator::SsdSpare(id) => format!("Spare blocks consumed (attribute {id})"),
@@ -313,16 +412,62 @@ fn indicator_text(i: Indicator) -> String {
     }
 }
 
-/// Key figure tile: icon + eyebrow, large mono value, quiet sub line.
-fn tile(ui: &mut Ui, ic: &str, value: String, label: &str, sub: Option<String>, accent: Color32) {
-    t::bezel(ui, None, 16.0, |ui| {
+/// A figure: quiet label, large mono value, optional sub line.
+fn stat(ui: &mut Ui, label: &str, value: String, unit: &str, sub: Option<String>) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(small(label, MUTED));
         ui.horizontal(|ui| {
-            ui.label(t::icon_text(ic, 16.0, accent));
-            ui.label(t::eyebrow(label));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(t::mono(value, 20.0).color(TEXT));
+            if !unit.is_empty() {
+                ui.label(mono_small(unit, MUTED));
+            }
         });
+        if let Some(s) = sub {
+            ui.label(small(s, MUTED));
+        }
+    });
+}
+
+/// Left-aligned label in a fixed-width slot (for meter rows).
+fn fixed_label(ui: &mut Ui, w: f32, text: RichText) {
+    ui.allocate_ui_with_layout(egui::vec2(w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_width(w);
+        ui.label(text);
+    });
+}
+
+/// Label / value row with a hairline under it.
+fn kv_row(ui: &mut Ui, k: &str, v: String, vcol: Color32, rule: bool) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(22.0);
+        ui.label(RichText::new(k).color(TEXT_2));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(t::mono(v, 12.5).color(vcol)));
+    });
+    if rule {
+        t::divider(ui);
         ui.add_space(2.0);
-        ui.label(t::mono(value, 24.0).color(TEXT));
-        ui.label(small(sub.unwrap_or_else(|| " ".into()), MUTED));
+    }
+}
+
+/// Two columns of panels side by side with a fixed split; both get the same minimum height.
+fn split(ui: &mut Ui, left_frac: f32, min_h: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    let full = ui.available_width();
+    let lw = ((full - GAP) * left_frac).floor();
+    let rw = full - GAP - lw;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.allocate_ui_with_layout(egui::vec2(lw, min_h), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(lw);
+            ui.set_min_height(min_h);
+            left(ui)
+        });
+        ui.allocate_ui_with_layout(egui::vec2(rw, min_h), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(rw);
+            ui.set_min_height(min_h);
+            right(ui)
+        });
     });
 }
 
@@ -330,291 +475,339 @@ fn overview(ui: &mut Ui, d: &Detected, k: f32) {
     let r = health(d);
     let temp = evaluate_temperature(&d.drive);
     let hcol = t::health_color(r.health);
-    let full = ui.available_width();
-    let gap = 14.0;
 
-    // Row 1: asymmetric bento with a wide health hero, temperature and endurance.
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        let hero_w = (full - 2.0 * gap) * 0.48;
-        let side_w = (full - 2.0 * gap - hero_w) / 2.0;
-        ui.allocate_ui_with_layout(egui::vec2(hero_w, 250.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_max_width(hero_w);
-            t::bezel(ui, None, 20.0, |ui| {
-                ui.set_min_height(212.0);
-                ui.label(t::eyebrow("Drive health"));
+    split(
+        ui,
+        0.56,
+        0.0,
+        |ui| {
+            t::panel(ui, "Health", |_| {}, |ui| {
+                ui.set_min_height(216.0);
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(176.0, 176.0), Sense::hover());
-                    let frac = f32::from(r.health.unwrap_or(0)) / 100.0 * k;
-                    t::paint_ring(ui.painter(), rect.center(), 74.0, 10.0, frac, hcol);
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     let shown = r.health.map(|h| ((f32::from(h) * k).round() as u8).to_string()).unwrap_or_else(|| "—".into());
-                    ui.painter().text(rect.center() + egui::vec2(0.0, -6.0), egui::Align2::CENTER_CENTER, shown, FontId::new(46.0, t::fam(t::SEMIBOLD)), TEXT);
-                    ui.painter().text(rect.center() + egui::vec2(0.0, 27.0), egui::Align2::CENTER_CENTER, "percent", FontId::new(11.0, t::fam(t::LIGHT)), MUTED);
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.set_max_width(ui.available_width());
-                        ui.add_space(22.0);
-                        ui.label(t::display(status_word(&r), 24.0).color(hcol));
-                        let blurb = match (r.health, r.reasons.len()) {
-                            (None, _) => "No health data. Run as Administrator / root for S.M.A.R.T. access.".to_string(),
-                            (Some(_), 0) => "Every indicator is at its ideal value.".to_string(),
-                            (Some(_), n) => format!("{n} indicator{} lower{} the score. Full breakdown below.", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }),
+                    ui.label(t::mono(shown, 44.0).color(TEXT));
+                    ui.label(t::mono("%", 20.0).color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let src = match &d.drive.smart {
+                            SmartSource::Nvme(_) => "NVMe health log",
+                            SmartSource::Ata(_) => "ATA S.M.A.R.T.",
+                            SmartSource::Scsi(_) => "SCSI log pages",
+                            SmartSource::None => "no health data",
                         };
-                        ui.label(RichText::new(blurb).color(TEXT_2));
-                        ui.add_space(10.0);
-                        // Pills are frames, which horizontal_wrapped cannot move to a new line, so stack them.
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.vertical(|ui| {
-                            match &d.drive.smart {
-                                SmartSource::Nvme(h) => {
-                                    t::pill(ui, Some(icon::CHECK), &format!("warning 0x{:02X}", h.critical_warning), if h.critical_warning == 0 { GOOD } else { CRIT });
-                                    t::pill(ui, Some(icon::DATABASE), &format!("{} media errors", h.media_errors), if h.media_errors == 0 { GOOD } else { CRIT });
-                                }
-                                SmartSource::Ata(s) => {
-                                    let bad: u64 = [5u8, 197, 198].iter().filter_map(|i| s.get(*i)).map(|a| a.raw48()).sum();
-                                    t::pill(ui, Some(icon::GRID), &format!("{bad} problem sectors"), if bad == 0 { GOOD } else { WARN });
-                                }
-                                _ => {}
-                            }
-                        });
-                    });
-                });
-            });
-        });
-        ui.allocate_ui_with_layout(egui::vec2(side_w, 250.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_max_width(side_w);
-            t::bezel(ui, None, 20.0, |ui| {
-                ui.set_min_height(212.0);
-                ui.label(t::eyebrow("Temperature"));
-                let col = match temp.state {
-                    TempState::Critical => CRIT,
-                    TempState::Warning => WARN,
-                    TempState::Normal => GOOD,
-                    TempState::Unknown => MUTED,
-                };
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 120.0), Sense::hover());
-                let c = egui::pos2(rect.center().x, rect.bottom() - 4.0);
-                let rr = (rect.width() / 2.0 - 16.0).min(98.0);
-                let max = f32::from(temp.limits.critical_c.max(1)) * 1.15;
-                let frac = temp.current_c.map(|v| f32::from(v) / max).unwrap_or(0.0) * k;
-                let marks = [(f32::from(temp.limits.warning_c) / max, WARN), (f32::from(temp.limits.critical_c) / max, CRIT)];
-                t::paint_arc_gauge(ui.painter(), c, rr, 9.0, frac, col, &marks);
-                ui.painter().text(c + egui::vec2(0.0, -28.0), egui::Align2::CENTER_CENTER, temp.current_c.map(|v| format!("{v}°")).unwrap_or_else(|| "—".into()), FontId::new(36.0, t::fam(t::SEMIBOLD)), TEXT);
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    t::pill(ui, None, &format!("warn {}°C", temp.limits.warning_c), WARN);
-                    t::pill(ui, None, &format!("crit {}°C", temp.limits.critical_c), CRIT);
-                });
-            });
-        });
-        ui.allocate_ui_with_layout(egui::vec2(side_w, 250.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_max_width(side_w);
-            t::bezel(ui, None, 20.0, |ui| {
-                ui.set_min_height(212.0);
-                ui.label(t::eyebrow("Endurance"));
-                let (used, label) = match &d.drive.smart {
-                    SmartSource::Nvme(h) => (Some(h.percentage_used), "of rated endurance used"),
-                    SmartSource::Ata(s) => (s.get(231).or_else(|| s.get(177)).or_else(|| s.get(233)).map(|a| 100u8.saturating_sub(a.current)), "flash wear"),
-                    SmartSource::Scsi(s) => (s.percent_used, "of rated endurance used"),
-                    SmartSource::None => (None, "not reported"),
-                };
-                ui.vertical_centered(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(116.0, 116.0), Sense::hover());
-                    let f = f32::from(used.unwrap_or(0)) / 100.0 * k;
-                    t::paint_ring(ui.painter(), rect.center(), 48.0, 8.0, f.max(0.004), VIOLET);
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, used.map(|u| format!("{u}%")).unwrap_or_else(|| "—".into()), FontId::new(22.0, t::fam(t::MONO_MEDIUM)), TEXT);
-                    ui.label(RichText::new(label).color(TEXT_2));
-                });
-                if let SmartSource::Nvme(h) = &d.drive.smart {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(small(format!("spare {}%", h.available_spare), MUTED));
-                        t::meter(ui, f32::from(h.available_spare) / 100.0 * k, GOOD, 5.0);
-                    });
-                }
-            });
-        });
-    });
-    ui.add_space(gap);
-
-    // Row 2: key figures.
-    ui.columns(4, |c| {
-        let poh = d.drive.power_on_hours;
-        tile(&mut c[0], icon::BOLT, poh.map(|h| format!("{h} h")).unwrap_or_else(|| "—".into()), "Power-on", poh.map(|h| format!("{:.2} years in service", h as f64 / 8766.0)), ACCENT);
-        tile(&mut c[1], icon::PLUG, d.drive.power_cycles.map(|v| v.to_string()).unwrap_or_else(|| "—".into()), "Power cycles", Some("start / stop count".into()), ACCENT);
-        match &d.drive.smart {
-            SmartSource::Nvme(h) => {
-                tile(&mut c[2], icon::WRITE, tb(h.bytes_written()), "Written", Some(format!("{} host writes", h.host_write_commands)), VIOLET);
-                tile(&mut c[3], icon::READ, tb(h.bytes_read()), "Read", Some(format!("{} unsafe shutdowns", h.unsafe_shutdowns)), VIOLET);
-            }
-            SmartSource::Ata(s) => {
-                let g = |id: u8| s.get(id).map(|a| a.raw48().to_string()).unwrap_or_else(|| "—".into());
-                tile(&mut c[2], icon::GRID, g(5), "Reallocated", Some(format!("pending {}", g(197))), WARN);
-                tile(&mut c[3], icon::CPU, g(199), "Interface CRC", Some(format!("uncorrectable {}", g(198))), WARN);
-            }
-            _ => {
-                tile(&mut c[2], icon::INFO, "—".into(), "Written", None, MUTED);
-                tile(&mut c[3], icon::INFO, "—".into(), "Read", None, MUTED);
-            }
-        }
-    });
-    ui.add_space(gap);
-
-    // Row 3: score breakdown + identity.
-    ui.columns(2, |c| {
-        t::bezel(&mut c[0], None, 20.0, |ui| {
-            ui.label(t::eyebrow("Why this score"));
-            ui.add_space(4.0);
-            if r.reasons.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(t::icon_text(icon::CHECK, 18.0, GOOD));
-                    ui.label(RichText::new(if r.health.is_some() { "No deductions. Nothing lowers this drive's health." } else { "No data to judge." }).color(TEXT_2));
-                });
-            }
-            for x in &r.reasons {
-                ui.horizontal(|ui| {
-                    ui.label(t::mono(format!("−{:>2}", x.penalty), 15.0).color(WARN));
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(RichText::new(indicator_text(x.indicator)).color(TEXT));
-                        ui.label(RichText::new(format!("observed value {}", x.value)).font(FontId::new(11.0, FontFamily::Monospace)).color(MUTED));
-                        t::meter(ui, (f32::from(x.penalty) / 30.0) * k, WARN, 3.0);
+                        ui.label(small(format!("{} deduction{} · {src}", r.reasons.len(), if r.reasons.len() == 1 { "" } else { "s" }), MUTED));
                     });
                 });
                 ui.add_space(4.0);
+                t::segments(ui, f32::from(r.health.unwrap_or(0)) / 100.0 * k, hcol, 20, 8.0);
+                ui.add_space(14.0);
+                ui.label(small("Why this score", MUTED));
+                ui.add_space(2.0);
+                if r.reasons.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(t::icon_text(icon::CHECK, 14.0, if r.health.is_some() { GOOD } else { MUTED }));
+                        ui.label(RichText::new(if r.health.is_some() { "No deductions. Every indicator is at its ideal value." } else { "No data to judge. Run as Administrator or root." }).color(TEXT_2));
+                    });
+                }
+                for (i, x) in r.reasons.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(24.0);
+                        ui.add_sized([30.0, 18.0], egui::Label::new(t::mono(format!("−{}", x.penalty), 13.0).color(WARN)));
+                        ui.label(RichText::new(indicator_text(x.indicator)).color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(mono_small(format!("value {}", x.value), MUTED)));
+                    });
+                    if i + 1 < r.reasons.len() {
+                        t::divider(ui);
+                    }
+                }
+            });
+        },
+        |ui| {
+            let col = temp_color(temp.state);
+            let state = match temp.state {
+                TempState::Critical => "Critical",
+                TempState::Warning => "Hot",
+                TempState::Normal => "Normal",
+                TempState::Unknown => "Unknown",
+            };
+            t::panel(ui, "Temperature", |ui| t::pill(ui, None, state, col), |ui| {
+                ui.set_min_height(216.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(t::mono(temp.current_c.map(|v| v.to_string()).unwrap_or_else(|| "—".into()), 44.0).color(TEXT));
+                    ui.label(t::mono("°C", 20.0).color(MUTED));
+                });
+                ui.add_space(4.0);
+                let (w, c) = (f32::from(temp.limits.warning_c), f32::from(temp.limits.critical_c));
+                let max = (c.max(w) * 1.15).max(60.0);
+                let ticks = if (c - w).abs() < 1.0 {
+                    vec![(c, CRIT, format!("warn/crit {c:.0}°"))]
+                } else {
+                    vec![(w, WARN, format!("warn {w:.0}°")), (c, CRIT, format!("crit {c:.0}°"))]
+                };
+                t::scale(ui, temp.current_c.map(|v| f32::from(v) * k), max, col, &ticks);
+                ui.add_space(10.0);
+                if let SmartSource::Nvme(h) = &d.drive.smart {
+                    kv_row(ui, "Time above warning", format!("{} min", grouped(u64::from(h.warning_temp_minutes))), if h.warning_temp_minutes > 0 { WARN } else { TEXT }, true);
+                    kv_row(ui, "Time above critical", format!("{} min", grouped(u64::from(h.critical_temp_minutes))), if h.critical_temp_minutes > 0 { CRIT } else { TEXT }, true);
+                    let sensors: Vec<String> = h.temp_sensors_k.iter().filter(|k| **k != 0).map(|k| format!("{}°", i32::from(*k) - 273)).collect();
+                    kv_row(ui, "Sensors", if sensors.is_empty() { "—".into() } else { sensors.join("  ") }, TEXT_2, false);
+                } else {
+                    kv_row(ui, "Warning limit", format!("{w:.0} °C"), TEXT, true);
+                    kv_row(ui, "Critical limit", format!("{c:.0} °C"), TEXT, false);
+                }
+            });
+        },
+    );
+    ui.add_space(GAP);
+
+    // Usage and endurance.
+    t::panel(ui, "Lifetime and usage", |_| {}, |ui| {
+        ui.columns(4, |c| {
+            let poh = d.drive.power_on_hours;
+            stat(&mut c[0], "Power-on time", poh.map(grouped).unwrap_or_else(|| "—".into()), "h", poh.map(|h| format!("{:.1} years", h as f64 / 8766.0)));
+            stat(&mut c[1], "Power cycles", d.drive.power_cycles.map(grouped).unwrap_or_else(|| "—".into()), "", None);
+            match &d.drive.smart {
+                SmartSource::Nvme(h) => {
+                    let (wv, wu) = split_unit(&tb(h.bytes_written()));
+                    let (rv, ru) = split_unit(&tb(h.bytes_read()));
+                    stat(&mut c[2], "Data written", wv, &wu, Some(format!("{} unsafe shutdowns", grouped(h.unsafe_shutdowns as u64))));
+                    stat(&mut c[3], "Data read", rv, &ru, Some(format!("{} errors logged", grouped(h.error_log_entries as u64))));
+                }
+                SmartSource::Ata(s) => {
+                    let g = |id: u8| s.get(id).map(|a| grouped(a.raw48())).unwrap_or_else(|| "—".into());
+                    stat(&mut c[2], "Reallocated sectors", g(5), "", Some(format!("pending {}", g(197))));
+                    stat(&mut c[3], "Interface CRC errors", g(199), "", Some(format!("uncorrectable {}", g(198))));
+                }
+                _ => {
+                    stat(&mut c[2], "Data written", "—".into(), "", None);
+                    stat(&mut c[3], "Data read", "—".into(), "", None);
+                }
             }
         });
-        t::bezel(&mut c[1], None, 20.0, |ui| {
-            ui.label(t::eyebrow("Identity"));
-            ui.add_space(4.0);
-            let id = &d.drive.identity;
-            egui::Grid::new("ident").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                let kv = |ui: &mut Ui, k: &str, v: String| {
-                    ui.label(RichText::new(k).color(MUTED));
-                    ui.label(RichText::new(v).font(FontId::new(12.5, FontFamily::Monospace)));
-                    ui.end_row();
-                };
-                kv(ui, "Model", id.model.clone());
-                kv(ui, "Serial", sn(&id.serial));
-                kv(ui, "Firmware", id.firmware.clone());
-                kv(ui, "Capacity", format!("{} · {} B", size(id.capacity_bytes), id.capacity_bytes));
-                kv(ui, "Interface", format!("{:?} · {:?}", id.bus, id.media));
-                if let Some(rpm) = id.rpm {
-                    kv(ui, "Rotation", format!("{rpm} rpm"));
-                }
-                kv(ui, "Device path", d.path.clone());
-            });
+        let (used, spare) = match &d.drive.smart {
+            SmartSource::Nvme(h) => (Some(h.percentage_used), Some(h.available_spare)),
+            SmartSource::Ata(s) => (s.get(231).or_else(|| s.get(177)).or_else(|| s.get(233)).map(|a| 100u8.saturating_sub(a.current)), None),
+            SmartSource::Scsi(s) => (s.percent_used, None),
+            SmartSource::None => (None, None),
+        };
+        if used.is_some() || spare.is_some() {
+            ui.add_space(10.0);
+            t::divider(ui);
+            ui.add_space(8.0);
+            let bar = |ui: &mut Ui, label: &str, v: Option<u8>, col: Color32| {
+                ui.horizontal(|ui| {
+                    fixed_label(ui, 130.0, small(label, TEXT_2));
+                    ui.add_sized([52.0, 18.0], egui::Label::new(t::mono(v.map(|v| format!("{v} %")).unwrap_or_else(|| "—".into()), 12.5)));
+                    let w = ui.available_width();
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 6.0), Sense::hover());
+                    t::paint_meter(ui.painter(), rect, f32::from(v.unwrap_or(0)) / 100.0 * k, col);
+                });
+            };
+            bar(ui, "Endurance used", used, ACCENT);
+            if spare.is_some() {
+                bar(ui, "Available spare", spare, GOOD);
+            }
+        }
+    });
+    ui.add_space(GAP);
+
+    t::panel(ui, "Identity", |_| {}, |ui| {
+        let id = &d.drive.identity;
+        let rows: Vec<(&str, String)> = vec![
+            ("Model", id.model.clone()),
+            ("Serial", sn(&id.serial)),
+            ("Firmware", id.firmware.clone()),
+            ("Capacity", format!("{} · {} bytes", size(id.capacity_bytes), grouped(id.capacity_bytes))),
+            ("Interface", format!("{:?} · {:?}{}", id.bus, id.media, id.rpm.map(|r| format!(" · {r} rpm")).unwrap_or_default())),
+            ("Transport", d.via.to_string()),
+            ("Device path", d.path.clone()),
+            ("Attribute set", d.drive.attribute_family().map(|f| f.name.to_string()).unwrap_or_else(|| "generic".into())),
+        ];
+        ui.columns(2, |c| {
+            for (i, (k2, v)) in rows.iter().enumerate() {
+                let col = &mut c[i % 2];
+                kv_row(col, k2, v.clone(), TEXT, i + 2 < rows.len());
+            }
         });
     });
     for n in &d.notes {
-        ui.label(small(format!("note: {n}"), MUTED));
+        ui.add_space(6.0);
+        ui.label(small(format!("Note: {n}"), MUTED));
+    }
+}
+
+/// "12.79 TB" → ("12.79", "TB").
+fn split_unit(s: &str) -> (String, String) {
+    match s.rsplit_once(' ') {
+        Some((v, u)) => (v.to_string(), u.to_string()),
+        None => (s.to_string(), String::new()),
     }
 }
 
 fn smart(ui: &mut Ui, d: &Detected, k: f32) {
     match &d.drive.smart {
         SmartSource::Ata(s) => {
-            t::bezel(ui, None, 20.0, |ui| {
-                ui.label(t::eyebrow("ATA S.M.A.R.T. attributes"));
-                ui.add_space(4.0);
-                egui::Grid::new("attrs").num_columns(7).spacing([20.0, 10.0]).show(ui, |ui| {
-                    for h in ["ID", "Attribute", "Normalized", "Worst", "Threshold", "Raw", "State"] {
-                        ui.label(t::eyebrow(h));
+            let set = d.drive.attribute_family().map(|f| format!("{} attribute set", f.name)).unwrap_or_else(|| "generic attribute names".into());
+            let failing = s.iter().filter(|a| a.failing_now()).count();
+            t::panel(
+                ui,
+                "ATA attributes",
+                |ui| {
+                    t::pill(ui, None, &set, ACCENT);
+                    if failing > 0 {
+                        t::pill(ui, Some(icon::WARNING), &format!("{failing} failing"), CRIT);
                     }
-                    ui.end_row();
-                    for a in s.iter() {
-                        ui.label(t::mono(format!("{:02X}", a.id), 12.5).color(MUTED));
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(RichText::new(generic_name(a.id).unwrap_or("Vendor specific")).color(TEXT));
-                            ui.label(small(if a.prefailure() { "pre-failure" } else { "advisory" }, MUTED));
-                        });
-                        ui.allocate_ui(egui::vec2(130.0, 20.0), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(t::mono(format!("{:>3}", a.current), 12.5));
-                                t::meter(ui, f32::from(a.current) / 200.0 * k, if a.failing_now() { CRIT } else { ACCENT }, 4.0);
-                            });
-                        });
-                        ui.label(t::mono(a.worst.to_string(), 12.5).color(TEXT_2));
-                        ui.label(t::mono(a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "—".into()), 12.5).color(TEXT_2));
-                        ui.label(t::mono(a.raw48().to_string(), 12.5));
-                        if a.failing_now() {
-                            t::pill(ui, Some(icon::CROSS), "failing", CRIT);
-                        } else {
-                            t::pill(ui, Some(icon::CHECK), "ok", GOOD);
+                },
+                |ui| {
+                    // Fixed columns: id, name (flex), type, normalized (with bar), worst, threshold, raw, state.
+                    let fixed = [40.0, 0.0, 84.0, 132.0, 52.0, 52.0, 120.0, 64.0];
+                    let flex = (ui.available_width() - fixed.iter().sum::<f32>()).max(140.0);
+                    let cols: Vec<f32> = fixed.iter().map(|w| if *w == 0.0 { flex } else { *w }).collect();
+                    let header = ["ID", "Attribute", "Type", "Normalized", "Worst", "Thresh", "Raw", "State"];
+                    table_row(ui, 24.0, None, |p, rect| {
+                        let mut x = rect.left();
+                        for (i, h) in header.iter().enumerate() {
+                            p.text(egui::pos2(if i >= 4 { x + cols[i] - 8.0 } else { x }, rect.center().y), if i >= 4 { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER }, h.to_uppercase(), FontId::new(10.0, t::fam(t::MEDIUM)), MUTED);
+                            x += cols[i];
                         }
-                        ui.end_row();
+                    });
+                    for a in s.iter() {
+                        let bad = a.failing_now();
+                        let name = d.drive.attribute_name(a.id);
+                        table_row(ui, 30.0, bad.then_some(t::alpha(CRIT, 0.08)), |p, rect| {
+                            let cy = rect.center().y;
+                            let m = FontId::new(12.5, FontFamily::Monospace);
+                            let mut x = rect.left();
+                            p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, format!("{:02X}", a.id), m.clone(), MUTED);
+                            x += cols[0];
+                            let g = p.layout_job({
+                                let mut j = egui::text::LayoutJob::simple_singleline(name.to_string(), FontId::new(12.5, FontFamily::Proportional), TEXT);
+                                j.wrap = egui::text::TextWrapping { max_width: cols[1] - 12.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                                j
+                            });
+                            p.galley(egui::pos2(x, cy - g.size().y / 2.0), g, TEXT);
+                            x += cols[1];
+                            p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, if a.prefailure() { "pre-fail" } else { "advisory" }, FontId::new(11.5, FontFamily::Proportional), if a.prefailure() { TEXT_2 } else { MUTED });
+                            x += cols[2];
+                            p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, format!("{:>3}", a.current), m.clone(), TEXT);
+                            let bar = egui::Rect::from_min_size(egui::pos2(x + 34.0, cy - 2.0), egui::vec2(cols[3] - 48.0, 4.0));
+                            t::paint_meter(p, bar, f32::from(a.current) / 200.0 * k, if bad { CRIT } else { ACCENT });
+                            x += cols[3];
+                            for (w, v) in [(cols[4], a.worst.to_string()), (cols[5], a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "—".into())), (cols[6], grouped(a.raw48()))] {
+                                p.text(egui::pos2(x + w - 8.0, cy), egui::Align2::RIGHT_CENTER, v, m.clone(), TEXT_2);
+                                x += w;
+                            }
+                            let (txt, c) = if bad { ("FAILING", CRIT) } else { ("OK", GOOD) };
+                            p.text(egui::pos2(x + cols[7] - 8.0, cy), egui::Align2::RIGHT_CENTER, txt, FontId::new(11.0, t::fam(t::MEDIUM)), c);
+                        });
                     }
-                });
-            });
+                },
+            );
         }
         SmartSource::Nvme(h) => {
-            let group = |ui: &mut Ui, title: &str, ic: &str, rows: Vec<Row>| {
-                t::bezel(ui, None, 20.0, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(t::icon_text(ic, 16.0, ACCENT));
-                        ui.label(t::eyebrow(title));
-                    });
-                    ui.add_space(6.0);
-                    for (k2, v, m) in rows {
+            let s = |x: &str| x.to_string();
+            let group = |ui: &mut Ui, title: &str, rows: Vec<(String, String, Color32)>, meters: Vec<(String, f32, Color32)>| {
+                t::panel(ui, title, |_| {}, |ui| {
+                    for (label, f, c) in meters {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(k2).color(TEXT_2));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(t::mono(v, 13.0)));
+                            fixed_label(ui, 120.0, RichText::new(label).color(TEXT_2));
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
+                            t::paint_meter(ui.painter(), rect, f * k, c);
                         });
-                        if let Some((f, c)) = m {
-                            t::meter(ui, f * k, c, 3.0);
-                        }
                         ui.add_space(4.0);
+                    }
+                    let n = rows.len();
+                    for (i, (k2, v, c)) in rows.into_iter().enumerate() {
+                        kv_row(ui, &k2, v, c, i + 1 < n);
                     }
                 });
             };
-            let s = |x: &str| x.to_string();
-            ui.columns(2, |c| {
-                group(&mut c[0], "Endurance", icon::GAUGE, vec![
-                    (s("Percentage used"), format!("{} %", h.percentage_used), Some((f32::from(h.percentage_used) / 100.0, VIOLET))),
-                    (s("Available spare"), format!("{} %", h.available_spare), Some((f32::from(h.available_spare) / 100.0, GOOD))),
-                    (s("Spare threshold"), format!("{} %", h.available_spare_threshold), None),
-                    (s("Data written"), tb(h.bytes_written()), None),
-                    (s("Data read"), tb(h.bytes_read()), None),
-                ]);
-                c[0].add_space(14.0);
-                let mut thermal = vec![
-                    (s("Composite"), h.temperature_c().map(|x| format!("{x} °C")).unwrap_or_else(|| "—".into()), None),
-                    (s("Time above warning"), format!("{} min", h.warning_temp_minutes), None),
-                    (s("Time above critical"), format!("{} min", h.critical_temp_minutes), None),
-                ];
-                for (i, kk) in h.temp_sensors_k.iter().enumerate().filter(|(_, kk)| **kk != 0) {
-                    thermal.push((format!("Sensor {}", i + 1), format!("{} °C", i32::from(*kk) - 273), None));
-                }
-                group(&mut c[0], "Thermal", icon::THERMO, thermal);
-                group(&mut c[1], "Reliability", icon::SHIELD, vec![
-                    (s("Critical warning"), format!("0x{:02X}", h.critical_warning), None),
-                    (s("Media / integrity errors"), h.media_errors.to_string(), None),
-                    (s("Error log entries"), h.error_log_entries.to_string(), None),
-                    (s("Unsafe shutdowns"), h.unsafe_shutdowns.to_string(), None),
-                ]);
-                c[1].add_space(14.0);
-                group(&mut c[1], "Activity", icon::CHART, vec![
-                    (s("Power-on hours"), h.power_on_hours.to_string(), None),
-                    (s("Power cycles"), h.power_cycles.to_string(), None),
-                    (s("Controller busy"), format!("{} min", h.controller_busy_minutes), None),
-                    (s("Host read commands"), h.host_read_commands.to_string(), None),
-                    (s("Host write commands"), h.host_write_commands.to_string(), None),
-                ]);
-            });
+            let warn_col = if h.critical_warning == 0 { TEXT } else { CRIT };
+            let media_col = if h.media_errors == 0 { TEXT } else { CRIT };
+            split(
+                ui,
+                0.5,
+                0.0,
+                |ui| {
+                    group(
+                        ui,
+                        "Endurance",
+                        vec![
+                            (s("Percentage used"), format!("{} %", h.percentage_used), TEXT),
+                            (s("Available spare"), format!("{} %", h.available_spare), TEXT),
+                            (s("Spare threshold"), format!("{} %", h.available_spare_threshold), TEXT),
+                            (s("Data written"), tb(h.bytes_written()), TEXT),
+                            (s("Data read"), tb(h.bytes_read()), TEXT),
+                        ],
+                        vec![(s("Used"), f32::from(h.percentage_used) / 100.0, ACCENT), (s("Spare"), f32::from(h.available_spare) / 100.0, GOOD)],
+                    );
+                    ui.add_space(GAP);
+                    let mut thermal = vec![
+                        (s("Composite"), h.temperature_c().map(|x| format!("{x} °C")).unwrap_or_else(|| "—".into()), TEXT),
+                        (s("Time above warning"), format!("{} min", grouped(u64::from(h.warning_temp_minutes))), TEXT),
+                        (s("Time above critical"), format!("{} min", grouped(u64::from(h.critical_temp_minutes))), TEXT),
+                    ];
+                    for (i, kk) in h.temp_sensors_k.iter().enumerate().filter(|(_, kk)| **kk != 0) {
+                        thermal.push((format!("Sensor {}", i + 1), format!("{} °C", i32::from(*kk) - 273), TEXT_2));
+                    }
+                    group(ui, "Thermal", thermal, vec![]);
+                },
+                |ui| {
+                    group(
+                        ui,
+                        "Reliability",
+                        vec![
+                            (s("Critical warning"), format!("0x{:02X}", h.critical_warning), warn_col),
+                            (s("Media and integrity errors"), grouped(h.media_errors as u64), media_col),
+                            (s("Error log entries"), grouped(h.error_log_entries as u64), TEXT),
+                            (s("Unsafe shutdowns"), grouped(h.unsafe_shutdowns as u64), TEXT),
+                        ],
+                        vec![],
+                    );
+                    ui.add_space(GAP);
+                    group(
+                        ui,
+                        "Activity",
+                        vec![
+                            (s("Power-on hours"), grouped(h.power_on_hours as u64), TEXT),
+                            (s("Power cycles"), grouped(h.power_cycles as u64), TEXT),
+                            (s("Controller busy"), format!("{} min", grouped(h.controller_busy_minutes as u64)), TEXT),
+                            (s("Host read commands"), grouped(h.host_read_commands as u64), TEXT),
+                            (s("Host write commands"), grouped(h.host_write_commands as u64), TEXT),
+                        ],
+                        vec![],
+                    );
+                },
+            );
         }
         SmartSource::Scsi(sc) => {
-            t::bezel(ui, None, 20.0, |ui| {
-                ui.label(t::eyebrow("SCSI / SAS log pages"));
-                ui.label(RichText::new(format!("{sc:#?}")).font(FontId::new(12.0, FontFamily::Monospace)));
+            t::panel(ui, "SCSI / SAS log pages", |_| {}, |ui| {
+                ui.label(RichText::new(format!("{sc:#?}")).font(FontId::new(12.0, FontFamily::Monospace)).color(TEXT_2));
             });
         }
         SmartSource::None => {
-            t::bezel(ui, Some(WARN), 20.0, |ui| {
-                ui.label(RichText::new("No S.M.A.R.T. data. Run Disk Vanguard as Administrator / root.").color(WARN));
+            t::bezel(ui, Some(WARN), 16.0, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(t::icon_text(icon::WARNING, 16.0, WARN));
+                    ui.label(RichText::new("No S.M.A.R.T. data. Run Disk Vanguard as Administrator or root.").color(TEXT));
+                });
             });
         }
     }
+}
+
+/// One table row of fixed height painted by `paint`, with an optional background and a hairline under it.
+fn table_row(ui: &mut Ui, h: f32, bg: Option<Color32>, paint: impl FnOnce(&egui::Painter, egui::Rect)) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+    let p = ui.painter();
+    if let Some(c) = bg {
+        p.rect_filled(rect, CornerRadius::ZERO, c);
+    } else if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::ZERO, t::alpha(CORE_HI, 0.7));
+    }
+    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, HAIRLINE));
+    paint(p, rect.shrink2(egui::vec2(6.0, 0.0)));
 }
 
 pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &'static str) {
@@ -630,7 +823,7 @@ pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &
             Err(e) => {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.running = false;
-                st.error = Some(format!("cannot open drive {index}: {e} (run as Administrator)"));
+                st.error = Some(format!("Cannot open drive {index}: {e} (run as Administrator)"));
                 ctx.request_repaint();
                 return;
             }
@@ -673,118 +866,272 @@ pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &
     });
 }
 
-fn test_card(ui: &mut Ui, ic: &str, title: &str, body: &str) {
-    ui.horizontal(|ui| {
-        ui.label(t::icon_text(ic, 22.0, ACCENT));
-        ui.label(t::display(title, 16.0));
+/// Default benchmark folder. Shown as a token rather than the expanded path, which contains the user name.
+pub(crate) const TEMP_TOKEN: &str = if cfg!(windows) { "%TEMP%" } else { "$TMPDIR" };
+
+/// Starts the volume benchmark (read and optionally write, multi-queue) in the folder from the settings.
+pub(crate) fn start_fsbench(app: &mut App, ctx: &egui::Context) {
+    use dv_tests::filebench::{self, Stage};
+    let dir = match app.fs_dir.trim() {
+        d if d == TEMP_TOKEN => std::env::temp_dir(),
+        d => d.into(),
+    };
+    let mut o = filebench::Options::standard(dir);
+    o.write = app.fs_write;
+    o.file_bytes = if app.fs_large { 1 << 30 } else { 256 << 20 };
+    *app.fsb.lock().unwrap_or_else(|e| e.into_inner()) = crate::FsBench { running: true, stage: "Preparing test file".into(), ..Default::default() };
+    let state = Arc::clone(&app.fsb);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let names: Vec<String> = o.profiles.iter().map(|p| p.name()).collect();
+        let res = filebench::run(&o, |s| {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stage = match s {
+                Stage::Preparing => "Preparing test file".into(),
+                Stage::Reading(i) => format!("Reading · {}", names[i]),
+                Stage::Writing(i) => format!("Writing · {}", names[i]),
+            };
+            ctx.request_repaint();
+            !st.cancel
+        });
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.running = false;
+        match res {
+            Ok(r) => st.results = r,
+            Err(e) if st.cancel => st.error = Some(format!("Cancelled ({e})")),
+            Err(e) => st.error = Some(e.to_string()),
+        }
+        ctx.request_repaint();
     });
-    ui.label(RichText::new(body).color(TEXT_2));
-    ui.add_space(8.0);
+}
+
+fn rate(mb_s: f64) -> String {
+    if mb_s >= 100.0 { format!("{mb_s:.0}") } else { format!("{mb_s:.2}") }
+}
+
+/// One benchmark result cell: MB/s, a log-scaled bar (so 4K random results stay visible next to sequential ones),
+/// IOPS and latency.
+fn bench_cell(ui: &mut Ui, w: f32, r: Option<&dv_tests::BenchResult>, max: f64, color: Color32) {
+    ui.allocate_ui_with_layout(egui::vec2(w, 52.0), Layout::top_down(Align::LEFT), |ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        match r {
+            Some(x) => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(t::mono(rate(x.mb_s), 22.0).color(TEXT));
+                    ui.label(mono_small("MB/s", MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono_small(format!("{} IOPS · {:.0} µs", grouped(x.iops as u64), x.avg_latency_us), MUTED));
+                    });
+                });
+                let frac = ((1.0 + x.mb_s).ln() / (1.0 + max).ln().max(1e-9)) as f32;
+                t::meter(ui, frac.clamp(0.0, 1.0), color, 4.0);
+            }
+            None => {
+                ui.label(t::mono("—", 22.0).color(MUTED));
+            }
+        }
+    });
+}
+
+fn volume_bench(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
+    let (running, has) = app.fsb.lock().map(|s| (s.running, !s.results.is_empty() || s.error.is_some())).unwrap_or((false, false));
+    let mut start = false;
+    let mut stop = false;
+    let can_run = !app.fs_dir.trim().is_empty();
+    t::panel(
+        ui,
+        "Volume benchmark",
+        |ui| {
+            if running {
+                if t::action(ui, "Stop", icon::STOP, false, true).clicked() {
+                    stop = true;
+                }
+            } else if t::action(ui, "Run", icon::PLAY, true, can_run).clicked() {
+                start = true;
+            }
+        },
+        |ui| {
+            ui.label(small("Reads and writes through the file system at queue depths 1 to 32, unbuffered. Works on any mounted volume or network share. Writes go only to a temporary file, which is deleted afterwards.", TEXT_2));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(small("Folder", MUTED));
+                ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.fs_dir).font(FontId::new(12.5, FontFamily::Monospace)).desired_width((ui.available_width() - 330.0).max(160.0)));
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.selectable_value(&mut app.fs_large, false, "256 MiB");
+                    ui.selectable_value(&mut app.fs_large, true, "1 GiB");
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut app.fs_write, "Include writes");
+                });
+            });
+            if !running && !has {
+                return;
+            }
+            ui.add_space(10.0);
+            let st = app.fsb.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = &st.error {
+                ui.label(RichText::new(e).color(CRIT));
+            }
+            if running {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
+                    ui.label(small(format!("{}…", st.stage), TEXT_2));
+                });
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            if st.results.is_empty() {
+                return;
+            }
+            let max = st.results.iter().flat_map(|r| [Some(r.read.mb_s), r.write.map(|w| w.mb_s)]).flatten().fold(1.0, f64::max);
+            let name_w = 120.0;
+            let cell_w = ((ui.available_width() - name_w - 48.0) / 2.0).max(140.0);
+            table_row(ui, 24.0, None, |p, rect| {
+                let f = FontId::new(10.0, t::fam(t::MEDIUM));
+                p.text(egui::pos2(rect.left(), rect.center().y), egui::Align2::LEFT_CENTER, "PROFILE", f.clone(), MUTED);
+                p.text(egui::pos2(rect.left() + name_w + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, "READ", f.clone(), MUTED);
+                p.text(egui::pos2(rect.left() + name_w + 18.0 + cell_w + 24.0, rect.center().y), egui::Align2::LEFT_CENTER, "WRITE", f, MUTED);
+            });
+            for r in &st.results {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    fixed_label(ui, name_w, t::mono(r.profile.name(), 13.0).color(TEXT));
+                    ui.add_space(12.0);
+                    bench_cell(ui, cell_w, Some(&r.read), max, ACCENT);
+                    ui.add_space(16.0);
+                    bench_cell(ui, cell_w, r.write.as_ref(), max, ACCENT_2);
+                });
+                t::divider(ui);
+            }
+        },
+    );
+    if start {
+        start_fsbench(app, ctx);
+    }
+    if stop
+        && let Ok(mut s) = app.fsb.lock() {
+            s.cancel = true;
+        }
+}
+
+/// One row of the test list: icon, title, one-line description, action on the right.
+fn test_row(ui: &mut Ui, ic: &str, title: &str, body: &str, button: &str, primary: bool, enabled: bool) -> bool {
+    let mut go = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(44.0);
+        ui.label(t::icon_text(ic, 18.0, ACCENT));
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(title).font(FontId::new(13.0, t::fam(t::MEDIUM))).color(TEXT));
+            ui.label(small(body, TEXT_2));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            go = t::action(ui, button, icon::PLAY, primary, enabled).clicked();
+        });
+    });
+    go
 }
 
 fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     let running = app.test.lock().map(|s| s.running).unwrap_or(false);
     let mut start: Option<&'static str> = None;
-    ui.columns(3, |c| {
-        t::bezel(&mut c[0], None, 20.0, |ui| {
-            test_card(ui, icon::SCAN, "Quick scan", "Reads 1 % of the surface evenly. A fast check for slow or unreadable regions.");
-            if t::action(ui, "Run quick scan", icon::PLAY, true, !running).clicked() {
-                start = Some("quick");
-            }
-        });
-        t::bezel(&mut c[1], None, 20.0, |ui| {
-            test_card(ui, icon::GRID, "Full surface scan", "Reads every block, maps latency and lists unreadable LBAs. Read-only.");
-            if t::action(ui, "Run full scan", icon::PLAY, false, !running).clicked() {
-                start = Some("full");
-            }
-        });
-        t::bezel(&mut c[2], None, 20.0, |ui| {
-            test_card(ui, icon::BOLT, "Read benchmark", "Sequential 1 MiB and random 4 KiB reads at queue depth 1, thread 1.");
-            if t::action(ui, "Run benchmark", icon::PLAY, false, !running).clicked() {
-                start = Some("bench");
-            }
-        });
+    t::panel(ui, "Read tests", |ui| t::pill(ui, Some(icon::LOCK), "read-only", GOOD), |ui| {
+        if test_row(ui, icon::SCAN, "Quick scan", "Reads 1 % of the surface evenly: a fast check for slow or unreadable regions.", "Run", true, !running) {
+            start = Some("quick");
+        }
+        t::divider(ui);
+        if test_row(ui, icon::GRID, "Full surface scan", "Reads every block, maps latency and lists unreadable LBAs.", "Run", false, !running) {
+            start = Some("full");
+        }
+        t::divider(ui);
+        if test_row(ui, icon::BOLT, "Raw read benchmark", "SEQ1M and RND4K reads from the device at Q1T1, bypassing the file system.", "Run", false, !running) {
+            start = Some("bench");
+        }
     });
     if let Some(kind) = start {
         start_test(app, ctx, d.index, kind);
     }
-    ui.add_space(14.0);
     let mut stop = false;
     {
         let st = app.test.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = &st.error {
-            t::bezel(ui, Some(CRIT), 16.0, |ui| ui.label(RichText::new(e).color(CRIT)));
+            ui.add_space(GAP);
+            t::bezel(ui, Some(CRIT), 14.0, |ui| ui.label(RichText::new(e).color(CRIT)));
         }
         if st.kind == "quick" || st.kind == "full" {
-            t::bezel(ui, None, 20.0, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t::eyebrow(if st.kind == "quick" { "Surface map · quick" } else { "Surface map · full" }));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if st.running {
-                            if t::action(ui, "Stop", icon::STOP, false, true).clicked() {
-                                stop = true;
-                            }
-                            ui.label(t::mono(format!("{:.1} %", st.done as f64 * 100.0 / st.total.max(1) as f64), 14.0).color(ACCENT));
-                        } else if let Some(r) = &st.report {
-                            let ok = r.bad_offsets.is_empty();
-                            t::pill(ui, Some(if ok { icon::CHECK } else { icon::WARNING }), if ok { "no unreadable blocks" } else { "unreadable blocks found" }, if ok { GOOD } else { CRIT });
+            ui.add_space(GAP);
+            let title = if st.kind == "quick" { "Surface map · quick" } else { "Surface map · full" };
+            t::panel(
+                ui,
+                title,
+                |ui| {
+                    if st.running {
+                        if t::action(ui, "Stop", icon::STOP, false, true).clicked() {
+                            stop = true;
+                        }
+                        ui.label(t::mono(format!("{:.1} %", st.done as f64 * 100.0 / st.total.max(1) as f64), 13.0).color(ACCENT));
+                    } else if let Some(r) = &st.report {
+                        let ok = r.bad_offsets.is_empty();
+                        t::pill(ui, Some(if ok { icon::CHECK } else { icon::WARNING }), if ok { "no unreadable blocks" } else { "unreadable blocks found" }, if ok { GOOD } else { CRIT });
+                    }
+                },
+                |ui| {
+                    surface_map(ui, &st.map);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for (col, l) in t::BUCKET_COLORS.iter().zip(["≤5 ms", "≤20 ms", "≤50 ms", "≤150 ms", "≤500 ms", "slow / unreadable"]) {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(1), *col);
+                            ui.label(mono_small(l, MUTED));
+                            ui.add_space(6.0);
                         }
                     });
-                });
-                ui.add_space(6.0);
-                surface_map(ui, &st.map);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    for (col, l) in t::BUCKET_COLORS.iter().zip(["≤5 ms", "≤20 ms", "≤50 ms", "≤150 ms", "≤500 ms", "slow / unreadable"]) {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
-                        ui.painter().rect_filled(r, CornerRadius::same(2), *col);
-                        ui.label(small(l, MUTED));
+                    if let Some(r) = &st.report {
+                        ui.add_space(10.0);
+                        t::divider(ui);
+                        ui.add_space(8.0);
+                        ui.columns(4, |c| {
+                            stat(&mut c[0], "Average", format!("{:.0}", r.avg_mb_s), "MB/s", None);
+                            stat(&mut c[1], "Peak", format!("{:.0}", r.max_mb_s), "MB/s", None);
+                            stat(&mut c[2], "Blocks read", grouped(r.blocks_read), "", None);
+                            stat(&mut c[3], "Unreadable", r.bad_offsets.len().to_string(), "", None);
+                        });
+                        ui.add_space(8.0);
+                        ui.label(small("Transfer rate across the surface", MUTED));
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 110.0), Sense::hover());
+                        let p = ui.painter();
+                        t::grid_lines(p, rect, 4);
+                        p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, HAIRLINE));
+                        let vals: Vec<f32> = r.rate_curve.iter().map(|x| x.1 as f32).collect();
+                        t::area_chart(p, rect.shrink2(egui::vec2(0.0, 4.0)), &vals, r.max_mb_s as f32 * 1.1, ACCENT);
                     }
-                });
-                if let Some(r) = &st.report {
-                    ui.add_space(10.0);
-                    ui.columns(4, |c| {
-                        let stat = |ui: &mut Ui, label: &str, v: String| {
-                            ui.label(t::eyebrow(label));
-                            ui.label(t::mono(v, 20.0));
-                        };
-                        stat(&mut c[0], "Average", format!("{:.0} MB/s", r.avg_mb_s));
-                        stat(&mut c[1], "Peak", format!("{:.0} MB/s", r.max_mb_s));
-                        stat(&mut c[2], "Blocks read", format!("{}", r.blocks_read));
-                        stat(&mut c[3], "Unreadable", r.bad_offsets.len().to_string());
-                    });
-                    ui.add_space(8.0);
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 120.0), Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(rect, CornerRadius::same(10), t::CANVAS);
-                    t::grid_lines(p, rect, 4);
-                    let vals: Vec<f32> = r.rate_curve.iter().map(|x| x.1 as f32).collect();
-                    t::area_chart(p, rect.shrink(8.0), &vals, r.max_mb_s as f32 * 1.1, ACCENT);
-                    p.text(rect.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, "TRANSFER RATE ACROSS THE SURFACE", FontId::new(10.0, t::fam(t::MEDIUM)), MUTED);
-                }
-            });
+                },
+            );
         }
         if let Some((s, r)) = &st.bench {
-            t::bezel(ui, None, 20.0, |ui| {
-                ui.label(t::eyebrow("Read benchmark · Q1T1"));
-                ui.add_space(4.0);
+            ui.add_space(GAP);
+            t::panel(ui, "Raw read benchmark · Q1T1", |_| {}, |ui| {
                 ui.columns(2, |c| {
                     let (l, rt) = c.split_at_mut(1);
-                    for (ui, name, x) in [(&mut l[0], "SEQ1M  sequential", s), (&mut rt[0], "RND4K  random", r)] {
-                        ui.label(RichText::new(name).font(FontId::new(12.0, t::fam(t::MEDIUM))).color(TEXT_2));
+                    for (ui, name, x) in [(&mut l[0], "SEQ1M sequential", s), (&mut rt[0], "RND4K random", r)] {
+                        ui.label(small(name, MUTED));
                         ui.horizontal(|ui| {
-                            ui.label(t::mono(if x.mb_s >= 100.0 { format!("{:.0}", x.mb_s) } else { format!("{:.2}", x.mb_s) }, 42.0).color(ACCENT));
-                            ui.label(RichText::new("MB/s").color(MUTED));
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(t::mono(rate(x.mb_s), 34.0).color(TEXT));
+                            ui.label(mono_small("MB/s", MUTED));
                         });
-                        ui.label(RichText::new(format!("{:.0} IOPS   ·   {:.1} µs average latency", x.iops, x.avg_latency_us)).font(FontId::new(12.0, FontFamily::Monospace)).color(TEXT_2));
+                        ui.label(mono_small(format!("{} IOPS · {:.1} µs average latency", grouped(x.iops as u64), x.avg_latency_us), TEXT_2));
                     }
                 });
             });
         } else if st.kind == "bench" && st.running {
-            t::bezel(ui, None, 20.0, |ui| {
+            ui.add_space(GAP);
+            t::bezel(ui, None, 14.0, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().color(ACCENT));
-                    ui.label(RichText::new("Measuring sequential and random reads…").color(TEXT_2));
+                    ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
+                    ui.label(small("Measuring sequential and random reads…", TEXT_2));
                 });
             });
         }
@@ -796,38 +1143,49 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
         && let Ok(mut s) = app.test.lock() {
             s.cancel = true;
         }
+    ui.add_space(GAP);
+    volume_bench(app, ui, ctx);
+    ui.add_space(GAP);
     selftest_card(app, ui, ctx, d);
 }
 
 /// Drive self-test controls. Every command goes through the typed-serial dialog.
 fn selftest_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
-    ui.add_space(14.0);
-    t::bezel(ui, None, 20.0, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(t::icon_text(icon::SHIELD, 22.0, VIOLET));
-            ui.label(t::display("Drive self-test", 16.0));
-            t::pill(ui, Some(icon::LOCK), "serial confirmation", VIOLET);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if t::action(ui, "Abort", icon::STOP, false, true).clicked() {
-                    app.confirm = Some((d.index, dv_detect::SelfTest::Abort, String::new()));
-                }
-                if t::action(ui, "Extended", icon::PLAY, false, true).clicked() {
-                    app.confirm = Some((d.index, dv_detect::SelfTest::Extended, String::new()));
-                }
-                if t::action(ui, "Short", icon::PLAY, true, true).clicked() {
-                    app.confirm = Some((d.index, dv_detect::SelfTest::Short, String::new()));
-                }
-                if t::action(ui, "Read status", icon::INFO, false, true).clicked() {
-                    selftest_status(app, ctx, d.index);
-                }
-            });
-        });
-        ui.label(RichText::new("The drive runs its own built-in test in the background and stays usable. Starting or aborting a test changes drive state, so Disk Vanguard asks for the serial number first.").color(TEXT_2));
-        if let Some(m) = app.selftest_msg.lock().ok().and_then(|g| g.clone()) {
-            ui.add_space(6.0);
-            ui.label(t::mono(m, 12.5).color(ACCENT));
-        }
-    });
+    let msg = app.selftest_msg.lock().ok().and_then(|g| g.clone());
+    let mut pick: Option<dv_detect::SelfTest> = None;
+    let mut status = false;
+    t::panel(
+        ui,
+        "Drive self-test",
+        |ui| {
+            if t::action(ui, "Abort", icon::STOP, false, true).clicked() {
+                pick = Some(dv_detect::SelfTest::Abort);
+            }
+            if t::action(ui, "Extended", icon::PLAY, false, true).clicked() {
+                pick = Some(dv_detect::SelfTest::Extended);
+            }
+            if t::action(ui, "Short", icon::PLAY, false, true).clicked() {
+                pick = Some(dv_detect::SelfTest::Short);
+            }
+            if t::action(ui, "Read status", icon::INFO, false, true).clicked() {
+                status = true;
+            }
+            t::pill(ui, Some(icon::LOCK), "serial confirmation", WARN);
+        },
+        |ui| {
+            ui.label(small("The drive runs its own built-in test in the background and stays usable. Starting or aborting a test changes drive state, so Disk Vanguard asks for the serial number first.", TEXT_2));
+            if let Some(m) = msg {
+                ui.add_space(6.0);
+                ui.label(t::mono(m, 12.5).color(ACCENT));
+            }
+        },
+    );
+    if let Some(test) = pick {
+        app.confirm = Some((d.index, test, String::new()));
+    }
+    if status {
+        selftest_status(app, ctx, d.index);
+    }
 }
 
 fn surface_map(ui: &mut Ui, map: &[u8]) {
@@ -837,13 +1195,12 @@ fn surface_map(ui: &mut Ui, map: &[u8]) {
     let cell = (w / cols as f32).floor().max(3.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(cell * cols as f32, cell * rows as f32), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect.expand(5.0), CornerRadius::same(10), t::CANVAS);
     for i in 0..MAP_CELLS {
         let (r, c) = (i / cols, i % cols);
         let min = rect.min + egui::vec2(c as f32 * cell, r as f32 * cell);
         let cr = egui::Rect::from_min_size(min, egui::vec2(cell - 1.0, cell - 1.0));
-        let col = map.get(i).map(|b| t::BUCKET_COLORS[usize::from((*b).min(5))]).unwrap_or(TRACK);
-        p.rect_filled(cr, CornerRadius::same(1), col);
+        let col = map.get(i).map(|b| t::BUCKET_COLORS[usize::from((*b).min(5))]).unwrap_or(t::TRACK);
+        p.rect_filled(cr, CornerRadius::ZERO, col);
     }
 }
 
@@ -866,9 +1223,12 @@ fn history(app: &mut App, ui: &mut Ui, d: &Detected, k: f32) {
     }
     let recs = app.history.as_ref().map(|h| h.1.clone()).unwrap_or_default();
     if recs.is_empty() {
-        t::bezel(ui, None, 20.0, |ui| {
-            ui.label(t::eyebrow("History"));
-            ui.label(RichText::new("No samples recorded yet. Start the background monitor with `dvg watch` to build a health and temperature timeline.").color(TEXT_2));
+        t::panel(ui, "History", |_| {}, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(t::icon_text(icon::HISTORY, 16.0, MUTED));
+                ui.label(RichText::new("No samples recorded yet.").color(TEXT));
+            });
+            ui.label(small("Start the background monitor (dvg watch, or dvg service install) to build a health and temperature timeline. Each drive keeps a fixed-size, checksummed ring file.", TEXT_2));
         });
         return;
     }
@@ -877,32 +1237,44 @@ fn history(app: &mut App, ui: &mut Ui, d: &Detected, k: f32) {
         &dv_core::LifetimeInput { power_on_seconds: d.drive.power_on_hours.unwrap_or(0).saturating_mul(3600), health: health(d).health, samples: &samples, thermal_penalty_days: 0 },
         &dv_core::LifetimeParams::default(),
     );
-    ui.columns(3, |c| {
-        tile(&mut c[0], icon::HISTORY, recs.len().to_string(), "Samples", Some("bounded, checksummed ring file".into()), ACCENT);
-        tile(&mut c[1], icon::HEART, format!("{}{} d", if e.more_than_cap { "> " } else { "" }, e.remaining_days), "Estimated life", Some(if e.confident { "measured trend".into() } else { "age heuristic · trend needs more history".into() }), GOOD);
-        let tmax = recs.iter().filter_map(|r| r.temp_c).max();
-        tile(&mut c[2], icon::THERMO, tmax.map(|v| format!("{v}°C")).unwrap_or_else(|| "—".into()), "Peak temperature", Some("over the recorded window".into()), WARN);
-    });
-    ui.add_space(14.0);
-    t::bezel(ui, None, 20.0, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(t::eyebrow("Timeline"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                t::pill(ui, None, "temperature °C", WARN);
-                t::pill(ui, None, "health %", GOOD);
-            });
+    let tmax = recs.iter().filter_map(|r| r.temp_c).max();
+    let hmin = recs.iter().filter_map(|r| r.health).min();
+    t::panel(ui, "Summary", |_| {}, |ui| {
+        ui.columns(4, |c| {
+            stat(&mut c[0], "Samples", grouped(recs.len() as u64), "", Some("bounded ring file".into()));
+            stat(&mut c[1], "Estimated life", format!("{}{}", if e.more_than_cap { "> " } else { "" }, grouped(e.remaining_days as u64)), "days", Some(if e.confident { "measured trend".into() } else { "age heuristic; trend needs more history".into() }));
+            stat(&mut c[2], "Lowest health", hmin.map(|h| h.to_string()).unwrap_or_else(|| "—".into()), "%", None);
+            stat(&mut c[3], "Peak temperature", tmax.map(|v| v.to_string()).unwrap_or_else(|| "—".into()), "°C", None);
         });
-        ui.add_space(4.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 230.0), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(10), t::CANVAS);
-        t::grid_lines(p, rect, 5);
-        let inner = rect.shrink(10.0);
-        let hv: Vec<f32> = recs.iter().map(|r| f32::from(r.health.unwrap_or(0)) * k).collect();
-        let tv: Vec<f32> = recs.iter().map(|r| f32::from(r.temp_c.unwrap_or(0).clamp(0, 100)) * k).collect();
-        t::area_chart(p, inner, &hv, 100.0, GOOD);
-        t::area_chart(p, inner, &tv, 100.0, WARN);
     });
+    ui.add_space(GAP);
+    t::panel(
+        ui,
+        "Timeline",
+        |ui| {
+            for (c, l) in [(WARN, "temperature °C"), (GOOD, "health %")] {
+                ui.label(mono_small(l, MUTED));
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 2.0), Sense::hover());
+                ui.painter().rect_filled(r, CornerRadius::ZERO, c);
+                ui.add_space(8.0);
+            }
+        },
+        |ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 240.0), Sense::hover());
+            let p = ui.painter();
+            let plot = egui::Rect::from_min_max(rect.min + egui::vec2(28.0, 4.0), rect.max - egui::vec2(0.0, 4.0));
+            t::grid_lines(p, plot, 4);
+            p.hline(plot.x_range(), plot.bottom() - 0.5, Stroke::new(1.0, HAIRLINE));
+            for i in 0..=4 {
+                let y = plot.bottom() - plot.height() * i as f32 / 4.0;
+                p.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, (i * 25).to_string(), FontId::new(10.0, FontFamily::Monospace), MUTED);
+            }
+            let hv: Vec<f32> = recs.iter().map(|r| f32::from(r.health.unwrap_or(0)) * k).collect();
+            let tv: Vec<f32> = recs.iter().map(|r| f32::from(r.temp_c.unwrap_or(0).clamp(0, 100)) * k).collect();
+            t::area_chart(p, plot, &hv, 100.0, GOOD);
+            t::area_chart(p, plot, &tv, 100.0, WARN);
+        },
+    );
 }
 
 fn set_msg(msg: &Mutex<Option<String>>, ctx: &egui::Context, text: String) {
@@ -939,32 +1311,37 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     let Some(d) = app.drives.iter().find(|d| d.index == index) else { return };
     let (id, model, serial) = (d.drive.id, d.drive.identity.model.clone(), d.drive.identity.serial.clone());
     let (mut keep, mut go) = (true, false);
-    let frame = egui::Frame::new().fill(t::CORE).stroke(Stroke::new(1.0, t::alpha(VIOLET, 0.45))).corner_radius(CornerRadius::same(20)).inner_margin(egui::Margin::same(26));
+    let frame = egui::Frame::new().fill(t::CORE).stroke(Stroke::new(1.0, t::alpha(WARN, 0.5))).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(22));
     let resp = egui::Modal::new(egui::Id::unique("confirm-selftest")).frame(frame).show(ctx, |ui| {
         ui.set_width(440.0);
-        ui.label(t::eyebrow("State-changing command"));
+        ui.horizontal(|ui| {
+            ui.label(t::icon_text(icon::WARNING, 14.0, WARN));
+            ui.label(RichText::new("State-changing command").font(FontId::new(12.0, t::fam(t::MEDIUM))).color(WARN));
+        });
         ui.add_space(4.0);
         let title = match test {
             dv_detect::SelfTest::Short => "Start short self-test",
             dv_detect::SelfTest::Extended => "Start extended self-test",
             dv_detect::SelfTest::Abort => "Abort running self-test",
         };
-        ui.label(t::display(title, 21.0));
-        ui.add_space(6.0);
-        ui.label(t::mono(format!("{model}  ·  S/N {}", sn(&serial)), 12.5).color(TEXT_2));
-        ui.add_space(12.0);
-        ui.label(RichText::new("Type the serial number to confirm").color(TEXT_2));
+        ui.label(t::display(title, 19.0));
+        ui.add_space(4.0);
+        ui.label(mono_small(format!("{model}  ·  S/N {}", sn(&serial)), TEXT_2));
+        ui.add_space(14.0);
+        ui.label(small("Type the serial number to confirm", TEXT_2));
         let edit = ui.add(egui::TextEdit::singleline(&mut typed).font(FontId::new(14.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
         edit.request_focus();
         let ok = dv_safety::Confirmation::check(id, &serial, &typed).is_some();
-        ui.add_space(14.0);
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
-            if t::action(ui, "Confirm", icon::PLAY, true, ok).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                go = true;
-            }
-            if t::action(ui, "Cancel", icon::CROSS, false, true).clicked() {
-                keep = false;
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if t::action(ui, "Confirm", icon::PLAY, true, ok).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    go = true;
+                }
+                if t::action(ui, "Cancel", icon::CROSS, false, true).clicked() {
+                    keep = false;
+                }
+            });
         });
     });
     if resp.should_close() {

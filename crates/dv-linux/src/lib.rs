@@ -41,6 +41,9 @@ pub struct BlockDevice {
     pub model: String,
     pub vendor: String,
     pub serial: String,
+    /// Attached through USB (the sysfs device path runs through a USB host). Legacy bridge commands are only tried
+    /// on these.
+    pub usb: bool,
 }
 
 fn read_trim(p: &Path) -> Option<String> {
@@ -85,6 +88,7 @@ pub fn enumerate_in(sysfs_block: &Path, dev: &Path) -> io::Result<Vec<BlockDevic
             model,
             vendor,
             serial,
+            usb: fs::canonicalize(&base).is_ok_and(|p| p.components().any(|c| c.as_os_str().to_str().is_some_and(|s| s.starts_with("usb")))),
             name,
         });
     }

@@ -1,7 +1,7 @@
 # `dvg` command reference
 
 Drive numbers (`N`) are the indexes shown by `dvg list`: `\\.\PhysicalDriveN` on Windows, enumeration order on Linux.
-RAID members start at 1000.
+RAID members start at 1000, and remote (SSH) disks at 2000.
 
 | Command | Does | Class |
 |---|---|---|
@@ -11,9 +11,11 @@ RAID members start at 1000.
 | `dvg json` | Every drive as JSON, for scripts and monitoring systems | read-only |
 | `dvg surface N [--quick]` | Unbuffered read scan. Prints the latency histogram, unreadable LBAs and the transfer-rate curve. `--quick` samples 1 % of the surface evenly | read-only |
 | `dvg bench N` | SEQ1M Q1T1 and RND4K Q1T1 unbuffered reads: MB/s, IOPS, average latency | read-only |
+| `dvg benchfs DIR [--size MIB] [--seconds S] [--read-only] [--json]` | Volume benchmark through the file system: SEQ1M Q8T1, SEQ1M Q1T1, RND4K Q32T1 and RND4K Q1T1, reads and writes, unbuffered (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`). Works on any mounted volume, including SMB/NFS shares. Writes go only to its own temporary file, which is always deleted | writes a temp file |
+| `dvg remote [USER@]HOST[:PORT] [--sudo] [--json]` | Lists every disk of a NAS or Linux server over SSH, read with the host's smartmontools (Synology, QNAP, TrueNAS, Unraid, OpenMediaVault…) | read-only |
 | `dvg selftest N status` | Running test progress and the latest result (outcome, power-on hours, first failing LBA) | read-only |
 | `dvg selftest N short\|extended\|abort --confirm SERIAL` | Starts or aborts the drive's built-in self-test. Without the matching serial, exits with code 3 and sends nothing | state-changing |
-| `dvg watch [--interval S] [--once] [--exec CMD] [--webhook URL]` | Polls every drive and appends to history. Alerts on a health drop, a status change, new problem sectors or temperature over the limit | read-only |
+| `dvg watch [--interval S] [--once] [--exec CMD] [--webhook URL] [--remote HOST]… [--sudo]` | Polls every drive and appends to history. Alerts on a health drop, a status change, new problem sectors or temperature over the limit. Each `--remote` adds a NAS or server, whose disks get history and alerts like local ones | read-only |
 | `dvg history N` | Recorded samples and the remaining-lifetime estimate | — |
 | `dvg report [--format html\|json\|md] [--out FILE] [--redact]` | A full report. `--redact` replaces serials with a short non-reversible tag | read-only |
 | `dvg service install [--interval S] [--webhook URL]` | Registers `dvg watch` at boot: a Windows scheduled task (SYSTEM), or the `disk-vanguard.service` systemd unit | — |
@@ -26,6 +28,14 @@ RAID members start at 1000.
 - **`--webhook URL`** posts JSON with `text` (Slack, Teams) and `content` (Discord) keys, plus structured `drive` and
   `events` fields. URLs that contain `ntfy` receive a plain-text body with a title.
 - Delivery uses the operating system's `curl`, so Disk Vanguard carries no TLS stack of its own.
+
+## NAS and remote servers
+
+`dvg remote` and `watch --remote` run the system `ssh` client with `BatchMode=yes`, so they use your keys and
+`~/.ssh/config` and never prompt or handle a password. On the remote side only `smartctl` runs, with read-only options
+(`--scan-open`, `-i -H -A`, `-n standby` so sleeping disks stay asleep). Device names reported by the host are
+validated against a strict character set before they are passed back, because ssh hands the command to a remote shell.
+Use `--sudo` when the host allows only root to run smartctl; it runs `sudo -n`, which fails rather than prompting.
 
 ## Data location
 

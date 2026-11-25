@@ -4,10 +4,15 @@
 //!   surface map, records unreadable blocks and throughput over the disk.
 //! * [`bench_sequential`] / [`bench_random_4k`]: CrystalDiskMark-style read measurements (Q1T1).
 //!
-//! Nothing here writes. Write and repair tests belong behind an `dv_safety::Capability` in a later module.
+//! * [`filebench`]: read and write benchmark on a temporary test file, with queue depths and threads (also for NAS
+//!   shares).
+//!
+//! Nothing here writes to a device. The file benchmark writes only to its own temporary file.
 
 use std::io;
 use std::time::{Duration, Instant};
+
+pub mod filebench;
 
 /// A readable block device or file.
 pub trait BlockRead {

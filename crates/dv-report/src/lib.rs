@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use dv_core::{assess, evaluate_temperature, generic_name, HealthParams, HealthReport, SmartSource, Status, TempState};
+use dv_core::{assess, evaluate_temperature, HealthParams, HealthReport, SmartSource, Status, TempState};
 use dv_detect::Detected;
 
 /// Output format.
@@ -122,7 +122,7 @@ fn json(drives: &[Detected], o: &Options) -> String {
             SmartSource::Ata(sd) => {
                 let a: Vec<String> = sd
                     .iter()
-                    .map(|a| format!("{{\"id\":{},\"name\":{},\"current\":{},\"worst\":{},\"threshold\":{},\"raw\":{},\"prefailure\":{},\"failing\":{}}}", a.id, esc_json(generic_name(a.id).unwrap_or("Vendor specific")), a.current, a.worst, a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), a.raw48(), a.prefailure(), a.failing_now()))
+                    .map(|a| format!("{{\"id\":{},\"name\":{},\"current\":{},\"worst\":{},\"threshold\":{},\"raw\":{},\"prefailure\":{},\"failing\":{}}}", a.id, esc_json(r.d.drive.attribute_name(a.id)), a.current, a.worst, a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), a.raw48(), a.prefailure(), a.failing_now()))
                     .collect();
                 format!("{{\"type\":\"ata\",\"attributes\":[{}]}}", a.join(","))
             }
@@ -247,7 +247,7 @@ fn html(drives: &[Detected], o: &Options) -> String {
                         s,
                         "<tr><td>{:02X}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td></tr>",
                         a.id,
-                        esc_html(generic_name(a.id).unwrap_or("Vendor specific")),
+                        esc_html(r.d.drive.attribute_name(a.id)),
                         a.current,
                         a.worst,
                         a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),

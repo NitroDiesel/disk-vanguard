@@ -29,6 +29,8 @@ fn main() -> ExitCode {
         "json" => print(&json(&detect_all())),
         "surface" | "scan" => return surface(pick, args.iter().any(|a| a == "--quick")),
         "bench" => return bench(pick),
+        "benchfs" => return benchfs(&args),
+        "remote" => return remote(&args),
         "watch" => return watch(&args),
         "history" => return history(pick, &args),
         "report" => return report(&args),
@@ -37,7 +39,7 @@ fn main() -> ExitCode {
         "-V" | "--version" | "version" => print(&format!("dvg {}\n", env!("CARGO_PKG_VERSION"))),
         _ => {
             eprintln!(
-                "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] | history N
+                "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | benchfs DIR [--size MIB] [--seconds S] [--read-only] [--json]\n             | remote [USER@]HOST[:PORT] [--sudo] [--json]\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] [--remote HOST]... [--sudo] | history N
              | report [--format html|json|md] [--out FILE] [--redact]
              | selftest N status|short|extended|abort [--confirm SERIAL]
              | watch ... [--webhook URL] | service install|uninstall [--interval S] [--webhook URL] | --version]\n\
@@ -201,7 +203,7 @@ fn smart(d: &Detected) -> String {
                     o,
                     "  {:>3}  {:<34} {:>4} {:>4} {:>4} {:>14}  {}{}",
                     a.id,
-                    trunc(generic_name(a.id).unwrap_or("Vendor specific"), 34),
+                    trunc(d.drive.attribute_name(a.id), 34),
                     a.current,
                     a.worst,
                     a.threshold.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
@@ -321,6 +323,59 @@ fn bench(pick: Option<u32>) -> ExitCode {
     }
 }
 
+/// Read/write benchmark on a temporary file in DIR (a volume, USB disk or NAS share), standard four profiles.
+fn benchfs(args: &[String]) -> ExitCode {
+    let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
+        eprintln!("usage: dvg benchfs DIR [--size MIB] [--seconds S] [--read-only] [--json]");
+        return ExitCode::from(2);
+    };
+    let mut o = dv_tests::filebench::Options::standard(dir);
+    if let Some(m) = arg_value(args, "--size").and_then(|v| v.parse::<u64>().ok()) {
+        o.file_bytes = m << 20;
+    }
+    if let Some(s) = arg_value(args, "--seconds").and_then(|v| v.parse::<f64>().ok()) {
+        o.duration = std::time::Duration::from_secs_f64(s.clamp(0.5, 60.0));
+    }
+    o.write = !args.iter().any(|a| a == "--read-only");
+    let as_json = args.iter().any(|a| a == "--json");
+    let names: Vec<String> = o.profiles.iter().map(|p| p.name()).collect();
+    let res = dv_tests::filebench::run(&o, |st| {
+        if !as_json {
+            match st {
+                dv_tests::filebench::Stage::Preparing => eprintln!("preparing {} MiB test file in {dir} ...", o.file_bytes >> 20),
+                dv_tests::filebench::Stage::Reading(i) => eprintln!("read  {}", names[i]),
+                dv_tests::filebench::Stage::Writing(i) => eprintln!("write {}", names[i]),
+            }
+        }
+        true
+    });
+    match res {
+        Ok(r) if as_json => {
+            let rows: Vec<String> = r
+                .iter()
+                .map(|x| {
+                    let w = x.write.map(|w| format!("{{\"mb_s\":{:.2},\"iops\":{:.0},\"latency_us\":{:.1}}}", w.mb_s, w.iops, w.avg_latency_us)).unwrap_or_else(|| "null".into());
+                    format!("{{\"profile\":\"{}\",\"read\":{{\"mb_s\":{:.2},\"iops\":{:.0},\"latency_us\":{:.1}}},\"write\":{w}}}", x.profile.name(), x.read.mb_s, x.read.iops, x.read.avg_latency_us)
+                })
+                .collect();
+            println!("[{}]", rows.join(","));
+            ExitCode::SUCCESS
+        }
+        Ok(r) => {
+            println!("{:<12} {:>12} {:>12} {:>10} {:>10}", "profile", "read MB/s", "write MB/s", "read IOPS", "write IOPS");
+            for x in &r {
+                let (wm, wi) = x.write.map(|w| (format!("{:.2}", w.mb_s), format!("{:.0}", w.iops))).unwrap_or(("—".into(), "—".into()));
+                println!("{:<12} {:>12.2} {:>12} {:>10.0} {:>10}", x.profile.name(), x.read.mb_s, wm, x.read.iops, wi);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("benchmark failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// Where history files live: `$DVG_DATA`, else `%ProgramData%\DiskVanguard` / `$XDG_DATA_HOME/disk-vanguard` /
 /// `~/.local/share/disk-vanguard`.
 fn data_dir() -> std::path::PathBuf {
@@ -412,8 +467,22 @@ fn watch(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     eprintln!("dvg watch: every {interval} s, history in {}", dir.display());
+    let hosts: Vec<&str> = args.windows(2).filter(|w| w[0] == "--remote").map(|w| w[1].as_str()).collect();
+    let sudo = args.iter().any(|a| a == "--sudo");
     loop {
-        for d in detect_all() {
+        let mut all = detect_all();
+        for (i, h) in hosts.iter().enumerate() {
+            match remote_drives(h, sudo, i as u32) {
+                Ok(v) => all.extend(v),
+                Err(e) => eprintln!("remote {h}: {e}"),
+            }
+        }
+        for d in all {
+            if d.via == "ssh" && !d.notes.is_empty() {
+                // An unreadable remote disk has no serial; recording it would create a bogus history file.
+                eprintln!("{}: {}", d.path, d.notes.join("; "));
+                continue;
+            }
             let r = health_of(&d);
             let t = evaluate_temperature(&d.drive);
             let cur = record_of(&d, &r);
@@ -453,6 +522,60 @@ fn watch(args: &[String]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
+}
+
+/// Reads every disk of a NAS or Linux server over SSH (remote smartmontools, read-only). Remote drives are numbered
+/// from 2000 + 100 × host position, so they never collide with local drives or RAID members (1000+).
+fn remote_drives(target: &str, sudo: bool, host_pos: u32) -> Result<Vec<Detected>, String> {
+    let r = dv_compat::remote::Remote::new(target, sudo)?;
+    let devs = r.scan()?;
+    if devs.is_empty() {
+        return Err(format!("{} reported no disks (try --sudo)", r.host()));
+    }
+    Ok(devs
+        .iter()
+        .enumerate()
+        .map(|(i, dev)| {
+            let index = 2000 + host_pos * 100 + i as u32;
+            let path = format!("ssh://{}{}", r.host(), dev.name);
+            match r.read(dev) {
+                Ok(drive) => Detected { index, path, via: "ssh", drive, notes: Vec::new() },
+                Err(e) => {
+                    let identity = dv_core::Identity {
+                        model: dev.name.clone(),
+                        serial: String::new(),
+                        firmware: String::new(),
+                        capacity_bytes: 0,
+                        bus: dv_core::BusKind::Unknown,
+                        media: dv_core::MediaKind::Unknown,
+                        rpm: None,
+                    };
+                    let drive = dv_core::Drive::new(identity, SmartSource::None);
+                    Detected { index, path, via: "ssh", drive, notes: vec![e] }
+                }
+            }
+        })
+        .collect())
+}
+
+fn remote(args: &[String]) -> ExitCode {
+    let Some(target) = args.get(1).filter(|a| !a.starts_with('-')) else {
+        eprintln!("usage: dvg remote [USER@]HOST[:PORT] [--sudo] [--json]\n  uses your SSH keys (BatchMode); the host needs smartmontools");
+        return ExitCode::from(2);
+    };
+    match remote_drives(target, args.iter().any(|a| a == "--sudo"), 0) {
+        Ok(v) => {
+            print(&if args.iter().any(|a| a == "--json") { json(&v) } else { list(&v) });
+            for d in v.iter().filter(|d| !d.notes.is_empty()) {
+                eprintln!("{}: {}", d.path, d.notes.join("; "));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("remote {target}: {e}");
+            ExitCode::from(1)
+        }
     }
 }
 

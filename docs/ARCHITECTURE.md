@@ -19,26 +19,27 @@
 
 | Crate | `std`? | Role |
 |---|---|---|
-| `dv-proto` | no_std | Command builders and parsers: ATA IDENTIFY / SMART data / thresholds / logs (summary and extended self-test, device statistics), SAT-12/16, SCSI INQUIRY / sense (fixed and descriptor) / log pages, NVMe Identify / SMART-health / self-test log, USB-to-NVMe bridge CDBs |
+| `dv-proto` | no_std | Command builders and parsers: ATA IDENTIFY / SMART data / thresholds / logs (summary and extended self-test, device statistics), SAT-12/16, SCSI INQUIRY / sense (fixed and descriptor) / log pages, NVMe Identify / SMART-health / self-test log, USB-to-NVMe and legacy USB-to-ATA bridge CDBs |
 | `dv-safety` | no_std | Command classifier, `Confirmation`, `Capability`, `authorize` |
-| `dv-transport` | no_std | `AtaTransport` / `ScsiTransport` / `NvmeTransport` (`raw_*` vs authorized `send_*`), `SatOverScsi`, `NvmeOverUsb`, recording fixture |
+| `dv-transport` | no_std | `AtaTransport` / `ScsiTransport` / `NvmeTransport` (`raw_*` vs authorized `send_*`), `SatOverScsi`, `NvmeOverUsb`, `AtaOverUsb`, recording fixture |
 | `dv-core` | no_std + alloc | Drive model; explainable health engine; temperature limits; power-on normalisation; performance and lifetime estimation; attribute names |
 | `dv-win` | std, unsafe | Enumeration (`\\.\PhysicalDriveN` storage, adapter and size descriptors), ATA pass-through, SMART IOCTL, SCSI pass-through, NVMe protocol-specific query, USB-NVMe bridges with the shared JMicron mutex, aligned unbuffered reads |
 | `dv-linux` | std, unsafe | sysfs enumeration, SG_IO, NVMe admin ioctl, O_DIRECT reads |
 | `dv-detect` | std | Probe pipeline that turns a device path into a `dv_core::Drive`; self-test control |
-| `dv-tests` | std | Surface scan (progress callback, latency buckets, bad-block list) and read benchmarks |
+| `dv-tests` | std | Surface scan (progress callback, latency buckets, bad-block list), raw read benchmarks, and the volume benchmark (`filebench`: unbuffered positioned I/O, Q×T worker threads, reads and writes to its own temp file) |
 | `dv-history` | std | Fixed-size ring file (48-byte records, CRC-32, sequence numbers) |
 | `dv-report` | std | HTML / JSON / Markdown reports, with serial redaction |
 | `dv-raid` | std | StorCLI / PERCCLI (JSON) and SSACLI (text) parsers; runs `show` commands only |
-| `dv-compat` | std | Extended compatibility backend (a separately installed smartmontools, read-only arguments) |
+| `dv-compat` | std | Extended compatibility backend (a separately installed smartmontools, read-only arguments), and `remote`: NAS and Linux servers over the system ssh, with validated device names |
 
 ## Probe pipeline
 
 For each physical drive, `dv-detect` tries the transports in order, and keeps the first one that returns real data:
 
 - **Windows:** NVMe protocol query → ATA pass-through → SMART IOCTL → SAT over SCSI → USB-NVMe bridges (ASMedia →
-  Realtek → JMicron) → SCSI log pages → compatibility backend → storage descriptor only.
-- **Linux:** NVMe admin ioctl for NVMe nodes; for SCSI-generic nodes, SAT via SG_IO → USB-NVMe bridges → SCSI log
+  Realtek → JMicron) → legacy USB-ATA bridges (USB only; IDENTIFY answer checked for plausibility) → SCSI log pages →
+  compatibility backend → storage descriptor only.
+- **Linux:** NVMe admin ioctl for NVMe nodes; for SCSI-generic nodes, SAT via SG_IO → USB-NVMe bridges → legacy USB-ATA bridges (USB-attached only) → SCSI log
   pages. Then the compatibility backend for either kind.
 
 The transport that succeeded is recorded as `via`, and shown in the UI and in JSON. After that, RAID members reported

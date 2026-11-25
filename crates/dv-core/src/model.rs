@@ -177,6 +177,16 @@ pub struct Drive {
 }
 
 impl Drive {
+    /// Name of ATA attribute `id` for this drive: vendor family first (SSDs), then common meanings.
+    pub fn attribute_name(&self, id: u8) -> &'static str {
+        crate::attr::attribute_name_for(&self.identity.model, self.identity.media == MediaKind::Ssd, id)
+    }
+
+    /// The vendor attribute set used for this drive, if one matched.
+    pub fn attribute_family(&self) -> Option<crate::attr::Family> {
+        crate::attr::ssd_family(&self.identity.model, self.identity.media == MediaKind::Ssd)
+    }
+
     pub fn new(identity: Identity, smart: SmartSource) -> Self {
         let mut d = Self {
             id: identity.id(),

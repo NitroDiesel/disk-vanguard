@@ -1,34 +1,40 @@
-//! Disk Vanguard design system.
+//! Disk Vanguard design system: "precision instrument".
 //!
-//! * Canvas: near-black with two static radial glows (painted once per frame, no animation).
-//! * Surfaces: "double-bezel" cards: an outer translucent shell with a hairline, an inner core with a top highlight.
-//! * Type: Geist (UI) and Geist Mono (all numbers), with Phosphor Light icons as a fallback font.
-//! * Color: one cyan accent; semantic emerald / amber / rose only for state.
+//! * Canvas and surfaces: one cool-neutral grey family, flat fills, 1 px hairlines. No glows, no nested cards.
+//! * Radius scale: 8 px panels, 6 px controls, 4 px tags, 2 px meters.
+//! * Type: Geist for UI text, Geist Mono for every number. Sentence-case labels; small caps only for table headers.
+//! * Colour: one desaturated cyan accent (with a lighter tone of the same hue); green / amber / red for state only.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke,
-    TextStyle, Ui, Vec2,
+    TextStyle, Ui,
 };
-use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 // ------------------------------------------------------------------------------------------------ palette
 
-pub const CANVAS: Color32 = Color32::from_rgb(0x07, 0x08, 0x0B);
-pub const SHELL: Color32 = Color32::from_rgba_premultiplied(9, 10, 13, 170);
-pub const CORE: Color32 = Color32::from_rgb(0x0E, 0x11, 0x17);
-pub const CORE_HI: Color32 = Color32::from_rgb(0x14, 0x18, 0x21);
-pub const TRACK: Color32 = Color32::from_rgb(0x1A, 0x1F, 0x2A);
-pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(18, 20, 24, 24);
-pub const HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(9, 10, 11, 9);
-pub const TEXT: Color32 = Color32::from_rgb(0xE6, 0xEA, 0xF1);
-pub const TEXT_2: Color32 = Color32::from_rgb(0xA4, 0xAE, 0xBE);
-pub const MUTED: Color32 = Color32::from_rgb(0x6B, 0x76, 0x88);
-pub const ACCENT: Color32 = Color32::from_rgb(0x52, 0xC8, 0xFF);
-pub const VIOLET: Color32 = Color32::from_rgb(0x8B, 0x7B, 0xFF);
-pub const GOOD: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
-pub const WARN: Color32 = Color32::from_rgb(0xF5, 0xB0, 0x41);
-pub const CRIT: Color32 = Color32::from_rgb(0xFB, 0x60, 0x7A);
+/// Window background.
+pub const CANVAS: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
+/// Sidebar and bars: a half step above the canvas.
+pub const RAIL: Color32 = Color32::from_rgb(0x0E, 0x10, 0x13);
+/// Panels.
+pub const CORE: Color32 = Color32::from_rgb(0x12, 0x14, 0x18);
+/// Hovered or selected rows, inputs, secondary buttons.
+pub const CORE_HI: Color32 = Color32::from_rgb(0x19, 0x1C, 0x21);
+/// Meter and gauge tracks.
+pub const TRACK: Color32 = Color32::from_rgb(0x22, 0x26, 0x2C);
+/// Hairline borders and dividers.
+pub const HAIRLINE: Color32 = Color32::from_rgb(0x23, 0x27, 0x2D);
+pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEA, 0xED);
+pub const TEXT_2: Color32 = Color32::from_rgb(0xA4, 0xAA, 0xB3);
+pub const MUTED: Color32 = Color32::from_rgb(0x6D, 0x74, 0x7E);
+/// The single interaction / information accent.
+pub const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xB4, 0xDB);
+/// A lighter tone of the accent hue, for a second data series (e.g. writes next to reads).
+pub const ACCENT_2: Color32 = Color32::from_rgb(0x9A, 0xD3, 0xE8);
+pub const GOOD: Color32 = Color32::from_rgb(0x3E, 0xC2, 0x8F);
+pub const WARN: Color32 = Color32::from_rgb(0xE2, 0xA5, 0x3B);
+pub const CRIT: Color32 = Color32::from_rgb(0xE8, 0x5A, 0x6E);
 
 pub fn alpha(c: Color32, a: f32) -> Color32 {
     c.gamma_multiply(a)
@@ -36,6 +42,7 @@ pub fn alpha(c: Color32, a: f32) -> Color32 {
 
 // ------------------------------------------------------------------------------------------------ icons (Phosphor Light)
 
+#[allow(dead_code)] // the full icon palette, not every glyph is in use
 pub mod icon {
     pub const DRIVES: &str = "\u{e2a0}";
     pub const DRIVE: &str = "\u{e29e}";
@@ -104,32 +111,37 @@ pub fn apply(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::TRANSPARENT;
     v.window_fill = CORE;
-    v.extreme_bg_color = CANVAS;
+    v.extreme_bg_color = RAIL;
     v.faint_bg_color = CORE_HI;
     v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = alpha(ACCENT, 0.28);
+    v.selection.bg_fill = alpha(ACCENT, 0.30);
     v.selection.stroke = Stroke::new(1.0, ACCENT);
     v.window_stroke = Stroke::new(1.0, HAIRLINE);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.window_shadow = egui::epaint::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(110) };
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = CornerRadius::same(255);
+        w.corner_radius = CornerRadius::same(6);
         w.bg_stroke = Stroke::new(1.0, HAIRLINE);
     }
-    v.widgets.noninteractive.bg_stroke = Stroke::NONE;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, HAIRLINE);
     v.widgets.inactive.weak_bg_fill = CORE_HI;
     v.widgets.inactive.bg_fill = CORE_HI;
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x1B, 0x21, 0x2D);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, alpha(ACCENT, 0.45));
-    v.widgets.active.weak_bg_fill = alpha(ACCENT, 0.22);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x20, 0x24, 0x2A);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x20, 0x24, 0x2A);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, alpha(ACCENT, 0.5));
+    v.widgets.active.weak_bg_fill = alpha(ACCENT, 0.25);
+    v.widgets.active.bg_fill = alpha(ACCENT, 0.25);
     ctx.set_visuals(v);
     ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(10.0, 8.0);
-        s.spacing.button_padding = egui::vec2(16.0, 8.0);
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 28.0;
         s.spacing.scroll.floating = true;
         s.text_styles = [
-            (TextStyle::Heading, FontId::new(26.0, fam(SEMIBOLD))),
-            (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
-            (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
-            (TextStyle::Button, FontId::new(13.0, fam(MEDIUM))),
+            (TextStyle::Heading, FontId::new(22.0, fam(SEMIBOLD))),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
+            (TextStyle::Button, FontId::new(12.5, fam(MEDIUM))),
             (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
         ]
         .into();
@@ -138,10 +150,15 @@ pub fn apply(ctx: &egui::Context) {
 
 // ------------------------------------------------------------------------------------------------ text helpers
 
+/// Section label in sentence case (panel titles, field labels).
 pub fn eyebrow(text: &str) -> RichText {
-    RichText::new(spaced(&text.to_uppercase())).font(FontId::new(10.5, fam(MEDIUM))).color(MUTED)
+    RichText::new(text).font(FontId::new(12.0, fam(MEDIUM))).color(TEXT_2)
 }
-/// Letter-spacing for eyebrows (egui has no tracking; thin spaces between letters approximate 0.18em).
+/// Small-caps label with tracking, reserved for table headers and fleet group names.
+pub fn caps(text: &str) -> RichText {
+    RichText::new(spaced(&text.to_uppercase())).font(FontId::new(10.0, fam(MEDIUM))).color(MUTED)
+}
+/// Letter-spacing (egui has no tracking; hair spaces between letters approximate 0.12em).
 fn spaced(s: &str) -> String {
     let mut o = String::with_capacity(s.len() * 2);
     for (i, c) in s.chars().enumerate() {
@@ -176,166 +193,170 @@ pub fn health_color(h: Option<u8>) -> Color32 {
 
 // ------------------------------------------------------------------------------------------------ canvas
 
-/// Static ambient glows behind everything: cyan top-left, violet bottom-right.
+/// Flat window background.
 pub fn paint_canvas(ctx: &egui::Context) {
     let rect = ctx.content_rect();
-    let p = ctx.layer_painter(egui::LayerId::background());
-    p.rect_filled(rect, CornerRadius::ZERO, CANVAS);
-    radial(&p, rect.left_top() + egui::vec2(rect.width() * 0.18, -40.0), rect.width() * 0.55, alpha(ACCENT, 0.10));
-    radial(&p, rect.right_bottom() + egui::vec2(-rect.width() * 0.10, 60.0), rect.width() * 0.50, alpha(VIOLET, 0.08));
-}
-
-fn radial(p: &egui::Painter, c: Pos2, r: f32, color: Color32) {
-    let mut m = Mesh::default();
-    let n = 64;
-    m.colored_vertex(c, color);
-    for i in 0..=n {
-        let a = i as f32 / n as f32 * TAU;
-        m.colored_vertex(c + egui::vec2(a.cos(), a.sin()) * r, Color32::TRANSPARENT);
-    }
-    for i in 0..n {
-        m.add_triangle(0, i + 1, i + 2);
-    }
-    p.add(Shape::mesh(m));
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(rect, CornerRadius::ZERO, CANVAS);
 }
 
 // ------------------------------------------------------------------------------------------------ surfaces
 
-/// Double-bezel card: outer shell (translucent, hairline, radius 18) around an inner core (radius 14) with a top
-/// highlight line. `accent` tints the shell hairline (used for selection and state).
+/// Panel: one flat surface with a hairline border and 8 px radius. `accent` tints the border (state or selection).
+/// The panel fills the width of its slot.
 pub fn bezel<R>(ui: &mut Ui, accent: Option<Color32>, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let shell_stroke = accent.map(|c| Stroke::new(1.0, alpha(c, 0.55))).unwrap_or(Stroke::new(1.0, HAIRLINE));
+    let stroke = accent.map(|c| Stroke::new(1.0, alpha(c, 0.55))).unwrap_or(Stroke::new(1.0, HAIRLINE));
     egui::Frame::new()
-        .fill(SHELL)
-        .stroke(shell_stroke)
-        .corner_radius(CornerRadius::same(18))
-        .inner_margin(egui::Margin::same(5))
+        .fill(CORE)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(pad.min(18.0) as i8))
         .show(ui, |ui| {
-            let r = egui::Frame::new()
-                .fill(CORE)
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::same(pad as i8))
-                .show(ui, |ui| {
-                    // Fill the slot: frames otherwise shrink to their content.
-                    ui.set_width(ui.available_width());
-                    add(ui)
-                });
-            let rr = r.response.rect;
-            ui.painter().line_segment(
-                [rr.left_top() + egui::vec2(16.0, 0.5), rr.right_top() + egui::vec2(-16.0, 0.5)],
-                Stroke::new(1.0, HIGHLIGHT),
-            );
-            r.inner
+            ui.set_width(ui.available_width());
+            add(ui)
         })
         .inner
 }
 
-/// Small rounded pill with an optional leading icon.
+/// Panel with a title row (sentence case) and an optional right-aligned slot for tags or actions.
+pub fn panel<R>(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui), add: impl FnOnce(&mut Ui) -> R) -> R {
+    bezel(ui, None, 16.0, |ui| {
+        // Fixed-height title row, so panels with and without tags or buttons line up.
+        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+        let mut title_ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        title_ui.label(eyebrow(title));
+        title_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        add(ui)
+    })
+}
+
+/// 1 px horizontal divider across the available width.
+pub fn divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, HAIRLINE);
+}
+
+/// Square-cornered status tag with an optional leading icon.
 pub fn pill(ui: &mut Ui, icon: Option<&str>, text: &str, color: Color32) {
     egui::Frame::new()
-        .fill(alpha(color, 0.10))
-        .stroke(Stroke::new(1.0, alpha(color, 0.30)))
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(egui::Margin::symmetric(9, 3))
+        .fill(alpha(color, 0.13))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.horizontal(|ui| {
                 if let Some(i) = icon {
-                    ui.label(icon_text(i, 12.0, color));
+                    ui.label(icon_text(i, 11.5, color));
                 }
                 ui.label(RichText::new(text).font(FontId::new(11.0, fam(MEDIUM))).color(color));
             });
         });
 }
 
-/// Pill button with a nested circular icon well ("button-in-button"). Returns the click response.
+/// Compact button: leading icon and label, 28 px tall, 6 px radius. Primary is a solid accent fill. Hover lightens,
+/// press nudges down 1 px. Returns the click response.
 pub fn action(ui: &mut Ui, label: &str, icon: &str, primary: bool, enabled: bool) -> egui::Response {
-    let font = FontId::new(13.0, fam(MEDIUM));
+    let font = FontId::new(12.5, fam(MEDIUM));
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, TEXT);
-    let size = egui::vec2(galley.size().x + 18.0 + 34.0 + 6.0, 36.0);
+    let size = egui::vec2(galley.size().x + 12.0 + 16.0 + 6.0 + 12.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let hover = enabled && resp.hovered();
     let press = enabled && resp.is_pointer_button_down_on();
-    let k = ui.ctx().animate_bool_with_time(resp.id, hover, 0.18);
-    let rect = if press { rect.shrink(0.8) } else { rect };
+    let k = ui.ctx().animate_bool_with_time(resp.id, hover, 0.12);
+    let rect = if press { rect.translate(egui::vec2(0.0, 1.0)) } else { rect };
     let p = ui.painter();
     let (fill, stroke, text) = if !enabled {
-        (CORE_HI, HAIRLINE, MUTED)
+        (CORE, HAIRLINE, MUTED)
     } else if primary {
-        (alpha(ACCENT, 0.16 + 0.08 * k), alpha(ACCENT, 0.45 + 0.3 * k), TEXT)
+        (lerp(ACCENT, Color32::WHITE, 0.10 * k), Color32::TRANSPARENT, Color32::from_rgb(0x06, 0x14, 0x1A))
     } else {
-        (Color32::from_rgb(0x12, 0x16, 0x1E), alpha(TEXT, 0.10 + 0.12 * k), TEXT)
+        (lerp(CORE_HI, Color32::from_rgb(0x26, 0x2B, 0x32), k), lerp(HAIRLINE, alpha(ACCENT, 0.6), k), TEXT)
     };
-    p.rect(rect, CornerRadius::same(255), fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-    p.galley(rect.left_center() + egui::vec2(18.0, -galley.size().y / 2.0), galley, text);
-    let well = Rect::from_center_size(rect.right_center() + egui::vec2(-20.0 + 1.5 * k, -k), egui::vec2(26.0, 26.0) * (1.0 + 0.05 * k));
-    let well_fill = if primary && enabled { alpha(ACCENT, 0.30) } else { Color32::from_rgba_premultiplied(18, 20, 24, 30) };
-    p.circle_filled(well.center(), well.width() / 2.0, well_fill);
-    p.text(well.center(), egui::Align2::CENTER_CENTER, icon, FontId::new(14.0, FontFamily::Proportional), if enabled { TEXT } else { MUTED });
+    p.rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    p.text(rect.left_center() + egui::vec2(12.0 + 8.0, 0.0), egui::Align2::CENTER_CENTER, icon, FontId::new(14.0, FontFamily::Proportional), text);
+    p.galley(rect.left_center() + egui::vec2(12.0 + 16.0 + 6.0, -galley.size().y / 2.0), galley, text);
     if hover {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(2.0), CornerRadius::same(8), Stroke::new(1.0, ACCENT), egui::StrokeKind::Outside);
     }
     resp
 }
 
+fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgba_premultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
+}
+
 // ------------------------------------------------------------------------------------------------ data viz
 
-/// Ring gauge. `frac` 0..1 is drawn as an arc from 12 o'clock clockwise with a soft glow under the stroke.
-pub fn ring(ui: &mut Ui, diameter: f32, thickness: f32, frac: f32, color: Color32) -> Rect {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
-    paint_ring(ui.painter(), rect.center(), diameter / 2.0 - thickness, thickness, frac, color);
-    rect
-}
-
-pub fn paint_ring(p: &egui::Painter, c: Pos2, r: f32, thickness: f32, frac: f32, color: Color32) {
-    p.circle_stroke(c, r, Stroke::new(thickness, TRACK));
-    let frac = frac.clamp(0.0, 1.0);
-    if frac <= 0.0 {
-        return;
-    }
-    let pts = arc_points(c, r, -PI / 2.0, -PI / 2.0 + TAU * frac);
-    p.add(Shape::line(pts.clone(), Stroke::new(thickness + 8.0, alpha(color, 0.07))));
-    p.add(Shape::line(pts, Stroke::new(thickness, color)));
-    let end = -PI / 2.0 + TAU * frac;
-    p.circle_filled(c + egui::vec2(end.cos(), end.sin()) * r, thickness / 2.0, color);
-    p.circle_filled(c + egui::vec2(0.0, -r), thickness / 2.0, color);
-}
-
-/// Half-circle gauge (speedometer style) from 180° to 360°.
-pub fn paint_arc_gauge(p: &egui::Painter, c: Pos2, r: f32, thickness: f32, frac: f32, color: Color32, marks: &[(f32, Color32)]) {
-    p.add(Shape::line(arc_points(c, r, PI, TAU), Stroke::new(thickness, TRACK)));
-    let f = frac.clamp(0.0, 1.0);
-    if f > 0.0 {
-        let pts = arc_points(c, r, PI, PI + PI * f);
-        p.add(Shape::line(pts.clone(), Stroke::new(thickness + 8.0, alpha(color, 0.07))));
-        p.add(Shape::line(pts, Stroke::new(thickness, color)));
-    }
-    for (m, col) in marks {
-        let a = PI + PI * m.clamp(0.0, 1.0);
-        let d = egui::vec2(a.cos(), a.sin());
-        p.line_segment([c + d * (r - thickness), c + d * (r + thickness)], Stroke::new(2.0, *col));
-    }
-}
-
-fn arc_points(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
-    let n = (((a1 - a0).abs() / TAU) * 120.0).ceil().max(2.0) as usize;
-    (0..=n).map(|i| {
-        let a = a0 + (a1 - a0) * i as f32 / n as f32;
-        c + egui::vec2(a.cos(), a.sin()) * r
-    }).collect()
-}
-
-/// Thin horizontal meter.
+/// Thin horizontal meter, 2 px radius.
 pub fn meter(ui: &mut Ui, frac: f32, color: Color32, height: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(255), TRACK);
-    let mut fill = rect;
-    fill.set_width((rect.width() * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { height } else { 0.0 }));
-    p.rect_filled(fill, CornerRadius::same(255), color);
+    paint_meter(ui.painter(), rect, frac, color);
 }
 
-/// Area chart with a vertical gradient fill under the line.
+pub fn paint_meter(p: &egui::Painter, rect: Rect, frac: f32, color: Color32) {
+    p.rect_filled(rect, CornerRadius::same(2), TRACK);
+    let mut fill = rect;
+    fill.set_width(rect.width() * frac.clamp(0.0, 1.0));
+    if fill.width() > 0.5 {
+        p.rect_filled(fill, CornerRadius::same(2), color);
+    }
+}
+
+/// Segmented gauge: `segments` blocks, filled up to `frac`, partial last block drawn proportionally.
+pub fn segments(ui: &mut Ui, frac: f32, color: Color32, segments: usize, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+    let p = ui.painter();
+    let gap = 3.0;
+    let w = (rect.width() - gap * (segments as f32 - 1.0)) / segments as f32;
+    let filled = frac.clamp(0.0, 1.0) * segments as f32;
+    for i in 0..segments {
+        let r = Rect::from_min_size(rect.min + egui::vec2(i as f32 * (w + gap), 0.0), egui::vec2(w, height));
+        p.rect_filled(r, CornerRadius::same(1), TRACK);
+        let part = (filled - i as f32).clamp(0.0, 1.0);
+        if part > 0.0 {
+            let mut f = r;
+            f.set_width(w * part);
+            p.rect_filled(f, CornerRadius::same(1), color);
+        }
+    }
+}
+
+/// Linear scale from 0 to `max` with the current value as a filled bar plus marker, and labelled threshold ticks
+/// below it. Used for temperature against the drive's warning and critical limits.
+pub fn scale(ui: &mut Ui, value: Option<f32>, max: f32, color: Color32, ticks: &[(f32, Color32, String)]) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
+    let p = ui.painter();
+    let bar = Rect::from_min_size(rect.min + egui::vec2(0.0, 4.0), egui::vec2(rect.width(), 6.0));
+    let x = |v: f32| bar.left() + bar.width() * (v / max.max(1.0)).clamp(0.0, 1.0);
+    p.rect_filled(bar, CornerRadius::same(2), TRACK);
+    if let Some(v) = value {
+        let mut f = bar;
+        f.set_right(x(v));
+        p.rect_filled(f, CornerRadius::same(2), alpha(color, 0.55));
+        p.rect_filled(Rect::from_center_size(egui::pos2(x(v), bar.center().y), egui::vec2(3.0, 14.0)), CornerRadius::same(1), color);
+    }
+    let font = FontId::new(10.5, FontFamily::Monospace);
+    let mut last_right = f32::NEG_INFINITY;
+    for (v, c, label) in ticks {
+        let tx = x(*v);
+        p.line_segment([egui::pos2(tx, bar.top() - 2.0), egui::pos2(tx, bar.bottom() + 3.0)], Stroke::new(1.0, *c));
+        let g = p.layout_no_wrap(label.clone(), font.clone(), *c);
+        // Labels that would overlap the previous one are merged into it.
+        let left = (tx - g.size().x / 2.0).min(rect.right() - g.size().x);
+        if left > last_right + 4.0 {
+            last_right = left + g.size().x;
+            p.galley(egui::pos2(left, bar.bottom() + 5.0), g, *c);
+        }
+    }
+}
+
+/// Area chart with a soft vertical fill under the line.
 pub fn area_chart(p: &egui::Painter, rect: Rect, values: &[f32], max: f32, color: Color32) {
     if values.len() < 2 || max <= 0.0 {
         return;
@@ -345,7 +366,7 @@ pub fn area_chart(p: &egui::Painter, rect: Rect, values: &[f32], max: f32, color
     let mut m = Mesh::default();
     for (i, v) in values.iter().enumerate() {
         let top = pt(i, *v);
-        m.colored_vertex(top, alpha(color, 0.28));
+        m.colored_vertex(top, alpha(color, 0.18));
         m.colored_vertex(egui::pos2(top.x, rect.bottom()), Color32::TRANSPARENT);
     }
     for i in 0..values.len() as u32 - 1 {
@@ -355,28 +376,28 @@ pub fn area_chart(p: &egui::Painter, rect: Rect, values: &[f32], max: f32, color
     }
     p.add(Shape::mesh(m));
     let line: Vec<Pos2> = values.iter().enumerate().map(|(i, v)| pt(i, *v)).collect();
-    p.add(Shape::line(line, Stroke::new(1.6, color)));
+    p.add(Shape::line(line, Stroke::new(1.5, color)));
 }
 
 /// Faint horizontal grid lines inside a chart rect.
 pub fn grid_lines(p: &egui::Painter, rect: Rect, rows: usize) {
     for i in 1..rows {
-        let y = rect.top() + rect.height() * i as f32 / rows as f32;
-        p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(1.0, Color32::from_rgba_premultiplied(10, 11, 13, 10)));
+        let y = (rect.top() + rect.height() * i as f32 / rows as f32).round() + 0.5;
+        p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(1.0, alpha(HAIRLINE, 0.8)));
     }
 }
 
-/// Latency bucket colors for the surface map (fast → slow → unreadable).
+/// Latency bucket colours for the surface map (fast → slow → unreadable).
 pub const BUCKET_COLORS: [Color32; 6] = [
-    Color32::from_rgb(0x1E, 0x7A, 0x5C),
-    Color32::from_rgb(0x34, 0xD3, 0x99),
-    Color32::from_rgb(0xC9, 0xD8, 0x4A),
-    Color32::from_rgb(0xF5, 0xB0, 0x41),
-    Color32::from_rgb(0xF7, 0x7B, 0x4D),
-    Color32::from_rgb(0xFB, 0x60, 0x7A),
+    Color32::from_rgb(0x1F, 0x6E, 0x55),
+    Color32::from_rgb(0x3E, 0xC2, 0x8F),
+    Color32::from_rgb(0xB9, 0xC9, 0x4E),
+    Color32::from_rgb(0xE2, 0xA5, 0x3B),
+    Color32::from_rgb(0xE8, 0x7A, 0x4C),
+    Color32::from_rgb(0xE8, 0x5A, 0x6E),
 ];
 
-/// Ease-out with a soft landing (approximates cubic-bezier(0.32, 0.72, 0, 1)).
+/// Ease-out with a soft landing.
 pub fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(4)

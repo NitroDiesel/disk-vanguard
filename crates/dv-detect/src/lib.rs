@@ -98,6 +98,9 @@ mod platform {
             out("sat", read_ata(t, Some(&identify)), &mut notes)
         } else if let Some(t) = set.usb_nvme.as_mut() {
             out("usb-nvme", read_nvme(t, Some(&identify)), &mut notes)
+        } else if let Some(t) = set.usb_ata.as_mut() {
+            let via = t.bridge.via();
+            out(via, read_ata(t, Some(&identify)), &mut notes)
         } else if let Some(t) = set.scsi.as_mut() {
             out("scsi", read_scsi(t), &mut notes)
         } else {
@@ -155,12 +158,21 @@ mod platform {
                                     let mut inner = sat.0;
                                     for bridge in [dv_proto::usb::NvmeBridge::ASMedia, dv_proto::usb::NvmeBridge::Realtek, dv_proto::usb::NvmeBridge::JMicron] {
                                         let mut b = dv_transport::NvmeOverUsb { inner, bridge };
-                                        if let Ok(d) = read_nvme(&mut b, None) {
-                                            if !d.identity.model.is_empty() {
+                                        if let Ok(d) = read_nvme(&mut b, None)
+                                            && !d.identity.model.is_empty() {
                                                 return Some(("usb-nvme", d));
-                                            }
                                         }
                                         inner = b.inner;
+                                    }
+                                    // Legacy USB-to-ATA bridges that predate SAT; only for USB-attached devices.
+                                    if dev.usb {
+                                        for bridge in dv_proto::usb::AtaBridge::ALL {
+                                            let mut b = dv_transport::AtaOverUsb { inner, bridge };
+                                            if let Ok(d) = read_ata(&mut b, None) {
+                                                return Some((bridge.via(), d));
+                                            }
+                                            inner = b.inner;
+                                        }
                                     }
                                     read_scsi(&mut inner).map_err(|e| notes.push(e.to_string())).ok().map(|d| ("scsi", d))
                                 }

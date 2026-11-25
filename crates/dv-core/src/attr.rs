@@ -106,6 +106,117 @@ pub fn attribute_name<'a>(overrides: &'a [NameOverride<'a>], model: &str, id: u8
     generic_name(id).unwrap_or(UNKNOWN_NAME)
 }
 
+/// A vendor attribute set: SSD controllers reuse ids with their own meanings (e.g. Samsung 177 "Wear Leveling
+/// Count", Crucial 202 "Percentage Lifetime Used").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Family {
+    pub name: &'static str,
+    table: &'static [(u8, &'static str)],
+}
+
+impl Family {
+    /// This family's name for `id`, if it defines one.
+    pub fn name_of(&self, id: u8) -> Option<&'static str> {
+        self.table.iter().find(|(i, _)| *i == id).map(|(_, n)| *n)
+    }
+}
+
+const fn fam(name: &'static str, table: &'static [(u8, &'static str)]) -> Family {
+    Family { name, table }
+}
+
+fn starts_ignore_case(h: &str, n: &str) -> bool {
+    h.len() >= n.len() && h.as_bytes()[..n.len()].eq_ignore_ascii_case(n.as_bytes())
+}
+
+/// The vendor attribute set for an SSD `model`, from model-string rules (after CrystalDiskInfo's detection, MIT).
+/// `ssd` must be true for vendors that also make hard disks (Samsung, Toshiba, WD, Seagate).
+pub fn ssd_family(model: &str, ssd: bool) -> Option<Family> {
+    use crate::vendor_names as v;
+    let m = model.trim();
+    let has = |n: &str| contains_ignore_case(m, n);
+    let starts = |n: &str| starts_ignore_case(m, n);
+    let any = |ns: &[&str]| ns.iter().any(|n| has(n));
+    let any_start = |ns: &[&str]| ns.iter().any(|n| starts(n));
+    Some(if has("KINGSTON") {
+        if has("SA400") {
+            fam("Kingston A400", v::KINGSTON_SA400)
+        } else if has("KC600") {
+            fam("Kingston KC600", v::KINGSTON_KC600)
+        } else if has("DC500") {
+            fam("Kingston DC500", v::KINGSTON_DC500)
+        } else if any(&["SUV400", "SUV500"]) {
+            fam("Kingston UV400/UV500", v::KINGSTON_SUV)
+        } else {
+            fam("Kingston", v::KINGSTON)
+        }
+    } else if ssd && any(&["SAMSUNG", "MZ-"]) || any_start(&["MZ7"]) {
+        fam("Samsung", v::SAMSUNG)
+    } else if has("INTEL SSDSCKHB") {
+        fam("Intel DC", v::INTEL_DC)
+    } else if any(&["INTEL", "SOLIDIGM"]) {
+        fam("Intel / Solidigm", v::INTEL)
+    } else if any_start(&["CRUCIAL", "MICRON", "MTFD", "M4-", "M5-", "M6-", "C300", "C400", "M500", "M550", "M600"])
+        || (starts("CT") && has("SSD"))
+    {
+        fam("Crucial / Micron", v::MICRON)
+    } else if any(&["SANDISK", "SD ULTRA", "SDLF1"]) {
+        fam("SanDisk", v::SAN_DISK)
+    } else if any_start(&["PLEXTOR", "LITEON", "CV6-CQ"]) {
+        fam("Plextor / Lite-On", v::PLEXTOR)
+    } else if starts("RADEON R7") || (starts("OCZ") && any(&["VECTOR", "VERTEX 4", "VERTEX4", "VERTEX 46", "ARC", "TRION"])) {
+        fam("OCZ (Barefoot / Toshiba)", v::OCZ_VECTOR)
+    } else if starts("OCZ") {
+        fam("OCZ", v::OCZ)
+    } else if starts("CORSAIR") {
+        fam("Corsair", v::CORSAIR)
+    } else if has("KIOXIA") {
+        fam("Kioxia", v::KIOXIA)
+    } else if ssd && has("TOSHIBA") {
+        fam("Toshiba", v::TOSHIBA)
+    } else if has("SK HYNIX") || any_start(&["HFS", "SHG"]) {
+        fam("SK hynix", v::SKHYNIX)
+    } else if ssd && any_start(&["WDC ", "WD "]) {
+        fam("Western Digital", v::WDC)
+    } else if ssd && (starts("SEAGATE") || (starts("ST") && !starts("STT")) || starts("ZA")) {
+        if has("IRONWOLF") {
+            fam("Seagate IronWolf", v::SEAGATE_IRON_WOLF)
+        } else if has("BARRACUDA") {
+            fam("Seagate BarraCuda", v::SEAGATE_BARRA_CUDA)
+        } else {
+            fam("Seagate", v::SEAGATE)
+        }
+    } else if any_start(&["APACER", "ZADAK"]) {
+        fam("Apacer", v::APACER)
+    } else if has("ZHITAI") {
+        fam("YMTC (ZhiTai)", v::YMTC)
+    } else if starts("SCY") {
+        fam("SCY", v::SCY)
+    } else if starts("RECADATA") {
+        fam("Recadata", v::RECADATA)
+    } else if has("CVC-") {
+        fam("Silicon Motion", v::SILICON_MOTION_CVC)
+    } else if starts("MTRON") {
+        fam("Mtron", v::MTRON)
+    } else if has("SANDFORCE") {
+        fam("SandForce", v::SAND_FORCE)
+    } else {
+        return None;
+    })
+}
+
+/// Best name for attribute `id` of drive `model`: the vendor family's name, then the common SSD meaning (for SSDs),
+/// then the generic table.
+pub fn attribute_name_for(model: &str, ssd: bool, id: u8) -> &'static str {
+    if let Some(n) = ssd_family(model, ssd).and_then(|f| f.name_of(id)) {
+        return n;
+    }
+    if ssd && let Some(n) = fam("SSD", crate::vendor_names::SSD).name_of(id) {
+        return n;
+    }
+    generic_name(id).unwrap_or(UNKNOWN_NAME)
+}
+
 /// ASCII case-insensitive substring test without allocating. An empty needle matches everything.
 pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
@@ -189,6 +300,26 @@ mod tests {
         assert!(!contains_ignore_case("ab", "abc"));
         assert!(contains_ignore_case("xxABCxx", "abc"));
         assert!(!contains_ignore_case("", "a"));
+    }
+
+    #[test]
+    fn vendor_families() {
+        let f = |m: &str, ssd: bool| ssd_family(m, ssd).map(|f| f.name);
+        assert_eq!(f("Samsung SSD 870 EVO 1TB", true), Some("Samsung"));
+        assert_eq!(f("SAMSUNG HD103SJ", false), None); // Samsung hard disk: generic names
+        assert_eq!(f("CT1000MX500SSD1", true), Some("Crucial / Micron"));
+        assert_eq!(f("KINGSTON SA400S37240G", true), Some("Kingston A400"));
+        assert_eq!(f("INTEL SSDSC2KW256G8", true), Some("Intel / Solidigm"));
+        assert_eq!(f("WDC WDS500G2B0A-00SM50", true), Some("Western Digital"));
+        assert_eq!(f("WDC WD40EFRX-68N32N0", false), None);
+        assert_eq!(f("ST2000DM008-2FR102", false), None);
+        assert_eq!(f("Generic Flash 128", true), None);
+        // Same id, vendor meanings.
+        assert_eq!(attribute_name_for("Samsung SSD 860 EVO", true, 177), "Wear Leveling Count");
+        assert_eq!(attribute_name_for("CT500MX500SSD1", true, 202), "Percent Lifetime Used");
+        assert_eq!(attribute_name_for("Generic Flash 128", true, 192), "Unsafe Shutdown Count");
+        assert_eq!(attribute_name_for("ST2000DM008", false, 192), "Power-Off Retract Count");
+        assert_eq!(attribute_name_for("ST2000DM008", false, 0x77), UNKNOWN_NAME);
     }
 
     #[test]

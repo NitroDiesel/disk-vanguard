@@ -18,6 +18,8 @@ use dv_proto::ata::smart_data::{Attribute, SmartData};
 use dv_proto::nvme::health::HealthLog;
 use serde_json::Value;
 
+pub mod remote;
+
 /// Options Disk Vanguard is allowed to pass. Anything else is rejected before a process is started.
 const ALLOWED: &[&str] = &["--json=c", "-i", "-H", "-A", "-n", "standby", "-l", "selftest", "error", "--scan-open", "-d"];
 
@@ -68,27 +70,38 @@ impl Compat {
 }
 
 fn run_with_timeout(exe: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    use std::io::Read;
     let mut child = Command::new(exe)
         .args(args)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start compatibility backend: {e}"))?;
+    // Drain stdout on its own thread so a large answer cannot fill the pipe and stall the child. The answer is
+    // untrusted, so it is capped at 8 MiB.
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(8 << 20).read_to_end(&mut buf);
+        buf
+    });
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if start.elapsed() > timeout => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err("compatibility backend timed out".into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(e.to_string()),
         }
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = reader.join().map_err(|_| "output reader failed".to_string())?;
     // smartctl uses its exit code as a bit mask (bit 2 = some commands failed etc.); JSON is still valid then.
-    String::from_utf8(out.stdout).map_err(|_| "compatibility backend output is not UTF-8".into())
+    String::from_utf8(out).map_err(|_| "compatibility backend output is not UTF-8".into())
 }
 
 fn u(v: &Value, path: &[&str]) -> Option<u64> {

@@ -51,6 +51,16 @@ pub struct TestState {
 
 pub const MAP_CELLS: usize = 4096;
 
+/// State of the volume (file-level) benchmark.
+#[derive(Default, Debug)]
+pub struct FsBench {
+    pub running: bool,
+    pub stage: String,
+    pub results: Vec<dv_tests::filebench::ProfileResult>,
+    pub error: Option<String>,
+    pub cancel: bool,
+}
+
 #[derive(Debug)]
 pub struct App {
     drives: Vec<Detected>,
@@ -72,6 +82,11 @@ pub struct App {
     /// Outcome of the last report export.
     pub exported: Option<String>,
     pending_confirm: Option<dv_detect::SelfTest>,
+    pub fsb: Arc<Mutex<FsBench>>,
+    /// Volume benchmark settings: target folder, include writes, 1 GiB (else 256 MiB) test file.
+    pub fs_dir: String,
+    pub fs_write: bool,
+    pub fs_large: bool,
 }
 
 impl App {
@@ -92,6 +107,10 @@ impl App {
             selftest_msg: Arc::new(Mutex::new(None)),
             exported: None,
             pending_confirm,
+            fsb: Arc::new(Mutex::new(FsBench::default())),
+            fs_dir: views::TEMP_TOKEN.into(),
+            fs_write: true,
+            fs_large: false,
         };
         app.refresh(&cc.egui_ctx);
         app
@@ -130,7 +149,9 @@ impl eframe::App for App {
         theme::paint_canvas(&ctx);
         if let (Some(kind), false) = (self.pending_run, self.drives.is_empty()) {
             self.pending_run = None;
-            if let Some(index) = self.drives.get(self.selected).map(|d| d.index) {
+            if kind == "fsbench" {
+                views::start_fsbench(self, &ctx);
+            } else if let Some(index) = self.drives.get(self.selected).map(|d| d.index) {
                 views::start_test(self, &ctx, index, kind);
             }
         }
@@ -146,7 +167,7 @@ impl eframe::App for App {
         }
         views::status_bar(self, ui);
         views::drive_list(self, ui);
-        egui::CentralPanel::default().show(ui, |ui| views::main(self, ui, &ctx));
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 4, top: 0, bottom: 0 })).show(ui, |ui| views::main(self, ui, &ctx));
         views::confirm_dialog(self, &ctx);
     }
 }
@@ -159,6 +180,7 @@ fn main() -> eframe::Result {
         "quick" => Some("quick"),
         "full" => Some("full"),
         "bench" => Some("bench"),
+        "fsbench" => Some("fsbench"),
         _ => None,
     });
     // Opens the self-test confirmation dialog (nothing is sent until the serial is typed); used for documentation.
@@ -170,9 +192,11 @@ fn main() -> eframe::Result {
         // Render off-screen and without focus so documentation captures never disturb the desktop.
         viewport = viewport.with_position([-4000.0, 0.0]).with_active(false).with_taskbar(false);
     }
+    // `--height H` makes documentation captures taller than the default window.
+    let height = args.iter().position(|a| a == "--height").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<f32>().ok()).unwrap_or(800.0).clamp(560.0, 2000.0);
     let options = eframe::NativeOptions {
         viewport: viewport
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size([1280.0, height])
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };

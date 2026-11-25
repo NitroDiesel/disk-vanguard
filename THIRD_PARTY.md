@@ -12,7 +12,9 @@
 
 Some device command layouts were written by following [CrystalDiskInfo](https://github.com/hiyohiyo/CrystalDiskInfo)
 (`AtaSmart.cpp`, MIT, © hiyohiyo). This covers the Windows ATA and SCSI pass-through structures, the NVMe
-protocol-specific query and the USB-to-NVMe bridge encodings (JMicron, ASMedia, Realtek). The source files that do
+protocol-specific query, the USB-to-NVMe bridge encodings (JMicron, ASMedia, Realtek), the legacy USB-to-ATA bridge
+encodings (JMicron, Cypress, Sunplus, I-O DATA, Logitec, Prolific) and the SSD vendor-family rules. The vendor attribute
+names in `crates/dv-core/src/vendor_names.rs` are generated from its `Language/English.lang`. The source files that do
 this name the reference in their module comments.
 
 ```
