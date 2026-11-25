@@ -99,6 +99,23 @@ pub struct App {
     /// "Add NAS host" input.
     pub new_host: String,
     pub new_sudo: bool,
+    pub repair: Arc<Mutex<RepairState>>,
+    /// Selected repair mode: 0 repair, 1 refresh, 2 overwrite.
+    pub repair_mode: usize,
+    /// Repair confirmation dialog: (drive index, mode, typed serial, "I understand the data is destroyed" ticked).
+    pub repair_confirm: Option<(u32, usize, String, bool)>,
+}
+
+/// State of a running or finished surface repair / refresh / overwrite.
+#[derive(Default, Debug)]
+pub struct RepairState {
+    pub running: bool,
+    pub mode: &'static str,
+    pub done: u64,
+    pub total: u64,
+    pub report: Option<dv_tests::repair::Report>,
+    pub error: Option<String>,
+    pub cancel: bool,
 }
 
 /// A NAS or Linux server reached with the user's SSH configuration.
@@ -173,6 +190,9 @@ impl App {
             remote_errors: Vec::new(),
             new_host: String::new(),
             new_sudo: false,
+            repair: Arc::new(Mutex::new(RepairState::default())),
+            repair_mode: 0,
+            repair_confirm: None,
         };
         app.refresh(&cc.egui_ctx);
         app
@@ -242,6 +262,7 @@ impl eframe::App for App {
         views::drive_list(self, ui);
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 4, top: 0, bottom: 0 })).show(ui, |ui| views::main(self, ui, &ctx));
         views::confirm_dialog(self, &ctx);
+        views::repair_dialog(self, &ctx);
     }
 }
 

@@ -1265,6 +1265,180 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     volume_bench(app, ui, ctx);
     ui.add_space(GAP);
     selftest_card(app, ui, ctx, d);
+    ui.add_space(GAP);
+    repair_card(app, ui, ctx, d);
+}
+
+const REPAIR_MODES: [(&str, &str); 3] = [
+    ("Repair", "Rewrites only sectors that cannot be read, so the drive recovers or reallocates them. Readable sectors are never written."),
+    ("Refresh", "Reads every sector, writes the same data back and verifies it. Data is kept; do not power off while it runs."),
+    ("Overwrite", "Writes a pattern over the whole drive and verifies it. DESTROYS ALL DATA."),
+];
+
+/// Surface repair / refresh / overwrite. Starting always goes through the typed-serial dialog.
+fn repair_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
+    let (running, done, total, mode_name) = app.repair.lock().map(|s| (s.running, s.done, s.total, s.mode)).unwrap_or((false, 0, 0, ""));
+    let mut start = false;
+    let mut stop = false;
+    t::panel(
+        ui,
+        "Surface repair",
+        |ui| {
+            if running {
+                if t::action(ui, "Stop", icon::STOP, false, true).clicked() {
+                    stop = true;
+                }
+                ui.label(t::mono(format!("{:.1} %", done as f64 * 100.0 / total.max(1) as f64), 13.0).color(ACCENT));
+            } else if t::action(ui, "Start", icon::PLAY, false, true).clicked() {
+                start = true;
+            }
+            t::pill(ui, Some(icon::LOCK), "writes · serial confirmation", CRIT);
+        },
+        |ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, (name, _)) in REPAIR_MODES.iter().enumerate() {
+                        ui.selectable_value(&mut app.repair_mode, i, *name);
+                    }
+                });
+            });
+            let col = if app.repair_mode == 2 { CRIT } else { TEXT_2 };
+            ui.label(small(REPAIR_MODES[app.repair_mode].1, col));
+            ui.label(small("The system disk is refused, and every volume on the drive is locked and dismounted while this runs.", MUTED));
+            let st = app.repair.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = &st.error {
+                ui.label(RichText::new(e).color(CRIT));
+            }
+            if running {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
+                    ui.label(small(format!("{mode_name} in progress…"), TEXT_2));
+                });
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+            if let Some(r) = &st.report {
+                ui.add_space(6.0);
+                t::divider(ui);
+                ui.add_space(6.0);
+                ui.columns(4, |c| {
+                    stat(&mut c[0], "Processed", size(r.bytes_done), "", None);
+                    stat(&mut c[1], "Repaired", r.repaired.len().to_string(), "sectors", None);
+                    stat(&mut c[2], "Unrepairable", r.unrepairable.len().to_string(), "sectors", None);
+                    stat(&mut c[3], "Verify mismatches", r.verify_mismatch.len().to_string(), "", None);
+                });
+                if let Some(a) = &r.aborted {
+                    ui.label(small(format!("Stopped: {a}"), WARN));
+                }
+                if !r.unrepairable.is_empty() {
+                    let l: Vec<String> = r.unrepairable.iter().take(20).map(u64::to_string).collect();
+                    ui.label(mono_small(format!("Unrepairable LBAs: {}{}", l.join(" "), if r.unrepairable.len() > 20 { " …" } else { "" }), CRIT));
+                }
+            }
+        },
+    );
+    if start {
+        app.repair_confirm = Some((d.index, app.repair_mode, String::new(), false));
+    }
+    if stop
+        && let Ok(mut s) = app.repair.lock() {
+            s.cancel = true;
+        }
+}
+
+/// Typed-serial confirmation for repair / refresh / overwrite. Overwrite also needs an explicit tick. The capability
+/// is minted from the serial and checked again on the worker thread against the freshly detected drive.
+pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some((index, mode, mut typed, mut understood)) = app.repair_confirm.take() else { return };
+    let Some(d) = app.drives.iter().find(|d| d.index == index) else { return };
+    let (id, model, serial) = (d.drive.id, d.drive.identity.model.clone(), d.drive.identity.serial.clone());
+    let (mut keep, mut go) = (true, false);
+    let frame = egui::Frame::new().fill(t::CORE).stroke(Stroke::new(1.0, t::alpha(CRIT, 0.6))).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(22));
+    let resp = egui::Modal::new(egui::Id::unique("confirm-repair")).frame(frame).show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.horizontal(|ui| {
+            ui.label(t::icon_text(icon::WARNING, 14.0, CRIT));
+            ui.label(RichText::new("Destructive command: writes to the drive").font(FontId::new(12.0, t::fam(t::MEDIUM))).color(CRIT));
+        });
+        ui.add_space(4.0);
+        ui.label(t::display(format!("{} the surface", REPAIR_MODES[mode].0), 19.0));
+        ui.add_space(4.0);
+        ui.label(mono_small(format!("{model}  ·  S/N {}", sn(&serial)), TEXT_2));
+        ui.add_space(8.0);
+        ui.label(small(REPAIR_MODES[mode].1, if mode == 2 { CRIT } else { TEXT_2 }));
+        ui.add_space(10.0);
+        if mode == 2 {
+            ui.checkbox(&mut understood, RichText::new("I understand that all data on this drive will be destroyed").color(CRIT));
+            ui.add_space(6.0);
+        }
+        ui.label(small("Type the serial number to confirm", TEXT_2));
+        let edit = ui.add(egui::TextEdit::singleline(&mut typed).font(FontId::new(14.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
+        edit.request_focus();
+        let ok = dv_safety::Confirmation::check(id, &serial, &typed).is_some() && (mode != 2 || understood);
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if t::action(ui, "Start", icon::PLAY, true, ok).clicked() {
+                    go = true;
+                }
+                if t::action(ui, "Cancel", icon::CROSS, false, true).clicked() {
+                    keep = false;
+                }
+            });
+        });
+    });
+    if resp.should_close() {
+        keep = false;
+    }
+    if go {
+        use dv_tests::repair::{self, Mode, Pattern};
+        let m = match mode {
+            0 => Mode::Repair,
+            1 => Mode::Refresh,
+            _ => Mode::Overwrite(Pattern::Zero),
+        };
+        let name = REPAIR_MODES[mode].0;
+        *app.repair.lock().unwrap_or_else(|e| e.into_inner()) = crate::RepairState { running: true, mode: name, ..Default::default() };
+        let state = Arc::clone(&app.repair);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let fail = |e: String| {
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                s.running = false;
+                s.error = Some(e);
+                ctx.request_repaint();
+            };
+            // Re-detect so the capability is bound to the drive that is at this index now.
+            let Some(fresh) = dv_detect::detect_all().into_iter().find(|x| x.index == index) else { return fail(format!("drive {index} is gone")) };
+            let Some(conf) = dv_safety::Confirmation::check(fresh.drive.id, &fresh.drive.identity.serial, &typed) else { return fail("the serial does not match this drive; nothing was written".into()) };
+            let cap = dv_safety::Capability::confirmed(conf, dv_safety::Class::Destructive);
+            let mut w = match dv_detect::open_writer(index, fresh.drive.id) {
+                Ok(w) => w,
+                Err(e) => return fail(format!("Cannot open the drive for writing: {e}")),
+            };
+            let mut last = Instant::now();
+            let res = repair::run(&mut w, &cap, &repair::Options::new(m), |done, total| {
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                s.done = done;
+                s.total = total;
+                let go_on = !s.cancel;
+                drop(s);
+                if last.elapsed().as_millis() > 250 {
+                    ctx.request_repaint();
+                    last = Instant::now();
+                }
+                go_on
+            });
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            s.running = false;
+            match res {
+                Ok(r) => s.report = Some(r),
+                Err(e) => s.error = Some(e.to_string()),
+            }
+            ctx.request_repaint();
+        });
+    } else if keep {
+        app.repair_confirm = Some((index, mode, typed, understood));
+    }
 }
 
 /// Drive self-test controls. Every command goes through the typed-serial dialog.
