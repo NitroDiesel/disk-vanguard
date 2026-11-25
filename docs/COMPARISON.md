@@ -8,7 +8,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Capability | Disk Vanguard | CrystalDiskInfo | CrystalDiskMark | GSmartControl |
 |---|---|---|---|---|
 | Windows | ✅ | ✅ | ✅ | ✅ |
-| Linux | ✅ verified on a real Linux kernel (Alpine 3.24, kernel 6.18) with emulated NVMe and AHCI SATA disks: detection, NVMe health, SAT S.M.A.R.T., volume benchmark, refresh and repair. Not yet run on physical Linux hardware | — | — | ✅ |
+| Linux | ✅ verified on a real Linux kernel (Alpine 3.24, kernel 6.18) with emulated NVMe and AHCI SATA disks: detection, NVMe health, SAT S.M.A.R.T., volume benchmark, refresh, repair against a real kernel MEDIUM ERROR (scsi_debug), and the mounted-disk refusal. Not yet run on physical Linux hardware | — | — | ✅ |
 | macOS / BSD | ◐ through an installed smartmontools (builds for macOS, not yet run on a Mac or BSD) | — | — | ✅ |
 | ATA / SATA S.M.A.R.T. | ✅ native | ✅ native | — | ✅ via smartctl |
 | NVMe health log | ✅ native | ✅ native | — | ✅ via smartctl |

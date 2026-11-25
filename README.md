@@ -110,6 +110,8 @@ Disk Vanguard is **0.1, early**.
 - **Linux:** verified on a real Linux kernel (Alpine 3.24, kernel 6.18) in a VM with emulated NVMe and AHCI SATA disks.
   - The run covered detection through sysfs, NVMe admin ioctls, SAT over SG_IO with the full S.M.A.R.T. table, the O_DIRECT
     volume benchmark, and refresh and repair through the O_EXCL writer.
+  - With scsi_debug, the surface scan found a real kernel MEDIUM ERROR, and repair isolated exactly the failing LBAs
+    4660–4669 and wrote only to them. Repair also refused a disk with a mounted partition.
   - That run found and fixed a SAT bug: CK_COND was set on data-in commands, which libata rejects.
   - It has not yet been run on physical Linux hardware.
 - **USB bridges, RAID, CSMI and NAS:** the bridge, CSMI, RAID-tool, SSH and compatibility paths are covered by unit tests against

@@ -95,3 +95,10 @@ processes:
   a `SAFETY:` comment, and CI fails if `unsafe` appears in any other crate. All other crates use
   `unsafe_code = "forbid"`.
 - Every parser (`dv-proto`) is `no_std`, length-checks its input, and is tested with short and garbage buffers.
+
+Verified on Linux in a VM (Alpine 3.24, kernel 6.18, emulated AHCI and scsi_debug disks):
+- **Mounted disk:** repair was refused with "in use (mounted …)" and nothing was written.
+- **Refresh:** all 262,144 sectors of an unmounted disk were rewritten and verified, with 0 mismatches.
+- **Repair against a real kernel MEDIUM ERROR:** it wrote only to the 10 failing sectors (LBAs 4660–4669, 5 passes
+  each) and reported them unrepairable, because scsi_debug keeps failing them by design. No readable sector was
+  touched.
