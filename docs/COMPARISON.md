@@ -39,7 +39,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Vendor attribute names | ✅ 29 SSD vendor families built in. Per-model names, family, power-on unit and firmware warnings for every drive in the smartmontools drive database, read natively when smartmontools is installed | ✅ | — | ✅ smartmontools drivedb, per model |
 | Raw-value decoding (packed Seagate counters, temperature min/max, lifetime writes in bytes, power-on units) | ✅ shown next to the raw value | ◐ | — | ✅ drivedb |
 | NAS disks in the desktop app | ✅ add hosts in the fleet rail | — | — | — |
-| Pre-OS (bootable) edition | ◐ UEFI app (`preos/dv-uefi`, read-only NVMe and SATA health), run under OVMF UEFI firmware in QEMU; not yet run on a physical machine | — | — | — |
+| Pre-OS (bootable) edition | ◐ UEFI app (`preos/dv-uefi`, read-only NVMe and SATA health), run under OVMF UEFI firmware in QEMU. Bootable Linux ISO (`preos/linux`) with the full `dvg`, including surface scan and repair of the disk that normally holds the OS, booted in QEMU. Neither has run on a physical machine yet | — | — | — |
 
 ## Footprint (measured on Windows 11, two NVMe drives)
 

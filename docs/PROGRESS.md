@@ -63,7 +63,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Reports with redaction | ✅ | |
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
-| Pre-OS bootable Linux image | ☐ | The static musl `dvg` builds; the image is not assembled |
+| Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. Its kernel and initramfs boot in QEMU (NVMe and SATA disks detected; smart, surface and the repair refusal checked from the shell). The ISO remaster is not yet tested (it needs `xorriso` on Linux), and it has not run on physical hardware |
 | Tray agent, e-mail alerts | ☐ | |
 
 ## Still to verify on real hardware
@@ -102,6 +102,10 @@ Still open on the UI:
 
 ## Log
 
+- **2026-11-26:** Bootable Linux pre-OS image (`preos/linux`):
+  - `build.sh` remasters the Alpine standard ISO, with a checksum check and an initramfs overlay holding `dvg` and
+    our init.
+  - Booted in QEMU: drivers loaded, both disks detected, interactive `dvg` commands checked.
 - **2026-11-26:** Native drive-database support (`dv-compat::drivedb`). An installed smartmontools `drivedb.h` is
   parsed at detection and gives ATA drives:
   - their model family;

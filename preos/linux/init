@@ -1,0 +1,54 @@
+#!/bin/busybox sh
+# Disk Vanguard pre-OS (Linux edition). This replaces Alpine's /init inside its initramfs: it loads the storage
+# drivers, prints a read-only health summary of every disk, then leaves you at a shell with `dvg`. No disk is mounted,
+# so `dvg repair` can work on any disk, still only after you type that disk's serial number.
+
+/bin/busybox mkdir -p /usr/bin /usr/sbin /proc /sys /dev /tmp /run
+/bin/busybox --install -s
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/root TERM=linux DVG_DATA=/tmp/dvg
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs -o mode=0755 devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /root
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+dmesg -n 1
+
+echo "Disk Vanguard pre-OS: loading storage drivers..."
+for m in libata libahci ahci ata_piix nvme-core nvme scsi_mod sd_mod sg sr_mod \
+         xhci-pci ehci-pci usb-storage uas virtio_pci virtio_blk virtio_scsi \
+         mpt3sas megaraid_sas hpsa isci; do
+    modprobe -q "$m" 2>/dev/null
+done
+# USB and NVMe enumerate asynchronously; wait until the disk list stops changing (at most about 10 s).
+last=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    now=$(ls /sys/block 2>/dev/null | tr '\n' ' ')
+    [ -n "$now" ] && [ "$now" = "$last" ] && break
+    last=$now
+    sleep 1
+done
+
+echo
+dvg list
+echo
+dvg info
+
+cat <<'EOF'
+------------------------------------------------------------------------------------------
+ Disk Vanguard pre-OS. Nothing has been written to any disk.
+
+   dvg list | dvg info N | dvg smart N       health, identity, S.M.A.R.T.
+   dvg surface N --quick                     read-only surface scan (drop --quick for all)
+   dvg repair N repair --confirm SERIAL      rewrite only unreadable sectors (asks for the serial)
+   dvg help                                  every command
+   poweroff -f  |  reboot -f                 leave
+------------------------------------------------------------------------------------------
+EOF
+
+# A shell with a controlling terminal (so Ctrl+C stops a scan) on the console the kernel is using.
+tty=$(sed 's/.* //' /sys/class/tty/console/active 2>/dev/null)
+case "$tty" in "" | tty0) tty=tty1 ;; esac
+[ -c "/dev/$tty" ] || exec sh -l
+exec setsid sh -c "exec sh -l </dev/$tty >/dev/$tty 2>&1"

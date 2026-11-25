@@ -268,7 +268,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 ui.label(small("Run as Administrator for S.M.A.R.T. data", p().warn));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(small("Pre-OS edition (UEFI, bootable Linux) coming soon", p().muted));
+                ui.label(small("Pre-OS edition: UEFI app and bootable Linux image (preview)", p().muted));
             });
         });
     });

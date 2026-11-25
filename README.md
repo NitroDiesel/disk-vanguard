@@ -5,7 +5,7 @@
 **Storage health, diagnostics and benchmarking for HDDs, SSDs, NVMe, USB enclosures and hardware RAID.**
 A single native binary, written in Rust. Every device command passes a default-deny safety gate.
 
-Windows · Linux · pre-OS edition (UEFI app and bootable Linux image) coming soon
+Windows · Linux · pre-OS edition (UEFI app and bootable Linux image, preview)
 
 </div>
 
@@ -137,9 +137,30 @@ off, because the binary is unsigned. You can also start it from a UEFI shell. To
 
 Verified by booting it under OVMF (edk2 UEFI firmware) in QEMU. It listed a virtual NVMe controller and two AHCI SATA disks, read their identity and health data through the firmware's NVMe and ATA pass-through, and printed health and temperature. It has not yet been run on a physical machine's firmware.
 
+### Bootable Linux image (preview)
+
+`preos/linux/build.sh` builds `diskvanguard-preos.iso`. It is the Alpine Linux standard ISO with the static `dvg`
+and a small init added to its initramfs. The ISO boots on BIOS and UEFI machines, from a CD or from a USB stick
+written with `dd`, Rufus or Ventoy. At boot it:
+
+- loads the storage drivers (SATA/AHCI, NVMe, USB, virtio, and common SAS/RAID HBAs);
+- prints the health of every disk;
+- leaves you at a shell with `dvg`.
+
+No disk is mounted, so surface repair can also work on the disk that normally holds the operating system. It still
+runs only after you type the disk's serial number. Building needs Linux with `cpio`, `gzip` and `xorriso`; see
+[preos/linux/README.md](preos/linux/README.md).
+
+Verified by booting its kernel and initramfs in QEMU with an NVMe disk and a SATA disk:
+
+- both disks were listed with their health;
+- `dvg smart`, a read-only surface scan and the repair confirmation check worked from the shell;
+- a wrong serial was refused with nothing written.
+
+It has not yet been run on physical hardware.
+
 ### Coming soon
 
-- **Pre-OS edition:** the UEFI application is in preview (see below). A bootable Linux image is coming.
 - Tray agent and e-mail alerts.
 
 ## License

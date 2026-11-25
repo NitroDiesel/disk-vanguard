@@ -77,7 +77,18 @@ Steps:
    - Boot it headless:
      `timeout 90 qemu-system-x86_64 -nographic -m 512 -bios /usr/share/ovmf/OVMF.fd -drive format=raw,file=fat:rw:esp -drive if=none,id=nv,file=nvme.qcow2 -device nvme,drive=nv,serial=FAKE0001`
    - Report what it prints. It should list the NVMe disk with a size, a temperature and a health percentage.
-8. **Report:**
+8. **Bootable Linux image** (optional; needs root for package installs, `xorriso`, `cpio` and QEMU):
+   - Run `bash preos/linux/build.sh`. It downloads the Alpine standard ISO, checks its SHA-256 checksum, and writes
+     `target/preos-linux/diskvanguard-preos.iso`.
+   - Create a second empty disk, `qemu-img create -f qcow2 sata.qcow2 512M`, next to the `nvme.qcow2` from step 7.
+   - Boot the kernel and initramfs headless, with both disks attached:
+     `timeout 120 qemu-system-x86_64 -m 1024 -nographic -kernel target/preos-linux/vmlinuz-lts -initrd target/preos-linux/initramfs-dvg -append console=ttyS0 -drive if=none,id=nv,file=nvme.qcow2 -device nvme,drive=nv,serial=FAKE0001 -drive file=sata.qcow2,if=ide,format=qcow2`
+     It must list both disks with their health and end at a `/ #` prompt.
+   - Boot the ISO itself, BIOS first and then UEFI (`-bios /usr/share/ovmf/OVMF.fd`):
+     `qemu-system-x86_64 -m 1024 -cdrom target/preos-linux/diskvanguard-preos.iso -display none -monitor stdio`.
+     After about 60 s, type `screendump boot.ppm` in the monitor and view the image. It should show the same disk
+     summary.
+9. **Report:**
    - An environment summary.
    - The test, clippy and build results.
    - The full output of each command.
