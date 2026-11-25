@@ -120,6 +120,25 @@ Disk Vanguard is **0.1, early**.
 
 Reports from other hardware are very welcome.
 
+### Needs testing
+
+Everything below is implemented and covered by unit tests or virtual machines, but has not yet been run on the real
+thing:
+
+- [ ] **Linux on a physical PC:** SATA through libata SAT, NVMe, and USB enclosures. A cloud test run on Linux is
+      planned; the prompt is in [docs/LINUX-VALIDATION.md](docs/LINUX-VALIDATION.md).
+- [ ] **Intel RST or AMD RAID:** SATA members through CSMI, and NVMe members of RST and VROC volumes.
+- [ ] **Real USB bridges:** legacy USB-ATA bridges (JMicron, Cypress, Sunplus, I-O DATA, Logitec, Prolific) and USB
+      NVMe bridges (JMicron, ASMedia, Realtek).
+- [ ] **A real NAS** read over SSH (Synology, QNAP, TrueNAS, Unraid, OpenMediaVault).
+- [ ] **Physical boots** of the UEFI app (`preos/dv-uefi`) and the bootable Linux image (`preos/linux`) on real
+      firmware, not only QEMU.
+- [ ] **macOS or BSD** with smartmontools installed.
+
+To help, run `dvg list`, `dvg info N` and `dvg report --format md --redact` on the hardware, then open an issue with
+the output. `--redact` hides serial numbers. Read-only commands are safe on any disk; repair and self-test commands do
+nothing until you type the disk's serial number.
+
 ### Pre-OS edition (preview)
 
 `preos/dv-uefi` is a read-only UEFI application. It lists every NVMe and SATA drive the firmware reaches, with model,

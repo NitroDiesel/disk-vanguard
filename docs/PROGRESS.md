@@ -75,7 +75,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 5. A real NAS over SSH.
 6. macOS or BSD with smartmontools.
 
-Cloud-session validation prompt: [LINUX-VALIDATION.md](LINUX-VALIDATION.md).
+Cloud-session validation prompt: [LINUX-VALIDATION.md](LINUX-VALIDATION.md). The same list is in the README under "Needs testing"; keep the two in step.
 
 ## Desktop UI notes
 
