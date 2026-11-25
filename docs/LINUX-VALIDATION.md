@@ -34,6 +34,18 @@ Steps:
    `dvg surface <N> --quick` against the scsi_debug disk only. That exercises SG_IO, INQUIRY, READ CAPACITY, log pages
    and the O_DIRECT surface reader. Remove it afterwards with `sudo modprobe -r scsi_debug`. If modprobe is not
    permitted, say so and continue.
+5b. Repair against a real medium error (root and scsi_debug required). This writes **only** to the scsi_debug RAM disk:
+   - Load it with an unreadable sector: `sudo modprobe scsi_debug dev_size_mb=64 opts=2`. With `opts=2`, reads of
+     sector 0x1234 (4660) return MEDIUM ERROR. Then `sleep 1`, and find its drive number `N` with `dvg list`. Its model
+     is `scsi_debug`. Check the number twice before writing.
+   - `sudo ./target/release/dvg surface N`: it must report an unreadable block near LBA 4660.
+   - `sudo ./target/release/dvg repair N repair --confirm <serial or DRIVE<N>-<MiB>MB as printed>`: it must list LBA
+     4660 as repaired or unrepairable. scsi_debug may keep failing the sector after the write, which is fine; report
+     what happened. Every other sector must be untouched.
+   - `sudo ./target/release/dvg repair N refresh --confirm …`: report the counts.
+   - Try the same `repair` against a mounted or system disk with its correct serial. It must be refused with
+     "in use", and nothing may be written.
+   - Unload with `sudo modprobe -r scsi_debug`.
 6. Check the detection path on whatever disks the VM has (virtio, NVMe, xvd, nvme-emulated):
    - Does every whole disk appear?
    - Are the model, serial and capacity right compared with `lsblk`/sysfs?
