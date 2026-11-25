@@ -130,7 +130,7 @@ To run it, copy the file to a FAT32 USB stick as `EFI/BOOT/BOOTX64.EFI` and boot
 off, because the binary is unsigned. You can also start it from a UEFI shell. To try it in QEMU:
 `qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=fat:rw:<folder with EFI/BOOT/BOOTX64.EFI>`.
 
-It builds and lints in CI, but has not yet been run on real firmware.
+Verified by booting it under OVMF (edk2 UEFI firmware) in QEMU. It listed a virtual NVMe controller and two AHCI SATA disks, read their identity and health data through the firmware's NVMe and ATA pass-through, and printed health and temperature. It has not yet been run on a physical machine's firmware.
 
 ### Coming soon
 

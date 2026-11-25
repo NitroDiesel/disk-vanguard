@@ -24,7 +24,7 @@ use dv_core::{assess, Drive, HealthParams, Identity, SmartSource, Status as Heal
 use dv_proto::ata::smart_data::SmartData;
 use dv_proto::ata::{identify::Identify, AtaCommand, AtaStatus, Protocol};
 use dv_proto::nvme::health::HealthLog;
-use dv_proto::nvme::identify::IdentifyController;
+use dv_proto::nvme::identify::{IdentifyController, IdentifyNamespace};
 use dv_proto::nvme::{AdminCommand, Completion};
 use dv_proto::DataDir;
 use dv_safety::DeviceId;
@@ -77,8 +77,12 @@ impl NvmeTransport for UefiNvme {
             b = b.with_transfer_buffer(len).map_err(|_| TErr::BadResponse("buffer"))?;
         }
         let req = b.build();
-        // NSID 0xFFFFFFFF (all namespaces) for controller-wide logs, the controller itself otherwise.
-        let mut target = if cmd.nsid == 0xFFFF_FFFF { self.pt.broadcast() } else { self.pt.controller() };
+        // NSID 0xFFFFFFFF (all namespaces) for controller-wide logs, 0 for the controller, otherwise that namespace.
+        let mut target = match cmd.nsid {
+            0xFFFF_FFFF => self.pt.broadcast(),
+            0 => self.pt.controller(),
+            id => self.pt.iter_namespaces().find(|n| n.namespace_id() == id).ok_or(TErr::Unsupported)?,
+        };
         let resp = target.execute_command(req).map_err(|_| TErr::Device { a: 0, b: 0, c: 1 })?;
         let n = resp.transfer_buffer().map(|d| {
             let n = d.len().min(buf.len()).min(len);
@@ -141,12 +145,15 @@ fn read_nvme(t: &mut UefiNvme) -> Option<Drive> {
     let mut id = alloc::vec![0u8; 4096];
     t.send_nvme(&AdminCommand::identify_controller(), &mut id, None).ok()?;
     let c = IdentifyController::parse(&id).ok()?;
+    // Namespace 1 gives the capacity when the controller does not report TNVMCAP.
+    let mut nsb = alloc::vec![0u8; 4096];
+    let ns = t.send_nvme(&AdminCommand::identify_namespace(1), &mut nsb, None).ok().and_then(|_| IdentifyNamespace::parse(&nsb).ok());
     let mut log = alloc::vec![0u8; 512];
     let smart = match t.send_nvme(&AdminCommand::smart_health_log(), &mut log, None) {
         Ok(_) => HealthLog::parse(&log).map(SmartSource::Nvme).unwrap_or(SmartSource::None),
         Err(_) => SmartSource::None,
     };
-    Some(Drive::new(Identity::from_nvme(&c, None), smart).with_nvme_thresholds(c.wctemp_k, c.cctemp_k))
+    Some(Drive::new(Identity::from_nvme(&c, ns.as_ref()), smart).with_nvme_thresholds(c.wctemp_k, c.cctemp_k))
 }
 
 fn read_ata(t: &mut UefiAta) -> Option<Drive> {
