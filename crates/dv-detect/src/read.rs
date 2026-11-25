@@ -58,7 +58,9 @@ pub fn read_nvme<T: NvmeTransport>(t: &mut T, identify: Option<&[u8]>) -> Result
         Ok(_) => SmartSource::Nvme(HealthLog::parse(&log).map_err(|_| ReadError::Parse("health log"))?),
         Err(_) => SmartSource::None,
     };
-    Ok(Drive::new(identity, smart).with_nvme_thresholds(ctrl.wctemp_k, ctrl.cctemp_k))
+    let mut drive = Drive::new(identity, smart).with_nvme_thresholds(ctrl.wctemp_k, ctrl.cctemp_k);
+    drive.nvme = Some(Box::new(dv_core::NvmeIdentify { controller: ctrl, namespace: ns }));
+    Ok(drive)
 }
 
 /// Reads an ATA drive: IDENTIFY DEVICE, then SMART READ DATA + READ THRESHOLDS when SMART is enabled.

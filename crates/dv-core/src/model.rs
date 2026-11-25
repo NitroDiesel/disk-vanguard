@@ -194,6 +194,15 @@ pub struct Drive {
     power_on_unit: PowerOnUnit,
     /// Drive-database match, boxed so drives without one stay small.
     pub db: Option<alloc::boxed::Box<DbInfo>>,
+    /// NVMe Identify data, for the information page; boxed for the same reason.
+    pub nvme: Option<alloc::boxed::Box<NvmeIdentify>>,
+}
+
+/// The NVMe Identify Controller and Identify Namespace 1 data a drive returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvmeIdentify {
+    pub controller: IdentifyController,
+    pub namespace: Option<IdentifyNamespace>,
 }
 
 impl Drive {
@@ -234,6 +243,7 @@ impl Drive {
             nvme_cctemp_k: 0,
             power_on_unit,
             db: None,
+            nvme: None,
         };
         d.refresh();
         d
@@ -479,8 +489,9 @@ mod tests {
             number_of_namespaces: 1,
             self_test: false,
             dsm: false,
+            details: None,
         };
-        let ns = IdentifyNamespace { size_blocks: 100, capacity_blocks: 100, utilization_blocks: 0, block_size: 512 };
+        let ns = IdentifyNamespace { size_blocks: 100, capacity_blocks: 100, utilization_blocks: 0, block_size: 512, ..Default::default() };
         assert_eq!(Identity::from_nvme(&c, Some(&ns)).capacity_bytes, 51_200);
         assert_eq!(Identity::from_nvme(&c, None).capacity_bytes, 0);
     }

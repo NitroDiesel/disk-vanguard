@@ -78,6 +78,12 @@ pub struct App {
     pub dark: bool,
     /// Selected ATA attribute id on the S.M.A.R.T. page.
     pub smart_sel: Option<u8>,
+    /// Temperature chart: 0 recent samples, 1 daily average, 2 daily maximum, 3 daily minimum.
+    pub temp_chart: u8,
+    /// Volume shown instead of the disk pages, after a click on its card.
+    pub volume_sel: Option<usize>,
+    /// How often the drives are read again while the app is open (`refresh_minutes` in the settings file).
+    refresh_every: std::time::Duration,
     last_scan: Option<Instant>,
     /// Local wall-clock time of the last scan, formatted once for the status bar.
     pub last_scan_text: String,
@@ -207,6 +213,9 @@ impl App {
             volumes: Vec::new(),
             dark,
             smart_sel: None,
+            temp_chart: 0,
+            volume_sel: None,
+            refresh_every: std::time::Duration::from_secs(60 * load_setting("refresh_minutes").and_then(|m| m.parse::<u64>().ok()).unwrap_or(5).clamp(1, 1440)),
             last_scan: None,
             last_scan_text: String::new(),
             comments: std::collections::HashMap::new(),
@@ -257,6 +266,7 @@ impl App {
                     Err(e) => errors.push(format!("{}: {e}", h.target)),
                 }
             }
+            record_history(&drives);
             let _ = tx.send((drives, errors, dv_detect::volumes()));
             ctx.request_repaint();
         });
@@ -279,10 +289,41 @@ impl App {
     }
 }
 
+/// Shortest gap between two history samples of one drive written by the desktop app. `dvg watch` may write to the
+/// same files; the gap keeps the two from crowding the ring.
+const HISTORY_GAP_S: u64 = 240;
+
+/// Appends one history sample per drive, so the charts fill while the app is open.
+fn record_history(drives: &[dv_detect::Detected]) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if std::fs::create_dir_all(dv_report::data_dir()).is_err() {
+        return;
+    }
+    for d in drives {
+        // A disk without a serial, or a remote disk that could not be read, would get a bogus history file.
+        if d.drive.identity.serial.trim().is_empty() || (d.via == "ssh" && !d.notes.is_empty()) {
+            continue;
+        }
+        let Ok(mut ring) = dv_history::Ring::open(&dv_report::history_path(d), dv_history::DEFAULT_CAPACITY) else { continue };
+        if ring.last().ok().flatten().is_some_and(|l| now.saturating_sub(l.time_s) < HISTORY_GAP_S) {
+            continue;
+        }
+        let r = dv_core::assess(&d.drive, &dv_core::HealthParams::default());
+        let _ = ring.append(dv_report::history_record(d, &r, now)).and_then(|_| ring.sync());
+    }
+}
+
 impl soft::AppUi for App {
     fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll_loading();
         let ctx = ui.ctx().clone();
+        // Read the drives again on a timer, as a monitor should. Documentation captures stay on one scan.
+        if let (None, Some(t), None) = (&self.loading, self.last_scan, &self.capture) {
+            match self.refresh_every.checked_sub(t.elapsed()) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => self.refresh(&ctx),
+            }
+        }
         if let (Some(kind), false) = (self.pending_run, self.drives.is_empty()) {
             self.pending_run = None;
             if kind == "fsbench" {
@@ -339,5 +380,10 @@ fn main() -> Result<(), String> {
         Some("light") => false,
         _ => load_setting("theme").as_deref() == Some("dark"),
     };
-    soft::run(options, move |ctx| App::new(ctx, tab, selected, run, capture, confirm, dark))
+    let volume = args.iter().position(|a| a == "--volume").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<usize>().ok());
+    soft::run(options, move |ctx| {
+        let mut app = App::new(ctx, tab, selected, run, capture, confirm, dark);
+        app.volume_sel = volume;
+        app
+    })
 }

@@ -26,7 +26,7 @@ mod fmath;
 pub use attr::{Family, NameOverride, attribute_name, attribute_name_for, generic_name, ssd_family};
 pub use health::{HealthParams, HealthReport, Indicator, Reason, Status, assess};
 pub use life::{LifetimeEstimate, LifetimeInput, LifetimeParams, Sample, ThermalPolicy, estimate as estimate_lifetime};
-pub use model::{BusKind, DbInfo, Drive, Identity, MediaKind, ScsiHealth, SmartSource, device_id};
+pub use model::{BusKind, DbInfo, Drive, Identity, MediaKind, NvmeIdentify, ScsiHealth, SmartSource, device_id};
 pub use perf::{PerfInputs, PerfReport, performance};
 pub use power::{PowerOnOverride, PowerOnUnit};
 pub use temp::{TempLimits, TempReport, TempState, evaluate as evaluate_temperature};

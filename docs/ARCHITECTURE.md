@@ -48,11 +48,12 @@ by the vendor tools are appended (index 1000+).
 
 ## GUI
 
-`apps/dv-gui` is immediate-mode (egui) and repaints only on input, while an entry animation runs, or while a test is
-running. It does not repaint continuously while idle.
+`apps/dv-gui` is immediate-mode (egui), drawn on the CPU by `soft.rs` and shown with softbuffer, so no GPU driver is
+loaded. It repaints only on input, while an entry animation runs, while a test is running, or when its 5-minute
+monitoring timer reads the drives again. It does not repaint continuously while idle.
 
 - **Background work:** detection, tests and self-test commands run on worker threads, which publish into
   `Arc<Mutex<…>>` state and request a repaint.
 - **Typography and icons:** Geist and Phosphor Light are embedded, so the binary has no runtime asset dependencies.
 - **Documentation images:** `--screenshot FILE --delay S` renders the window off-screen and writes a PNG.
-  `--redact` masks serial numbers on screen.
+  `--redact` masks serial numbers on screen. `--tab NAME`, `--select N` and `--volume N` choose the page.

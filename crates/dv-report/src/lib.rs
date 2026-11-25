@@ -288,6 +288,64 @@ fn html(drives: &[Detected], o: &Options) -> String {
     s
 }
 
+/// Where history files live: `DVG_DATA` if set; otherwise `%ProgramData%\DiskVanguard` on Windows, and
+/// `$XDG_DATA_HOME/disk-vanguard` or `~/.local/share/disk-vanguard` elsewhere. The CLI and the desktop app share it.
+pub fn data_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if let Some(d) = std::env::var_os("DVG_DATA") {
+        return PathBuf::from(d);
+    }
+    if cfg!(windows) {
+        let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        return base.join("DiskVanguard");
+    }
+    if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(x).join("disk-vanguard");
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/disk-vanguard")).unwrap_or_else(|| PathBuf::from("/var/lib/disk-vanguard"))
+}
+
+/// The history file of a drive, inside [`data_dir`].
+pub fn history_path(d: &Detected) -> std::path::PathBuf {
+    data_dir().join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial))
+}
+
+/// Problem counter tracked over time: reallocated + pending + offline uncorrectable (ATA), media errors (NVMe),
+/// uncorrected errors (SCSI).
+pub fn problems(d: &dv_core::Drive) -> u32 {
+    let v: u64 = match &d.smart {
+        SmartSource::Ata(s) => [5u8, 197, 198].iter().filter_map(|id| s.get(*id)).map(|a| a.raw48() & 0xFFFF_FFFF).sum(),
+        SmartSource::Nvme(h) => u64::try_from(h.media_errors).unwrap_or(u64::MAX),
+        SmartSource::Scsi(s) => [s.uncorrected_read, s.uncorrected_write, s.uncorrected_verify].iter().flatten().sum(),
+        SmartSource::None => 0,
+    };
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+/// One history sample of a drive, taken at `time_s` (Unix seconds).
+pub fn history_record(d: &Detected, r: &HealthReport, time_s: u64) -> dv_history::Record {
+    let (read_mb, written_mb) = match &d.drive.smart {
+        SmartSource::Nvme(h) => (u64::try_from(h.bytes_read() / 1_000_000).unwrap_or(u64::MAX), u64::try_from(h.bytes_written() / 1_000_000).unwrap_or(u64::MAX)),
+        _ => (0, 0),
+    };
+    dv_history::Record {
+        seq: 0,
+        time_s,
+        health: r.health,
+        status: match r.status() {
+            Some(Status::Good) => 0,
+            Some(Status::Warning) => 1,
+            Some(Status::Critical) => 2,
+            None => 3,
+        },
+        temp_c: d.drive.temperature_c,
+        power_on_hours: d.drive.power_on_hours.map(|h| u32::try_from(h).unwrap_or(u32::MAX)).unwrap_or(0),
+        read_mb,
+        written_mb,
+        problems: problems(&d.drive),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

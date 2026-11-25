@@ -312,6 +312,23 @@ pub struct Volume {
     pub free: u64,
     /// Drive indices (as in [`Detected::index`]) the volume lives on.
     pub disks: Vec<u32>,
+    /// File system ("NTFS", "ext4"); empty when unknown.
+    pub fs: String,
+    /// Volume serial number (Windows).
+    pub serial: Option<u32>,
+    /// Allocation unit size in bytes; 0 when unknown.
+    pub cluster_bytes: u64,
+    /// Where the partition sits on its disk, when known.
+    pub partition: Option<Partition>,
+}
+
+/// A volume's partition: table style ("GPT", "MBR"; empty when unknown), number, start and length in bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Partition {
+    pub style: &'static str,
+    pub number: Option<u32>,
+    pub start: Option<u64>,
+    pub length: u64,
 }
 
 /// Mounted volumes with size and free space: lettered volumes on Windows, mounted block-device filesystems on Linux.
@@ -320,7 +337,17 @@ pub fn volumes() -> Vec<Volume> {
     {
         dv_win::volumes::lettered()
             .into_iter()
-            .map(|v| Volume { name: format!("{}:", v.letter), label: v.label, total: v.total, free: v.free, disks: v.disks })
+            .map(|v| Volume {
+                name: format!("{}:", v.letter),
+                label: v.label,
+                total: v.total,
+                free: v.free,
+                disks: v.disks,
+                fs: v.fs,
+                serial: v.serial,
+                cluster_bytes: v.cluster_bytes,
+                partition: v.partition.map(|p| Partition { style: p.style, number: Some(p.number), start: Some(p.start), length: p.length }),
+            })
             .collect()
     }
     #[cfg(target_os = "linux")]
@@ -335,6 +362,10 @@ pub fn volumes() -> Vec<Volume> {
                 name: m.mount,
                 total: m.total,
                 free: m.free,
+                fs: m.fs,
+                serial: None,
+                cluster_bytes: m.block_size,
+                partition: m.length.map(|length| Partition { style: "", number: None, start: m.start, length }),
             })
             .collect()
     }

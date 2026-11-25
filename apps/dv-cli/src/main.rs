@@ -46,7 +46,7 @@ fn main() -> ExitCode {
              | repair N repair|refresh|overwrite [--pattern P --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]
              | watch ... [--webhook URL] | service install|uninstall [--interval S] [--webhook URL] | --version]\n\
                  history is kept in $DVG_DATA (default: {})",
-                data_dir().display()
+                dv_report::data_dir().display()
             );
             return ExitCode::from(2);
         }
@@ -428,62 +428,12 @@ fn benchfs(args: &[String]) -> ExitCode {
 
 /// Where history files live: `$DVG_DATA`, else `%ProgramData%\DiskVanguard` / `$XDG_DATA_HOME/disk-vanguard` /
 /// `~/.local/share/disk-vanguard`.
-fn data_dir() -> std::path::PathBuf {
-    use std::path::PathBuf;
-    if let Some(d) = std::env::var_os("DVG_DATA") {
-        return PathBuf::from(d);
-    }
-    if cfg!(windows) {
-        let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        return base.join("DiskVanguard");
-    }
-    if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(x).join("disk-vanguard");
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/disk-vanguard")).unwrap_or_else(|| PathBuf::from("/var/lib/disk-vanguard"))
-}
-
 fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
 fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-/// Problem counter tracked over time: reallocated + pending + offline uncorrectable (ATA), media errors (NVMe),
-/// uncorrected errors (SCSI).
-fn problems(d: &dv_core::Drive) -> u32 {
-    let v: u64 = match &d.smart {
-        SmartSource::Ata(s) => [5u8, 197, 198].iter().filter_map(|id| s.get(*id)).map(|a| a.raw48() & 0xFFFF_FFFF).sum(),
-        SmartSource::Nvme(h) => u64::try_from(h.media_errors).unwrap_or(u64::MAX),
-        SmartSource::Scsi(s) => [s.uncorrected_read, s.uncorrected_write, s.uncorrected_verify].iter().flatten().sum(),
-        SmartSource::None => 0,
-    };
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-fn record_of(d: &Detected, r: &HealthReport) -> dv_history::Record {
-    let (read_mb, written_mb) = match &d.drive.smart {
-        SmartSource::Nvme(h) => (u64::try_from(h.bytes_read() / 1_000_000).unwrap_or(u64::MAX), u64::try_from(h.bytes_written() / 1_000_000).unwrap_or(u64::MAX)),
-        _ => (0, 0),
-    };
-    dv_history::Record {
-        seq: 0,
-        time_s: now_s(),
-        health: r.health,
-        status: match r.status() {
-            Some(Status::Good) => 0,
-            Some(Status::Warning) => 1,
-            Some(Status::Critical) => 2,
-            None => 3,
-        },
-        temp_c: d.drive.temperature_c,
-        power_on_hours: d.drive.power_on_hours.map(|h| u32::try_from(h).unwrap_or(u32::MAX)).unwrap_or(0),
-        read_mb,
-        written_mb,
-        problems: problems(&d.drive),
-    }
 }
 
 /// Compares two samples and describes what got worse.
@@ -511,7 +461,7 @@ fn watch(args: &[String]) -> ExitCode {
     let once = args.iter().any(|a| a == "--once");
     let exec = arg_value(args, "--exec");
     let hook = arg_value(args, "--webhook");
-    let dir = data_dir();
+    let dir = dv_report::data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("cannot create {}: {e}", dir.display());
         return ExitCode::from(1);
@@ -535,7 +485,7 @@ fn watch(args: &[String]) -> ExitCode {
             }
             let r = health_of(&d);
             let t = evaluate_temperature(&d.drive);
-            let cur = record_of(&d, &r);
+            let cur = dv_report::history_record(&d, &r, now_s());
             let path = dir.join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
             let mut ring = match dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY) {
                 Ok(x) => x,
@@ -620,7 +570,7 @@ fn history(pick: Option<u32>, _args: &[String]) -> ExitCode {
         eprintln!("no drive {n}");
         return ExitCode::from(1);
     };
-    let path = data_dir().join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
+    let path = dv_report::data_dir().join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
     let recs = match dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY).and_then(|mut r| r.read_all()) {
         Ok(v) => v,
         Err(e) => {

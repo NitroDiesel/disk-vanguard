@@ -284,6 +284,7 @@ pub fn drive_list(app: &mut App, ui: &mut Ui) {
     let mut changed = false;
     egui::Panel::left("drives").exact_size(312.0).resizable(false).frame(egui::Frame::new().fill(p().window).inner_margin(egui::Margin { left: 6, right: 4, top: 6, bottom: 6 })).show(ui, |ui| {
         let mut clicked = None;
+        let mut clicked_volume = None;
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             if app.drives.is_empty() {
@@ -307,8 +308,10 @@ pub fn drive_list(app: &mut App, ui: &mut Ui) {
                 ui.add_space(6.0);
                 t::divider(ui);
                 ui.add_space(4.0);
-                for v in &app.volumes {
-                    volume_card(ui, v);
+                for (i, v) in app.volumes.iter().enumerate() {
+                    if volume_card(ui, v, app.volume_sel == Some(i), i).clicked() {
+                        clicked_volume = Some(i);
+                    }
                 }
             }
             ui.add_space(6.0);
@@ -316,13 +319,17 @@ pub fn drive_list(app: &mut App, ui: &mut Ui) {
             ui.add_space(4.0);
             changed = nas_hosts(ui, &mut app.remotes, &app.remote_errors, &mut app.new_host, &mut app.new_sudo, app.loading.is_some());
         });
-        if let Some(i) = clicked
-            && app.selected != i
-        {
-            app.selected = i;
-            app.history = None;
-            app.smart_sel = None;
-            app.anim_start = Instant::now();
+        if clicked_volume.is_some() {
+            app.volume_sel = clicked_volume;
+        }
+        if let Some(i) = clicked {
+            app.volume_sel = None;
+            if app.selected != i {
+                app.selected = i;
+                app.history = None;
+                app.smart_sel = None;
+                app.anim_start = Instant::now();
+            }
         }
     });
     if changed {
@@ -396,8 +403,10 @@ fn disk_card(ui: &mut Ui, app: &App, d: &Detected, selected: bool, i: usize) -> 
     click
 }
 
-fn volume_card(ui: &mut Ui, v: &dv_detect::Volume) {
-    t::panel(ui, 6, |ui| {
+fn volume_card(ui: &mut Ui, v: &dv_detect::Volume, selected: bool, i: usize) -> egui::Response {
+    let (fill, stroke) = if selected { (p().sel, p().sel_border) } else { (p().panel, p().border) };
+    let resp = egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| {
             ui.label(t::bold(if v.label.is_empty() { v.name.clone() } else { format!("{} [{}]", v.name, v.label) }, 12.5));
@@ -413,6 +422,11 @@ fn volume_card(ui: &mut Ui, v: &dv_detect::Volume) {
             });
         });
     });
+    let click = ui.interact(resp.response.rect, ui.scope_id().with(("volume", i)), Sense::click());
+    if click.hovered() && !selected {
+        ui.painter().rect_stroke(resp.response.rect, CornerRadius::same(2), Stroke::new(1.0, p().sel_border), egui::StrokeKind::Inside);
+    }
+    click
 }
 
 /// NAS hosts over SSH: configured hosts (removable), their last errors, and an add row. Returns true when the list
@@ -478,6 +492,19 @@ fn tab_icon(tab: Tab) -> &'static str {
 }
 
 pub fn main(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
+    if let Some(v) = app.volume_sel.and_then(|i| app.volumes.get(i)).cloned() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let _ = ui.selectable_label(true, t::medium(format!("Volume {}", v.name), 13.0));
+        });
+        let page = egui::Frame::new().fill(p().panel).stroke(Stroke::new(1.0, p().border)).inner_margin(egui::Margin::same(10));
+        page.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(ui.available_height());
+            egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| volume_page(app, ui, &v));
+        });
+        return;
+    }
     let Some(d) = app.drives.get(app.selected).cloned() else {
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new(if app.loading.is_some() { "Detecting disks…" } else { "No disk selected" }).color(p().muted));
@@ -712,50 +739,164 @@ fn overview(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     }
 }
 
+/// Temperature figures from the history file plus the current reading.
+struct TempStats {
+    today_avg: Option<f32>,
+    today_max: Option<i16>,
+    /// (°C, Unix time) of the highest and lowest samples ever recorded.
+    ever_max: Option<(i16, u64)>,
+    ever_min: Option<(i16, u64)>,
+}
+
+fn temp_stats(recs: &[dv_history::Record], current: Option<i16>) -> TempStats {
+    let now = now_s();
+    let mut samples: Vec<(i16, u64)> = recs.iter().filter_map(|r| r.temp_c.map(|c| (c, r.time_s))).collect();
+    if let Some(c) = current {
+        samples.push((c, now));
+    }
+    let today: Vec<i16> = samples.iter().filter(|(_, t)| local_day(*t) == local_day(now)).map(|(c, _)| *c).collect();
+    TempStats {
+        today_avg: (!today.is_empty()).then(|| today.iter().map(|c| f32::from(*c)).sum::<f32>() / today.len() as f32),
+        today_max: today.iter().copied().max(),
+        // On ties the earliest sample is kept, so the date shows when the value was first reached.
+        ever_max: samples.iter().copied().fold(None, |m: Option<(i16, u64)>, s| if m.is_none_or(|m| s.0 > m.0) { Some(s) } else { m }),
+        ever_min: samples.iter().copied().fold(None, |m: Option<(i16, u64)>, s| if m.is_none_or(|m| s.0 < m.0) { Some(s) } else { m }),
+    }
+}
+
+/// The highest temperature the drive itself has logged over its life (ATA attribute 194 min/max bytes), when present.
+fn drive_lifetime_max(d: &Detected) -> Option<i16> {
+    let SmartSource::Ata(s) = &d.drive.smart else { return None };
+    let a = s.get(194)?;
+    let (cur, min, max) = (a.raw[0], a.raw[2], a.raw[4]);
+    (min > 0 && min <= cur && cur <= max && max < 100 && a.raw[1] == 0 && a.raw[3] == 0 && a.raw[5] == 0).then_some(i16::from(max))
+}
+
+/// Daily (average, maximum, minimum) temperatures in local days, oldest first, with "d/m" labels.
+fn daily_temps(recs: &[dv_history::Record]) -> Vec<(String, f32, f32, f32)> {
+    let mut out: Vec<(i64, f32, i16, i16, u32)> = Vec::new();
+    for r in recs {
+        let Some(c) = r.temp_c else { continue };
+        let day = local_day(r.time_s);
+        match out.last_mut() {
+            Some(last) if last.0 == day => {
+                last.1 += f32::from(c);
+                last.2 = last.2.max(c);
+                last.3 = last.3.min(c);
+                last.4 += 1;
+            }
+            _ => out.push((day, f32::from(c), c, c, 1)),
+        }
+    }
+    out.into_iter()
+        .map(|(day, sum, max, min, n)| {
+            let (_, m, d) = civil(day);
+            (format!("{d}/{m}"), sum / n as f32, f32::from(max), f32::from(min))
+        })
+        .collect()
+}
+
 fn temperature(app: &mut App, ui: &mut Ui, d: &Detected) {
     let te = evaluate_temperature(&d.drive);
+    let recs = history_records(app, d);
+    let st = temp_stats(&recs, te.current_c);
+    let state_of = |c: i16| {
+        if c >= te.limits.critical_c {
+            TempState::Critical
+        } else if c >= te.limits.warning_c {
+            TempState::Warning
+        } else {
+            TempState::Normal
+        }
+    };
+    // Bars run to a little past the critical limit, so a value at the limit is clearly near the end.
+    let scale = f32::from(te.limits.critical_c) + 10.0;
+    let row = |ui: &mut Ui, label: &str, v: Option<f32>, when: Option<u64>, mark: bool| {
+        ui.horizontal(|ui| {
+            let s = v.map_or(TempState::Unknown, |c| state_of(c.round() as i16));
+            let ic = match s {
+                TempState::Normal => icon::CHECK,
+                TempState::Warning | TempState::Critical => icon::WARNING,
+                TempState::Unknown => icon::INFO,
+            };
+            ui.add_sized([20.0, 22.0], egui::Label::new(t::icon_text(ic, 16.0, if mark { temp_color(s) } else { Color32::TRANSPARENT })));
+            fixed_label(ui, 250.0, RichText::new(label).color(p().text));
+            let text = v.map(|c| if c.fract() == 0.0 { format!("{c:.0} °C") } else { format!("{c:.1} °C") }).unwrap_or_else(|| "—".into());
+            t::value_bar(ui, 200.0, 20.0, v.map_or(0.0, |c| c / scale), temp_color(s), &text);
+            if let Some(w) = when {
+                ui.add_space(12.0);
+                ui.label(RichText::new(local_time_text(w)).color(p().text2));
+            }
+        });
+    };
     ui.horizontal(|ui| {
-        ui.label(t::icon_text(icon::THERMO, 22.0, temp_color(te.state)));
-        ui.label(t::mono(te.current_c.map(|c| format!("{c} °C")).unwrap_or_else(|| "—".into()), 28.0));
-        ui.add_space(10.0);
-        ui.label(t::bold(
-            match te.state {
-                TempState::Critical => "Critical",
-                TempState::Warning => "Hot",
-                TempState::Normal => "Normal",
-                TempState::Unknown => "Unknown",
-            },
-            14.0,
-        ));
+        ui.vertical(|ui| {
+            row(ui, "Current temperature", te.current_c.map(f32::from), None, true);
+            row(ui, "Average today", st.today_avg, None, true);
+            row(ui, "Highest today", st.today_max.map(f32::from), None, true);
+            if let Some(m) = drive_lifetime_max(d) {
+                row(ui, "Highest over the drive's life (drive log)", Some(f32::from(m)), None, false);
+            }
+            row(ui, "Highest ever recorded", st.ever_max.map(|x| f32::from(x.0)), st.ever_max.map(|x| x.1), false);
+            row(ui, "Lowest ever recorded", st.ever_min.map(|x| f32::from(x.0)), st.ever_min.map(|x| x.1), false);
+        });
     });
-    egui::Grid::new("temp-grid").num_columns(2).spacing([24.0, 4.0]).striped(true).show(ui, |ui| {
-        let mut row = |k: &str, v: String| {
-            ui.label(RichText::new(k).color(p().text2));
-            ui.label(t::mono(v, 12.5));
-            ui.end_row();
-        };
-        row("Warning limit", format!("{} °C", te.limits.warning_c));
-        row("Critical limit", format!("{} °C", te.limits.critical_c));
+    ui.add_space(6.0);
+    let (msg, fill, border) = match te.state {
+        TempState::Normal if te.limits.warning_c == te.limits.critical_c => (format!("Temperature is normal. The drive's limit is {} °C.", te.limits.critical_c), p().note_good, p().note_good_border),
+        TempState::Normal => (format!("Temperature is normal. The drive warns at {} °C and is critical at {} °C.", te.limits.warning_c, te.limits.critical_c), p().note_good, p().note_good_border),
+        TempState::Warning => (format!("The drive is running hot: at or above its {} °C warning limit. Improve airflow or reduce the load; long periods this hot shorten its life.", te.limits.warning_c), p().note, p().note_border),
+        TempState::Critical => (format!("The drive is at or above its {} °C critical limit. Back up now and cool it down; it may throttle or shut down.", te.limits.critical_c), p().note_crit, p().note_crit_border),
+        TempState::Unknown => ("The drive does not report its temperature.".to_string(), p().note, p().note_border),
+    };
+    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(msg).color(p().text));
+        let mut extra = Vec::new();
         if let SmartSource::Nvme(h) = &d.drive.smart {
-            row("Time above warning", format!("{} min", grouped(u64::from(h.warning_temp_minutes))));
-            row("Time above critical", format!("{} min", grouped(u64::from(h.critical_temp_minutes))));
-            for (i, k) in h.temp_sensors_k.iter().enumerate().filter(|(_, k)| **k != 0) {
-                row(&format!("Sensor {}", i + 1), format!("{} °C", i32::from(*k) - 273));
+            extra.push(format!("Time above the warning limit: {} min. Above the critical limit: {} min.", grouped(u64::from(h.warning_temp_minutes)), grouped(u64::from(h.critical_temp_minutes))));
+            let sensors: Vec<String> = h.temp_sensors_k.iter().enumerate().filter(|(_, k)| **k != 0).map(|(i, k)| format!("sensor {} {} °C", i + 1, i32::from(*k) - 273)).collect();
+            if !sensors.is_empty() {
+                extra.push(format!("Other sensors: {}.", sensors.join(", ")));
             }
         }
         if let SmartSource::Ata(s) = &d.drive.smart
             && let Some(a) = s.get(194).or_else(|| s.get(190))
             && let Some(txt) = d.drive.attribute_raw_text(a)
         {
-            row("Reported by the drive", txt);
+            extra.push(format!("Reported by the drive: {txt}."));
+        }
+        for e in extra {
+            ui.label(RichText::new(e).color(p().text2));
         }
     });
-    ui.add_space(6.0);
-    ui.label(t::medium("Temperature (°C)", 12.5).color(p().text2));
-    let recs = history_records(app, d);
-    let (vals, labels) = series(&recs, |r| r.temp_c.map(f32::from));
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        for (i, name) in ["Recent", "Daily average", "Daily maximum", "Daily minimum"].iter().enumerate() {
+            if ui.selectable_label(app.temp_chart == i as u8, *name).clicked() {
+                app.temp_chart = i as u8;
+            }
+        }
+    });
+    let (vals, labels): (Vec<f32>, Vec<String>) = if app.temp_chart == 0 {
+        // The last day of samples, labelled with the time of day.
+        let offset = i64::from(dv_detect::utc_offset_seconds());
+        let since = now_s().saturating_sub(86_400);
+        let mut v: Vec<(f32, String)> = recs
+            .iter()
+            .filter(|r| r.time_s >= since)
+            .filter_map(|r| r.temp_c.map(|c| (f32::from(c), { let s = (r.time_s as i64 + offset).rem_euclid(86_400); format!("{:02}:{:02}", s / 3600, s / 60 % 60) })))
+            .collect();
+        if v.is_empty() && let Some(c) = te.current_c {
+            v.push((f32::from(c), "now".into()));
+        }
+        v.into_iter().unzip()
+    } else {
+        daily_temps(&recs).into_iter().rev().take(60).rev().map(|(l, avg, max, min)| ([avg, max, min][usize::from(app.temp_chart - 1)], l)).unzip()
+    };
     let max = vals.iter().copied().fold(f32::from(te.limits.critical_c), f32::max).max(60.0);
-    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 220.0, &vals, (max / 10.0).ceil() * 10.0, p().crit, &labels));
+    // A multiple of 20, so the four grid steps land on whole degrees.
+    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 220.0, &vals, (max / 20.0).ceil() * 20.0, p().crit, &labels));
 }
 
 fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
@@ -845,26 +986,64 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
             }
         }
         SmartSource::Nvme(h) => {
-            let rows: Vec<(&str, String)> = vec![
-                ("Critical warning", format!("0x{:02X}", h.critical_warning)),
-                ("Composite temperature", h.temperature_c().map(|x| format!("{x} °C")).unwrap_or_else(|| "—".into())),
-                ("Available spare", format!("{} %", h.available_spare)),
-                ("Available spare threshold", format!("{} %", h.available_spare_threshold)),
-                ("Percentage used", format!("{} %", h.percentage_used)),
-                ("Data units read", format!("{} ({})", grouped(h.data_units_read as u64), tb(h.bytes_read()))),
-                ("Data units written", format!("{} ({})", grouped(h.data_units_written as u64), tb(h.bytes_written()))),
-                ("Host read commands", grouped(h.host_read_commands as u64)),
-                ("Host write commands", grouped(h.host_write_commands as u64)),
-                ("Controller busy time", format!("{} min", grouped(h.controller_busy_minutes as u64))),
-                ("Power cycles", grouped(h.power_cycles as u64)),
-                ("Power on hours", grouped(h.power_on_hours as u64)),
-                ("Unsafe shutdowns", grouped(h.unsafe_shutdowns as u64)),
-                ("Media and data integrity errors", grouped(h.media_errors as u64)),
-                ("Error information log entries", grouped(h.error_log_entries as u64)),
-                ("Warning temperature time", format!("{} min", grouped(u64::from(h.warning_temp_minutes)))),
-                ("Critical temperature time", format!("{} min", grouped(u64::from(h.critical_temp_minutes)))),
+            // Fields the history file keeps can be charted: (pick, unit).
+            type Pick = fn(&dv_history::Record) -> Option<f32>;
+            type Row = (String, String, Option<(Pick, &'static str)>);
+            let temp: Pick = |r| r.temp_c.map(f32::from);
+            let hours: Pick = |r| Some(r.power_on_hours as f32);
+            let read: Pick = |r| (r.read_mb > 0).then(|| r.read_mb as f32 / 1e6);
+            let written: Pick = |r| (r.written_mb > 0).then(|| r.written_mb as f32 / 1e6);
+            let errors: Pick = |r| Some(r.problems as f32);
+            let mut rows: Vec<Row> = vec![
+                ("Critical warning".into(), format!("0x{:02X}", h.critical_warning), None),
+                ("Composite temperature".into(), h.temperature_c().map(|x| format!("{x} °C")).unwrap_or_else(|| "—".into()), Some((temp, "°C"))),
+                ("Available spare".into(), format!("{} %", h.available_spare), None),
+                ("Available spare threshold".into(), format!("{} %", h.available_spare_threshold), None),
+                ("Percentage used".into(), format!("{} %", h.percentage_used), None),
+                ("Data units read".into(), format!("{} ({})", grouped(h.data_units_read as u64), tb(h.bytes_read())), Some((read, "TB"))),
+                ("Data units written".into(), format!("{} ({})", grouped(h.data_units_written as u64), tb(h.bytes_written())), Some((written, "TB"))),
+                ("Host read commands".into(), grouped(h.host_read_commands as u64), None),
+                ("Host write commands".into(), grouped(h.host_write_commands as u64), None),
+                ("Controller busy time".into(), format!("{} min", grouped(h.controller_busy_minutes as u64)), None),
+                ("Power cycles".into(), grouped(h.power_cycles as u64), None),
+                ("Power on hours".into(), grouped(h.power_on_hours as u64), Some((hours, "h"))),
+                ("Unsafe shutdowns".into(), grouped(h.unsafe_shutdowns as u64), None),
+                ("Media and data integrity errors".into(), grouped(h.media_errors as u64), Some((errors, ""))),
+                ("Error information log entries".into(), grouped(h.error_log_entries as u64), None),
+                ("Warning temperature time".into(), format!("{} min", grouped(u64::from(h.warning_temp_minutes))), None),
+                ("Critical temperature time".into(), format!("{} min", grouped(u64::from(h.critical_temp_minutes))), None),
             ];
-            kv_table(ui, "nvme", &["NVMe health log field", "Value"], &rows);
+            for (i, k) in h.temp_sensors_k.iter().enumerate().filter(|(_, k)| **k != 0) {
+                rows.push((format!("Temperature sensor {}", i + 1), format!("{} °C ({k} K)", i32::from(*k) - 273), None));
+            }
+            egui::Grid::new("nvme").num_columns(2).striped(true).spacing([32.0, 5.0]).min_col_width(240.0).show(ui, |ui| {
+                ui.label(t::medium("NVMe health log field", 12.0).color(p().text2));
+                ui.label(t::medium("Value", 12.0).color(p().text2));
+                ui.end_row();
+                for (i, (k, v, _)) in rows.iter().enumerate() {
+                    if ui.selectable_label(app.smart_sel == Some(i as u8), k.as_str()).clicked() {
+                        app.smart_sel = Some(i as u8);
+                    }
+                    ui.label(t::mono(v, 12.5));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            match app.smart_sel.and_then(|i| rows.get(usize::from(i))) {
+                Some((k, _, Some((pick, unit)))) => {
+                    let recs = history_records(app, d);
+                    let (vals, labels) = series(&recs, *pick);
+                    let top = nice_max(vals.iter().copied().fold(0.0, f32::max));
+                    ui.label(t::medium(if unit.is_empty() { format!("{k}: history") } else { format!("{k}: history ({unit})") }, 12.5).color(p().text2));
+                    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 180.0, &vals, top, p().accent, &labels));
+                }
+                Some((k, _, None)) => {
+                    ui.label(small(format!("{k} is not kept in the history file. The history keeps temperature, power-on hours, data read and written, and media errors."), p().muted));
+                }
+                None => {
+                    ui.label(small("Select a field to see its history.", p().muted));
+                }
+            }
         }
         SmartSource::Scsi(sc) => {
             ui.label(RichText::new(format!("{sc:#?}")).font(FontId::new(12.0, FontFamily::Monospace)).color(p().text2));
@@ -875,77 +1054,340 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
     }
 }
 
-/// Two-column striped table with a header row.
-fn kv_table(ui: &mut Ui, id: &str, heads: &[&str; 2], rows: &[(&str, String)]) {
-    egui::Grid::new(id).num_columns(2).striped(true).spacing([32.0, 5.0]).min_col_width(220.0).show(ui, |ui| {
-        ui.label(t::medium(heads[0], 12.0).color(p().text2));
-        ui.label(t::medium(heads[1], 12.0).color(p().text2));
-        ui.end_row();
-        for (k, v) in rows {
-            ui.label(RichText::new(*k).color(p().text));
-            ui.label(t::mono(v, 12.5));
-            ui.end_row();
-        }
+/// A round chart top at or above `v` (1, 2 or 5 times a power of ten, times 4 grid steps).
+fn nice_max(v: f32) -> f32 {
+    if v <= 0.0 || !v.is_finite() {
+        return 4.0;
+    }
+    let step = v / 4.0;
+    let mag = 10f32.powf(step.log10().floor());
+    let unit = [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag).find(|u| *u >= step).unwrap_or(10.0 * mag);
+    unit * 4.0
+}
+
+/// Owner of a PCI vendor id, for the common storage controller makers.
+fn pci_vendor(id: u16) -> Option<&'static str> {
+    Some(match id {
+        0x144D => "Samsung",
+        0x15B7 | 0x1B96 => "Western Digital / SanDisk",
+        0x1C5C => "SK hynix",
+        0x8086 => "Intel",
+        0x1987 => "Phison",
+        0x126F => "Silicon Motion",
+        0x1E0F => "Kioxia",
+        0x1179 => "Toshiba",
+        0x1344 | 0xC0A9 => "Micron / Crucial",
+        0x1B4B => "Marvell",
+        0x1CC1 => "ADATA",
+        0x1E4B => "Maxio",
+        0x2646 => "Kingston",
+        0x1BB1 => "Seagate",
+        0x1D79 => "Transcend",
+        0x10EC => "Realtek",
+        0x1E49 => "YMTC",
+        _ => return None,
+    })
+}
+
+fn bus_text(b: dv_core::BusKind) -> &'static str {
+    use dv_core::BusKind::*;
+    match b {
+        Ata => "ATA",
+        Sata => "SATA",
+        Usb => "USB",
+        Nvme => "NVMe (PCI Express)",
+        Scsi => "SCSI",
+        Sas => "SAS",
+        Mmc => "eMMC / SD",
+        Unknown => "Unknown",
+    }
+}
+
+fn media_text(m: dv_core::MediaKind) -> &'static str {
+    use dv_core::MediaKind::*;
+    match m {
+        Hdd => "Hard disk",
+        Ssd => "Solid-state drive",
+        Nvme => "NVMe solid-state drive",
+        Unknown => "Unknown",
+    }
+}
+
+fn yes_no(b: bool) -> String {
+    if b { "Yes".into() } else { "No".into() }
+}
+
+fn supported(b: bool) -> String {
+    if b { "Supported".into() } else { "Not supported".into() }
+}
+
+/// A collapsible, open-by-default section holding a property table.
+fn info_section(ui: &mut Ui, title: &str, rows: &[(&str, String)]) {
+    egui::CollapsingHeader::new(t::medium(title, 13.0).color(p().text)).id_salt(title).default_open(true).show(ui, |ui| {
+        egui::Grid::new(title).num_columns(2).striped(true).spacing([32.0, 4.0]).min_col_width(260.0).show(ui, |ui| {
+            for (k, v) in rows {
+                ui.label(RichText::new(*k).color(p().text2));
+                ui.label(t::mono(v, 12.5));
+                ui.end_row();
+            }
+        });
     });
+    ui.add_space(4.0);
 }
 
 fn information(app: &mut App, ui: &mut Ui, d: &Detected) {
     let id = &d.drive.identity;
-    let rows: Vec<(&str, String)> = vec![
-        ("Model", id.model.clone()),
-        ("Serial number", sn(&id.serial)),
-        ("Firmware revision", id.firmware.clone()),
-        ("Capacity", format!("{} ({} bytes)", size(id.capacity_bytes), grouped(id.capacity_bytes))),
-        ("Interface", format!("{:?}", id.bus)),
-        ("Media", format!("{:?}{}", id.media, id.rpm.map(|r| format!(", {r} rpm")).unwrap_or_default())),
-        ("Transport used", d.via.to_string()),
-        ("Device path", d.path.clone()),
-        ("Disk number", d.index.to_string()),
-        ("Model family", d.drive.db.as_ref().map(|db| format!("{} (smartmontools drive database)", db.family)).unwrap_or_else(|| "—".into())),
-        ("Attribute set", d.drive.attribute_family().map(|f| f.name.to_string()).unwrap_or_else(|| "generic".into())),
-        ("Power on time", power_on_text(d.drive.power_on_hours)),
-        ("Power cycles", d.drive.power_cycles.map(grouped).unwrap_or_else(|| "—".into())),
+    let vols: Vec<dv_detect::Volume> = app.volumes.iter().filter(|v| v.disks.contains(&d.index)).cloned().collect();
+    {
+        info_section(
+            ui,
+            "Disk summary",
+            &[
+                ("Disk number", d.index.to_string()),
+                ("Interface", bus_text(id.bus).into()),
+                ("Transport used", d.via.to_string()),
+                ("Device path", d.path.clone()),
+                ("Model", id.model.clone()),
+                ("Firmware revision", id.firmware.clone()),
+                ("Serial number", sn(&id.serial)),
+                ("Capacity", format!("{} ({} bytes)", size(id.capacity_bytes), grouped(id.capacity_bytes))),
+                ("Media", format!("{}{}", media_text(id.media), id.rpm.map(|r| format!(", {r} rpm")).unwrap_or_default())),
+                ("TRIM", id.trim.map(supported).unwrap_or_else(|| "—".into())),
+                ("Model family", d.drive.db.as_ref().map(|db| format!("{} (smartmontools drive database)", db.family)).unwrap_or_else(|| "—".into())),
+                ("Attribute set", d.drive.attribute_family().map(|f| f.name.to_string()).unwrap_or_else(|| "generic".into())),
+                ("Power on time", power_on_text(d.drive.power_on_hours)),
+                ("Power cycles", d.drive.power_cycles.map(grouped).unwrap_or_else(|| "—".into())),
+            ],
+        );
+        if !vols.is_empty() {
+            let rows: Vec<(&str, String)> = vols
+                .iter()
+                .map(|v| (v.name.as_str(), format!("{}{} free of {}", if v.label.is_empty() { String::new() } else { format!("[{}] ", v.label) }, size(v.free), size(v.total))))
+                .collect();
+            info_section(ui, "Volumes on this disk", &rows);
+        }
+        if let Some(nv) = d.drive.nvme.as_deref() {
+            nvme_sections(app, ui, nv);
+        }
+        if !d.notes.is_empty() {
+            let rows: Vec<(&str, String)> = d.notes.iter().map(|n| ("Note", n.clone())).collect();
+            info_section(ui, "Notes", &rows);
+        }
+    }
+}
+
+/// Largest power of two (up to 1 MiB) that divides a partition's start offset.
+fn alignment(start: u64) -> u64 {
+    if start == 0 { 1 << 20 } else { (1u64 << start.trailing_zeros().min(20)).min(1 << 20) }
+}
+
+/// Partition and volume details, and a used / free chart, for a volume picked in the left panel.
+fn volume_page(app: &App, ui: &mut Ui, v: &dv_detect::Volume) {
+    let used = v.total.saturating_sub(v.free);
+    let with_bytes = |b: u64| format!("{} ({} bytes)", size(b), grouped(b));
+    let disks: Vec<String> = v
+        .disks
+        .iter()
+        .map(|i| match app.drives.iter().find(|d| d.index == *i) {
+            Some(d) => format!("{i}: {}", d.drive.identity.model),
+            None => i.to_string(),
+        })
+        .collect();
+    let mut rows: Vec<(&str, String)> = vec![
+        ("Volume", v.name.clone()),
+        ("Label", if v.label.is_empty() { "—".into() } else { v.label.clone() }),
+        ("Physical disk", if disks.is_empty() { "—".into() } else { disks.join(", ") }),
+        ("File system", if v.fs.is_empty() { "—".into() } else { v.fs.clone() }),
     ];
-    t::group(ui, "Device", |ui| kv_table(ui, "info", &["Property", "Value"], &rows));
-    let vols: Vec<&dv_detect::Volume> = app.volumes.iter().filter(|v| v.disks.contains(&d.index)).collect();
-    if !vols.is_empty() {
-        ui.add_space(6.0);
-        t::group(ui, "Volumes on this disk", |ui| {
-            for v in vols {
+    if let Some(s) = v.serial {
+        rows.push(("Volume serial number", format!("{:04X}-{:04X}", s >> 16, s & 0xFFFF)));
+    }
+    rows.extend([("Total space", with_bytes(v.total)), ("Free space", with_bytes(v.free)), ("Used space", with_bytes(used))]);
+    info_section(ui, "Volume", &rows);
+    let mut part: Vec<(&str, String)> = Vec::new();
+    if let Some(pt) = &v.partition {
+        if !pt.style.is_empty() {
+            part.push(("Partition style", pt.style.to_string()));
+        }
+        if let Some(n) = pt.number {
+            part.push(("Partition number", n.to_string()));
+        }
+        if let Some(s) = pt.start {
+            part.push(("Start offset", format!("{} bytes", grouped(s))));
+            let al = alignment(s);
+            part.push(("Alignment", if al >= 1 << 20 { format!("{} MB", al >> 20) } else { format!("{} KB", al >> 10) }));
+        }
+        part.push(("Length", format!("{} bytes", grouped(pt.length))));
+    }
+    if v.cluster_bytes > 0 {
+        part.extend([
+            ("Allocation unit size", format!("{} bytes", grouped(v.cluster_bytes))),
+            ("Total allocation units", grouped(v.total / v.cluster_bytes)),
+            ("Free allocation units", grouped(v.free / v.cluster_bytes)),
+            ("Used allocation units", grouped(used / v.cluster_bytes)),
+        ]);
+    }
+    if !part.is_empty() {
+        info_section(ui, "Partition", &part);
+    }
+    ui.add_space(6.0);
+    let free_frac = v.free as f32 / v.total.max(1) as f32;
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 200.0), Sense::hover());
+        pie(ui.painter(), rect.center(), 90.0, 1.0 - free_frac, p().accent, p().track);
+        ui.vertical(|ui| {
+            ui.add_space(70.0);
+            for (col, name, frac) in [(p().accent, "Used space", 1.0 - free_frac), (p().track, "Free space", free_frac)] {
                 ui.horizontal(|ui| {
-                    fixed_label(ui, 160.0, t::bold(if v.label.is_empty() { v.name.clone() } else { format!("{} [{}]", v.name, v.label) }, 12.5));
-                    ui.label(t::mono(format!("{} free of {}", size(v.free), size(v.total)), 12.5));
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, col);
+                    ui.painter().rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
+                    ui.label(RichText::new(format!("{name}  {:.2} %", frac * 100.0)).color(p().text));
                 });
             }
         });
+    });
+}
+
+/// A filled pie: `frac` of the circle in `a`, the rest in `b`, starting at twelve o'clock and running clockwise.
+fn pie(pt: &egui::Painter, c: egui::Pos2, r: f32, frac: f32, a: Color32, b: Color32) {
+    let frac = frac.clamp(0.0, 1.0);
+    let mut mesh = egui::epaint::Mesh::default();
+    let steps = 96;
+    let at = |k: usize| {
+        let ang = k as f32 / steps as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        c + egui::vec2(ang.cos(), ang.sin()) * r
+    };
+    let split = (frac * steps as f32).round() as usize;
+    for k in 0..steps {
+        let col = if k < split { a } else { b };
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(c, col);
+        mesh.colored_vertex(at(k), col);
+        mesh.colored_vertex(at(k + 1), col);
+        mesh.add_triangle(base, base + 1, base + 2);
     }
-    if !d.notes.is_empty() {
-        ui.add_space(6.0);
-        t::group(ui, "Notes", |ui| {
-            for n in &d.notes {
-                ui.label(small(n, p().text2));
+    pt.add(egui::Shape::mesh(mesh));
+    pt.circle_stroke(c, r, Stroke::new(1.0, p().border));
+}
+
+fn nvme_sections(app: &mut App, ui: &mut Ui, nv: &dv_core::NvmeIdentify) {
+    let c = &nv.controller;
+    let (maj, min, ter) = c.version_triple();
+    let vendor = |v: u16| format!("0x{v:04X}{}", pci_vendor(v).map(|n| format!(" ({n})")).unwrap_or_default());
+    let kelvin = |k: u16| if k == 0 { "Not reported".to_string() } else { format!("{k} K ({} °C)", i32::from(k) - 273) };
+    let mut rows: Vec<(&str, String)> = vec![
+        ("NVMe version", if c.version == 0 { "1.0 or 1.1 (not reported)".into() } else if ter == 0 { format!("{maj}.{min}") } else { format!("{maj}.{min}.{ter}") }),
+        ("PCI vendor ID", vendor(c.vid)),
+        ("PCI subsystem vendor ID", vendor(c.ssvid)),
+        ("IEEE OUI", format!("{:02X}-{:02X}-{:02X}", (c.ieee_oui >> 16) & 0xFF, (c.ieee_oui >> 8) & 0xFF, c.ieee_oui & 0xFF)),
+        ("Namespaces", c.number_of_namespaces.to_string()),
+        ("Total NVM capacity", if c.tnvmcap == 0 { "Not reported".into() } else { format!("{} bytes", grouped(u64::try_from(c.tnvmcap).unwrap_or(u64::MAX))) }),
+        ("Warning composite temperature", kelvin(c.wctemp_k)),
+        ("Critical composite temperature", kelvin(c.cctemp_k)),
+    ];
+    if let Some(x) = &c.details {
+        let pow2 = |n: u8| 1u64.checked_shl(u32::from(n)).unwrap_or(0);
+        rows.extend([
+            ("Controller ID", x.controller_id.to_string()),
+            ("Recommended arbitration burst", format!("{} commands", pow2(x.rab))),
+            ("Multi-path and sharing capabilities", format!("0x{:02X}", x.cmic)),
+            ("Maximum data transfer size", if x.mdts == 0 { "No limit".into() } else { format!("{} pages (2^{}), {} KiB with 4 KiB pages", pow2(x.mdts), x.mdts, pow2(x.mdts) * 4) }),
+            ("Abort command limit", (u16::from(x.acl) + 1).to_string()),
+            ("Asynchronous event request limit", (u16::from(x.aerl) + 1).to_string()),
+            ("Firmware slots", x.firmware_slots().to_string()),
+            ("Error log page entries", (u16::from(x.elpe) + 1).to_string()),
+            ("Power states", (u16::from(x.npss) + 1).to_string()),
+            ("Maximum power (state 0)", format!("{:.2} W", x.max_power_mw as f32 / 1000.0)),
+            ("Submission queue entry size", format!("{} to {} bytes", pow2(x.sqes & 0xF), pow2(x.sqes >> 4))),
+            ("Completion queue entry size", format!("{} to {} bytes", pow2(x.cqes & 0xF), pow2(x.cqes >> 4))),
+            ("Vendor-specific admin command format", if x.avscc & 1 != 0 { "Standard".into() } else { "Vendor defined".into() }),
+        ]);
+    }
+    info_section(ui, "NVMe controller", &rows);
+
+    let oacs = c.oacs;
+    let bit = |v: u32, n: u32| v & (1 << n) != 0;
+    let mut feats: Vec<(&str, String)> = vec![
+        ("Security send / receive", supported(bit(u32::from(oacs), 0))),
+        ("Format NVM", supported(bit(u32::from(oacs), 1))),
+        ("Firmware download and commit", supported(bit(u32::from(oacs), 2))),
+        ("Namespace management", supported(bit(u32::from(oacs), 3))),
+        ("Device self-test", supported(c.self_test)),
+        ("Directives", supported(bit(u32::from(oacs), 5))),
+        ("NVMe-MI send / receive", supported(bit(u32::from(oacs), 6))),
+        ("Virtualization management", supported(bit(u32::from(oacs), 7))),
+        ("Doorbell buffer config", supported(bit(u32::from(oacs), 8))),
+    ];
+    if let Some(x) = &c.details {
+        let oncs = u32::from(x.oncs);
+        feats.extend([
+            ("Compare", supported(bit(oncs, 0))),
+            ("Write uncorrectable", supported(bit(oncs, 1))),
+            ("Dataset management (TRIM)", supported(bit(oncs, 2))),
+            ("Write zeroes", supported(bit(oncs, 3))),
+            ("Save / select feature fields", supported(bit(oncs, 4))),
+            ("Reservations", supported(bit(oncs, 5))),
+            ("Timestamp", supported(bit(oncs, 6))),
+            ("Verify", supported(bit(oncs, 7))),
+            ("Fused compare and write", supported(bit(u32::from(x.fuses), 0))),
+            ("Format applies to all namespaces", yes_no(bit(u32::from(x.fna), 0))),
+            ("Secure erase applies to all namespaces", yes_no(bit(u32::from(x.fna), 1))),
+            ("Cryptographic erase", supported(bit(u32::from(x.fna), 2))),
+            ("Volatile write cache", if bit(u32::from(x.vwc), 0) { "Present".into() } else { "Not present".into() }),
+            ("Autonomous power state transitions", supported(bit(u32::from(x.apsta), 0))),
+            ("Scatter-gather lists", supported(x.sgls & 0x3 != 0)),
+            ("First firmware slot read-only", yes_no(bit(u32::from(x.frmw), 0))),
+            ("Firmware activation without reset", supported(bit(u32::from(x.frmw), 4))),
+            ("Host-controlled thermal management", supported(bit(u32::from(x.hctma), 0))),
+            ("Sanitize: cryptographic erase", supported(bit(x.sanicap, 0))),
+            ("Sanitize: block erase", supported(bit(x.sanicap, 1))),
+            ("Sanitize: overwrite", supported(bit(x.sanicap, 2))),
+        ]);
+        if bit(u32::from(x.hctma), 0) {
+            feats.push(("Thermal management range", format!("{} to {}", kelvin(x.mntmt_k), kelvin(x.mxtmt_k))));
+        }
+        if c.self_test {
+            feats.push(("Extended self-test time", if x.edstt_minutes == 0 { "Not reported".into() } else { format!("{} minutes", x.edstt_minutes) }));
+            feats.push(("Only one self-test at a time", yes_no(bit(u32::from(x.dsto), 0))));
+        }
+    }
+    info_section(ui, "NVMe features", &feats);
+    if c.self_test {
+        ui.horizontal(|ui| {
+            ui.label(small("The drive runs short and extended self-tests.", p().text2));
+            if ui.link("Open Diagnostics to start one").clicked() {
+                app.tab = Tab::Tests;
             }
         });
+        ui.add_space(4.0);
+    }
+
+    if let Some(ns) = &nv.namespace {
+        let perf = |r: u8| ["best", "better", "good", "degraded"][usize::from(r & 3)];
+        let mut rows: Vec<(&str, String)> = vec![
+            ("Total sectors", grouped(ns.size_blocks)),
+            ("Bytes per sector", ns.block_size.to_string()),
+            ("Size", size(u64::try_from(ns.size_bytes()).unwrap_or(u64::MAX))),
+            ("LBA formats supported", ns.format_count.to_string()),
+            ("LBA format in use", ns.format_index.to_string()),
+        ];
+        let names = ["Format 0", "Format 1", "Format 2", "Format 3", "Format 4", "Format 5", "Format 6", "Format 7", "Format 8", "Format 9", "Format 10", "Format 11", "Format 12", "Format 13", "Format 14", "Format 15"];
+        for (i, lf) in ns.formats.iter().take(usize::from(ns.format_count)).enumerate() {
+            let meta = if lf.metadata == 0 { String::new() } else { format!(" + {} B metadata", lf.metadata) };
+            let used = if i == usize::from(ns.format_index) { ", in use" } else { "" };
+            rows.push((names[i], format!("{} B{meta} ({} performance{used})", lf.data_size, perf(lf.relative_performance))));
+        }
+        info_section(ui, "Namespace 1", &rows);
     }
 }
 
 // ------------------------------------------------------------------------------------------------ history
 
-fn history_dir() -> std::path::PathBuf {
-    if let Some(d) = std::env::var_os("DVG_DATA") {
-        return d.into();
-    }
-    if cfg!(windows) {
-        let base = std::env::var_os("ProgramData").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\ProgramData".into());
-        return base.join("DiskVanguard");
-    }
-    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share/disk-vanguard")).unwrap_or_else(|| "/var/lib/disk-vanguard".into())
-}
-
 /// History samples of the selected drive (loaded once per selection).
 fn history_records(app: &mut App, d: &Detected) -> Vec<dv_history::Record> {
     if app.history.as_ref().map(|h| h.0) != Some(app.selected) {
-        let path = history_dir().join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
+        let path = dv_report::history_path(d);
         let recs = if path.exists() { dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY).and_then(|mut r| r.read_all()).unwrap_or_default() } else { Vec::new() };
         app.history = Some((app.selected, recs));
     }
@@ -974,13 +1416,26 @@ fn os_trim() -> Option<bool> {
     *V.get_or_init(dv_detect::os_trim_enabled)
 }
 
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// The current local date and time as "YYYY-MM-DD HH:MM:SS".
 pub fn local_now_text() -> String {
-    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let t = utc + i64::from(dv_detect::utc_offset_seconds());
+    local_time_text(now_s())
+}
+
+/// A Unix time as local "YYYY-MM-DD HH:MM:SS".
+fn local_time_text(utc_s: u64) -> String {
+    let t = utc_s as i64 + i64::from(dv_detect::utc_offset_seconds());
     let (y, m, d) = civil(t.div_euclid(86_400));
     let s = t.rem_euclid(86_400);
     format!("{y}-{m:02}-{d:02} {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// The local day number (days since 1970-01-01 in local time) of a Unix time.
+fn local_day(utc_s: u64) -> i64 {
+    (utc_s as i64 + i64::from(dv_detect::utc_offset_seconds())).div_euclid(86_400)
 }
 
 /// Days since 1970-01-01 to (year, month, day) (proleptic Gregorian, Howard Hinnant's algorithm).

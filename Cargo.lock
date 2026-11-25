@@ -827,6 +827,7 @@ version = "0.1.0"
 dependencies = [
  "dv-core",
  "dv-detect",
+ "dv-history",
 ]
 
 [[package]]

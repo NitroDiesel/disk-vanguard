@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 dv-core.workspace = true
 dv-detect.workspace = true
+dv-history.workspace = true
 
 [lints]
 workspace = true

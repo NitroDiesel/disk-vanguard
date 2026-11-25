@@ -102,6 +102,25 @@ The Overview page:
 
 ## Log
 
+- **2026-11-26, latest:** The remaining pages from the owner's reference screenshots:
+  - **Monitoring while open.** The desktop app reads the drives again every 5 minutes (`refresh_minutes` in the
+    settings file) and writes a history sample per drive, at most every 4 minutes, to the same files `dvg watch` uses.
+    The data folder, record builder and problem counter moved to `dv-report` so the CLI and the app share them.
+  - **Temperature page.** Current, today's average and highest, the drive's own lifetime maximum (ATA 194), and the
+    highest and lowest ever recorded with their times. A tinted status note, then charts of recent samples and of
+    daily average, maximum and minimum.
+  - **S.M.A.R.T. page (NVMe).** Temperature sensor rows; selecting a field charts its history when the history keeps it
+    (temperature, power-on hours, data read and written, media errors).
+  - **Information page.** Collapsible sections: disk summary, volumes, NVMe controller (version, PCI vendor IDs, OUI,
+    arbitration burst, transfer size, command and event limits, firmware slots, error-log entries, power states, queue
+    entry sizes, maximum power), NVMe features (admin, I/O, format, sanitize, thermal, firmware and self-test support,
+    with a link to Diagnostics), and namespace 1 with its LBA formats. `dv_proto::nvme::identify` now parses these
+    fields (`ControllerDetails`, `LbaFormat`), and the drive keeps its Identify data (`Drive::nvme`).
+  - **Volume page.** Clicking a volume card shows the volume (label, physical disk, file system, serial, sizes) and its
+    partition (style, number, start offset, alignment, length, allocation units), with a used / free pie chart.
+    Windows reads IOCTL_DISK_GET_PARTITION_INFO_EX and GetDiskFreeSpaceW; Linux reads the mount table, statvfs and
+    sysfs. Checked against the reference screenshot: the same serial, offsets, length and allocation-unit counts.
+  - Captures: `diskvanguard --volume N` opens a volume page.
 - **2026-11-26, later:** Memory and the remaining drive-database formats.
   - The desktop app now draws on the CPU (`apps/dv-gui/src/soft.rs`: a safe triangle rasterizer plus a winit,
     egui-winit and softbuffer window loop). eframe and OpenGL are gone. Private memory fell from 88 MB to 10.9 MB,
