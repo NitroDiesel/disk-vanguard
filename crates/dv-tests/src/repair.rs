@@ -7,7 +7,7 @@
 //! | [`Mode::Overwrite`] | every sector, with a pattern, then verifies | **destroyed** |
 //!
 //! Writing a sector the drive cannot read makes the firmware either recover it or move it to a spare (reallocation).
-//! The pending-sector count falls and the surface reads clean again. This is how HDS's "Disk repair" and "refresh" work.
+//! The pending-sector count falls and the surface reads clean again. This is how classic disk-repair and refresh tools work.
 //!
 //! Safety is owned here, not by the caller's UI:
 //! - [`run`] needs a [`Capability`] of class [`Class::Destructive`] for this exact device. Capabilities are only minted
