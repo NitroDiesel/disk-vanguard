@@ -94,7 +94,7 @@ bash ci/check.sh                 # tests, clippy -D warnings, no_std core, unsaf
 ```
 
 You need Rust 1.88 or newer. The GUI is `egui`, drawn on the CPU by a small built-in renderer and shown band by band
-through GDI on Windows (`softbuffer` elsewhere), so it loads no GPU driver: about 6 MB private memory on Windows.
+through GDI on Windows (`softbuffer` elsewhere), so it loads no GPU driver: about 6–7 MB private memory on Windows.
 
 ## Documentation
 

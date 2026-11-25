@@ -116,6 +116,9 @@ The Overview page:
   - **Memory:** frames are drawn and shown in 64-row bands through GDI on Windows (`dv_win::present`), and the font
     atlas is kept as alpha only. Private memory 10.9 → 6.2 MB, equal to CrystalDiskInfo alone; working set 20.3 MB,
     below CrystalDiskInfo's 24.3 MB. A test checks that banded drawing matches a whole frame pixel for pixel.
+  - Then: no egui built-in fonts (a test checks glyph coverage), a 2048-wide font atlas and a reused 32-row band.
+    Over five runs: private 6.1–7.0 MB (median 6.6; CrystalDiskInfo 6.2), working set 20.6–21.1 MB (CrystalDiskInfo
+    24.3). GUI binary 5.5 MB.
 
 - **2026-11-26, latest:** The remaining pages from the owner's reference screenshots:
   - **Monitoring while open.** The desktop app reads the drives again every 5 minutes (`refresh_minutes` in the

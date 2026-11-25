@@ -18,7 +18,8 @@ dv-tests.workspace = true
 dv-history.workspace = true
 dv-report.workspace = true
 dv-safety.workspace = true
-egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+# No default_fonts: the app embeds its own (see theme::font_definitions).
+egui = { version = "0.37", default-features = false }
 # Window and input. Rendering is done on the CPU (src/soft.rs), so no GPU driver is loaded.
 egui-winit = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "links", "wayland", "x11"] }
 egui_extras = { version = "0.37", default-features = false }

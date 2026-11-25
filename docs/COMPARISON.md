@@ -48,7 +48,7 @@ page shows where it already does that, and where those mature tools are still ah
 | | Disk Vanguard |
 |---|---|
 | CLI binary | ~0.65 MB |
-| GUI binary (fonts and icons embedded) | ~6.1 MB |
+| GUI binary (fonts and icons embedded) | ~5.5 MB |
 | `dvg watch` background monitor | ~4 MB working set, ~0.7 MB private |
 | History per drive | fixed 192 KiB, never grows |
 
@@ -60,22 +60,25 @@ installing. Values are averages for the whole process tree.
 
 | Program | Private memory | Working set |
 |---|---|---|
-| Disk Vanguard (monitor, S.M.A.R.T., benchmark, tests and repair in one window) | 6.2 MB | 20.3 MB |
-| CrystalDiskInfo 9.9.5 | 6.1 MB | 24.3 MB |
+| Disk Vanguard (monitor, S.M.A.R.T., benchmark, tests and repair in one window) | 6.1–7.0 MB (median 6.6 over 5 runs) | 20.6–21.1 MB |
+| CrystalDiskInfo 9.9.5 | 6.2 MB (6.2–6.3 over 3 runs) | 24.3 MB |
 | CrystalDiskMark 9.0.3 | 4.3 MB | 18.5 MB |
 | CrystalDiskInfo and CrystalDiskMark together | 10.4 MB | 42.8 MB |
 | GSmartControl 2.0.2 | 18.3 MB | 63.3 MB |
 
-Disk Vanguard does the work of the first two together in about 60 % of their combined private memory and half their
-combined working set, and in a third of GSmartControl's. Its private memory equals CrystalDiskInfo's alone.
+Disk Vanguard does the work of the first two together in about 65 % of their combined private memory and half their
+combined working set, and in about a third of GSmartControl's. Against CrystalDiskInfo alone it is level on private
+memory (its runs vary more) and about 3 MB lower on working set.
 
 How it got there:
 - The window is drawn on the CPU (`apps/dv-gui/src/soft.rs`), so no GPU driver is loaded. With OpenGL through eframe
   the app took 88 MB private memory; an empty eframe window alone measured 65–122 MB with OpenGL and 337–385 MB with
   wgpu, almost all of it the graphics driver.
-- On Windows each frame is drawn and copied to the window 64 rows at a time (`dv_win::present`), so there is no
+- On Windows each frame is drawn and copied to the window 32 rows at a time (`dv_win::present`), so there is no
   full-window back buffer (4 MB at 1280×800).
-- The font atlas, which holds coverage only, is kept at one byte per texel.
+- The font atlas, which holds coverage only, is kept at one byte per texel, and starts 2048 texels wide instead of 8192.
+- egui's built-in fonts are not loaded; a test checks the embedded Geist fonts cover every character the UI uses.
+  The GUI binary shrank from 6.1 to 5.5 MB.
 
 A frame takes 13–15 ms to draw and show at 1280×800, and nothing is drawn while the window is idle.
 

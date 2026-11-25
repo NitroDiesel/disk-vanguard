@@ -326,8 +326,15 @@ impl From<egui_winit::accesskit_winit::Event> for UserEvent {
 #[cfg(not(windows))]
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
+/// Largest texture side offered to egui. The font atlas starts this wide, so a modest value keeps it small (2048 × 32
+/// texels); it grows in height as more glyphs are used.
+const MAX_TEXTURE_SIDE: usize = 2048;
+
 struct Win {
     window: Rc<Window>,
+    /// One band of pixels, reused from frame to frame (Windows).
+    #[cfg(windows)]
+    band: Vec<u32>,
     #[cfg(not(windows))]
     surface: Surface,
     #[cfg(windows)]
@@ -393,7 +400,7 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
                 _ => return Err("not a Win32 window".into()),
             }
         };
-        let mut state = egui_winit::State::new(self.ctx.clone(), ViewportId::ROOT, event_loop, Some(window.scale_factor() as f32), window.theme(), Some(8192));
+        let mut state = egui_winit::State::new(self.ctx.clone(), ViewportId::ROOT, event_loop, Some(window.scale_factor() as f32), window.theme(), Some(MAX_TEXTURE_SIDE));
         state.init_accesskit(event_loop, &window, self.proxy.clone());
         let mut info = egui::ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, &self.ctx, &window, true);
@@ -403,6 +410,8 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             surface,
             #[cfg(windows)]
             hwnd,
+            #[cfg(windows)]
+            band: Vec::new(),
             state,
             info,
             raster: Raster::default(),
@@ -472,18 +481,19 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
 
 impl Win {
     /// Draws a frame of `w` × `h` pixels and shows it. Returns it as an image when `keep` is set (screenshots).
-    /// Windows: drawn and copied to the window 64 rows at a time, so only one band is ever held in memory.
+    /// Windows: drawn and copied to the window 32 rows at a time, so only one band is ever held in memory.
     #[cfg(windows)]
     fn present(&mut self, w: NonZeroU32, h: NonZeroU32, ppp: f32, prims: &[ClippedPrimitive], clear: Color32, keep: bool) -> Result<Option<ColorImage>, String> {
-        const BAND: usize = 64;
+        const BAND: usize = 32;
         let (w, h) = (w.get() as usize, h.get() as usize);
         let dc = dv_win::present::WindowDc::new(self.hwnd).map_err(|e| e.to_string())?;
-        let mut band = vec![0u32; w * BAND.min(h)];
+        let band = &mut self.band;
+        band.resize(w * BAND.min(h), 0);
         let mut all = keep.then(|| Vec::with_capacity(w * h));
         for y in (0..h).step_by(BAND) {
             let rows = y..(y + BAND).min(h);
             let n = rows.len();
-            self.raster.paint(&mut band, w, rows, ppp, prims, clear);
+            self.raster.paint(band, w, rows, ppp, prims, clear);
             dc.band(y as i32, w as u32, n as u32, &band[..w * n]).map_err(|e| e.to_string())?;
             if let Some(a) = all.as_mut() {
                 a.extend_from_slice(&band[..w * n]);

@@ -154,8 +154,10 @@ pub fn fam(name: &'static str) -> FontFamily {
     FontFamily::Name(name.into())
 }
 
-fn install_fonts(ctx: &egui::Context) {
-    let mut f = FontDefinitions::default();
+/// The app's fonts only: Geist, Geist Mono and Phosphor icons. egui's built-in fonts are not loaded, which keeps
+/// them out of memory; `fonts_cover_every_character_the_ui_uses` checks nothing falls back to them.
+fn font_definitions() -> FontDefinitions {
+    let mut f = FontDefinitions { font_data: Default::default(), families: Default::default() };
     let add = |f: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
         f.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
     };
@@ -175,7 +177,11 @@ fn install_fonts(ctx: &egui::Context) {
     for name in [MEDIUM, SEMIBOLD, LIGHT_W, MONO_MEDIUM] {
         f.families.insert(FontFamily::Name(name.into()), vec![name.into(), "phosphor".into(), "geist".into()]);
     }
-    ctx.set_fonts(f);
+    f
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
 }
 
 /// Installs fonts and the visuals for `dark`.
@@ -434,3 +440,25 @@ pub const BUCKET_COLORS: [Color32; 6] = [
     Color32::from_rgb(0xE0, 0x4F, 0x4F),
 ];
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fonts_cover_every_character_the_ui_uses() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(font_definitions());
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        // Printable ASCII plus every other character the pages and messages use.
+        let text: String = (0x20u8..0x7F).map(char::from).chain("—…·°−µ≤".chars()).collect();
+        let families = [FontFamily::Proportional, FontFamily::Monospace, fam(MEDIUM), fam(SEMIBOLD), fam(LIGHT_W), fam(MONO_MEDIUM)];
+        ctx.fonts_mut(|f| {
+            for family in families {
+                let id = egui::FontId::new(13.0, family.clone());
+                let missing: String = text.chars().filter(|c| !f.has_glyph(&id, *c)).collect();
+                assert!(missing.is_empty(), "{family:?} lacks {missing:?}");
+            }
+        });
+    }
+}
