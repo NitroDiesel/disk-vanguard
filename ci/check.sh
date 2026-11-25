@@ -20,7 +20,7 @@ else
 fi
 
 echo "== unsafe confinement"
-bad=$(grep -rlnE --include='*.rs' 'unsafe[[:space:]]*(\{|fn |impl |extern )' crates apps | grep -vE '^crates/(dv-win|dv-linux|dv-uefi)/' || true)
+bad=$(grep -rlnE --include='*.rs' 'unsafe[[:space:]]*(\{|fn |impl |extern )' crates apps preos/dv-uefi/src | grep -vE '^(crates/(dv-win|dv-linux|dv-uefi)|preos/dv-uefi)/' || true)
 if [ -n "$bad" ]; then
   echo "unsafe outside platform crates:"; echo "$bad"; exit 1
 fi
