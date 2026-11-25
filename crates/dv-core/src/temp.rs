@@ -92,7 +92,11 @@ pub fn limits_for(drive: &Drive) -> TempLimits {
 }
 
 pub fn evaluate(drive: &Drive) -> TempReport {
-    let limits = limits_for(drive);
+    evaluate_with(drive, limits_for(drive))
+}
+
+/// [`evaluate`] against the given limits (for example the owner's own).
+pub fn evaluate_with(drive: &Drive, limits: TempLimits) -> TempReport {
     let current_c = drive.temperature_c;
     let state = match current_c {
         None => TempState::Unknown,

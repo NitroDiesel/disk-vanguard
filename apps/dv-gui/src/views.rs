@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dv_core::{evaluate_temperature, generic_name, HealthReport, Indicator, SmartSource, Status, TempState};
+use dv_core::{generic_name, HealthReport, Indicator, SmartSource, Status, TempState};
 use dv_detect::Detected;
 use egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense, Stroke, Ui};
 
@@ -386,7 +386,7 @@ fn disk_card(ui: &mut Ui, app: &App, d: &Detected, selected: bool, i: usize) -> 
                     });
                     ui.horizontal(|ui| {
                         fixed_label(ui, 48.0, small("Temp.:", p().text2));
-                        let te = evaluate_temperature(&d.drive);
+                        let te = dv_report::evaluate_temp(d);
                         let frac = te.current_c.map(|c| f32::from(c) / f32::from(te.limits.critical_c.max(1))).unwrap_or(0.0);
                         t::value_bar(ui, 108.0, 16.0, frac, temp_color(te.state), &te.current_c.map(|c| format!("{c} °C")).unwrap_or_else(|| "?".into()));
                         let l = letters(app, d.index);
@@ -752,6 +752,43 @@ fn overview(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     }
 }
 
+/// The owner's own warning and critical limits for this drive. Saved with its adjustments, so `dvg`, alerts and the
+/// monitor use them too.
+fn temp_limit_controls(app: &mut App, ui: &mut Ui, d: &Detected) {
+    use dv_core::adjust::{TEMP_CRITICAL_C, TEMP_WARNING_C};
+    let drive_limits = dv_core::temp::limits_for(&d.drive);
+    let mut list = dv_report::adjustments_for(d);
+    let get = |k| list.iter().find(|a: &&dv_core::Adjustment| a.key == k && a.enabled && a.offset > 0).map(|a| a.offset as i64);
+    let (mut warn, mut crit) = (get(TEMP_WARNING_C).unwrap_or(i64::from(drive_limits.warning_c)), get(TEMP_CRITICAL_C).unwrap_or(i64::from(drive_limits.critical_c)));
+    let custom = get(TEMP_WARNING_C).is_some() || get(TEMP_CRITICAL_C).is_some();
+    let before = (warn, crit);
+    let mut reset = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Limits:").color(p().text2));
+        ui.label(small("warning", p().text2));
+        ui.add(egui::DragValue::new(&mut warn).range(20..=120).suffix(" °C"));
+        ui.label(small("critical", p().text2));
+        ui.add(egui::DragValue::new(&mut crit).range(20..=130).suffix(" °C"));
+        if custom {
+            ui.label(small(format!("(your own; the drive's are {} / {} °C)", drive_limits.warning_c, drive_limits.critical_c), p().muted));
+            reset = ui.small_button("Use the drive's limits").clicked();
+        } else {
+            ui.label(small("(from the drive; change them to set your own)", p().muted));
+        }
+    });
+    if reset || (warn, crit) != before {
+        list.retain(|a| a.key != TEMP_WARNING_C && a.key != TEMP_CRITICAL_C);
+        if !reset {
+            let crit = crit.max(warn);
+            list.push(dv_core::Adjustment { key: TEMP_WARNING_C, offset: warn as u64, enabled: true });
+            list.push(dv_core::Adjustment { key: TEMP_CRITICAL_C, offset: crit as u64, enabled: true });
+        }
+        if let Err(e) = dv_report::set_adjustments(d, list) {
+            app.exported = Some(format!("Could not save the limits: {e}"));
+        }
+    }
+}
+
 /// Temperature figures from the history file plus the current reading.
 struct TempStats {
     today_avg: Option<f32>,
@@ -810,7 +847,7 @@ fn daily_temps(recs: &[dv_history::Record]) -> Vec<(String, f32, f32, f32)> {
 }
 
 fn temperature(app: &mut App, ui: &mut Ui, d: &Detected) {
-    let te = evaluate_temperature(&d.drive);
+    let te = dv_report::evaluate_temp(d);
     let recs = history_records(app, d);
     let st = temp_stats(&recs, te.current_c);
     let state_of = |c: i16| {
@@ -883,6 +920,8 @@ fn temperature(app: &mut App, ui: &mut Ui, d: &Detected) {
             ui.label(RichText::new(e).color(p().text2));
         }
     });
+    ui.add_space(6.0);
+    temp_limit_controls(app, ui, d);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         for (i, name) in ["Recent", "Daily average", "Daily maximum", "Daily minimum"].iter().enumerate() {
@@ -1513,7 +1552,7 @@ fn performance_page(app: &mut App, ui: &mut Ui, d: &Detected) {
     let (r, labels): (Vec<f32>, Vec<String>) = traffic.iter().rev().take(60).rev().map(|(l, r, _)| (*r, l.clone())).unzip();
     egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 170.0, &r, nice_max(r.iter().copied().fold(0.0, f32::max)), p().good, &labels));
     if traffic.is_empty() {
-        ui.label(small("Daily traffic appears once the history holds samples on two days. NVMe drives report it directly; for SATA drives it is not recorded yet.", p().muted));
+        ui.label(small("Daily traffic appears once the history holds samples on two days. It comes from NVMe drives, and from SATA SSDs whose host read and write attributes state their unit. Hard disks do not report it.", p().muted));
     }
     ui.horizontal(|ui| {
         ui.label(small("Measure transfer rates on the Diagnostics page.", p().text2));
@@ -1527,7 +1566,7 @@ fn performance_page(app: &mut App, ui: &mut Ui, d: &Detected) {
 
 /// Past changes for the worse, newest first: (time, events), from consecutive history samples.
 fn alert_log(recs: &[dv_history::Record], d: &Detected) -> Vec<(u64, Vec<String>)> {
-    let limits = evaluate_temperature(&d.drive).limits;
+    let limits = dv_report::evaluate_temp(d).limits;
     let state = |c: Option<i16>| match c {
         Some(c) if c >= limits.critical_c => TempState::Critical,
         Some(c) if c >= limits.warning_c => TempState::Warning,

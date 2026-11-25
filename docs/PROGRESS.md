@@ -102,6 +102,13 @@ The Overview page:
 
 ## Log
 
+- **2026-11-26, after the goal was cleared:**
+  - **Your own temperature limits** per drive, set on the Temperature page. They are stored with the drive's
+    adjustments (`dv_core::adjust::TEMP_WARNING_C` / `TEMP_CRITICAL_C`) and used everywhere through
+    `dv_report::evaluate_temp`: the app, `dvg`, reports, alerts and the monitor.
+  - **SATA SSD traffic in the history.** `dv_core::rawfmt::lifetime_bytes` turns the host read and write attributes
+    into bytes when the vendor name states the unit, so the daily read / written charts now work for SATA SSDs too.
+
 - **2026-11-26, last:** Closing the remaining software gaps against the reference tools:
   - **Owner adjustments** (`dv_core::adjust`): offset a counter the owner already knows about, or leave an
     attribute out of the health score. Stored per drive in `adjustments.txt` in the data folder and applied by the

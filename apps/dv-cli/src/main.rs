@@ -14,7 +14,7 @@ mod service;
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
-use dv_core::{evaluate_temperature, generic_name, HealthReport, Indicator, SmartSource, Status, TempState};
+use dv_core::{generic_name, HealthReport, Indicator, SmartSource, Status, TempState};
 use dv_detect::{detect_all, BlockRead, Detected};
 
 fn main() -> ExitCode {
@@ -146,7 +146,7 @@ fn indicator_text(i: Indicator) -> String {
 fn info(d: &Detected) -> String {
     let id = &d.drive.identity;
     let r = health_of(d);
-    let t = evaluate_temperature(&d.drive);
+    let t = dv_report::evaluate_temp(d);
     let mut o = String::new();
     let _ = writeln!(o, "Drive {}  ({}, via {})", d.index, d.path, d.via);
     let _ = writeln!(o, "  Model      {}", id.model);
@@ -464,7 +464,7 @@ fn watch(args: &[String]) -> ExitCode {
                 continue;
             }
             let r = health_of(&d);
-            let t = evaluate_temperature(&d.drive);
+            let t = dv_report::evaluate_temp(&d);
             let cur = dv_report::history_record(&d, &r, now_s());
             let path = dir.join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
             let mut ring = match dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY) {
@@ -838,7 +838,7 @@ fn json(all: &[Detected]) -> String {
     for (i, d) in all.iter().enumerate() {
         let id = &d.drive.identity;
         let r = health_of(d);
-        let t = evaluate_temperature(&d.drive);
+        let t = dv_report::evaluate_temp(d);
         let reasons: Vec<String> = r
             .reasons
             .iter()

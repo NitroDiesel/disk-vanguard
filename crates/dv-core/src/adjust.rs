@@ -15,6 +15,19 @@ pub type Key = u16;
 /// NVMe "media and data integrity errors".
 pub const NVME_MEDIA_ERRORS: Key = 0x100;
 
+/// The owner's own temperature limits, kept with the adjustments: the offset holds the limit in °C.
+pub const TEMP_WARNING_C: Key = 0x200;
+pub const TEMP_CRITICAL_C: Key = 0x201;
+
+/// `base` with the owner's temperature limits from `adj` applied. A critical limit below the warning limit is raised
+/// to it.
+pub fn temp_limits(adj: &[Adjustment], base: crate::TempLimits) -> crate::TempLimits {
+    let get = |k: Key| adj.iter().find(|a| a.key == k && a.enabled && a.offset > 0).and_then(|a| i16::try_from(a.offset).ok());
+    let warning_c = get(TEMP_WARNING_C).unwrap_or(base.warning_c);
+    let critical_c = get(TEMP_CRITICAL_C).unwrap_or(base.critical_c).max(warning_c);
+    crate::TempLimits { warning_c, critical_c }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Adjustment {
     pub key: Key,
@@ -94,6 +107,16 @@ mod tests {
         assert!(s.get(197).is_none());
         // Inactive adjustments change nothing.
         assert_eq!(apply(&d.smart, &[Adjustment { key: 197, offset: 0, enabled: true }]), d.smart);
+    }
+
+    #[test]
+    fn owner_temperature_limits() {
+        let base = crate::TempLimits { warning_c: 70, critical_c: 80 };
+        assert_eq!(temp_limits(&[], base), base);
+        let adj = [Adjustment { key: TEMP_WARNING_C, offset: 55, enabled: true }];
+        assert_eq!(temp_limits(&adj, base), crate::TempLimits { warning_c: 55, critical_c: 80 });
+        let adj = [Adjustment { key: TEMP_WARNING_C, offset: 85, enabled: true }];
+        assert_eq!(temp_limits(&adj, base).critical_c, 85, "critical never below warning");
     }
 
     #[test]

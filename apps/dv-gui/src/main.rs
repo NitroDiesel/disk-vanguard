@@ -370,7 +370,7 @@ fn record_history(drives: &[dv_detect::Detected], alerts: &AlertConfig) {
         if alerts.enabled
             && let Some(p) = prev
         {
-            let events = dv_report::notify::changes(&p, &cur, dv_core::evaluate_temperature(&d.drive).state);
+            let events = dv_report::notify::changes(&p, &cur, dv_report::evaluate_temp(d).state);
             if !events.is_empty() {
                 for e in alerts.send(d, r.health, &events) {
                     eprintln!("alert: {e}");

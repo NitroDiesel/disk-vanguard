@@ -31,5 +31,5 @@ pub use life::{LifetimeEstimate, LifetimeInput, LifetimeParams, Sample, ThermalP
 pub use model::{BusKind, DbInfo, Drive, Identity, MediaKind, NvmeIdentify, ScsiHealth, SmartSource, device_id};
 pub use perf::{PerfInputs, PerfReport, performance};
 pub use power::{PowerOnOverride, PowerOnUnit};
-pub use temp::{TempLimits, TempReport, TempState, evaluate as evaluate_temperature};
+pub use temp::{TempLimits, TempReport, TempState, evaluate as evaluate_temperature, evaluate_with as evaluate_temperature_with};
 pub use dv_safety::DeviceId;

@@ -22,7 +22,7 @@ page shows where it already does that, and where those mature tools are still ah
 | NAS disks (Synology, QNAP, TrueNAS, Unraid, OMV) | ✅ over SSH, read-only, with history and alerts | — | — | — |
 | Explainable health score (each deduction shown) | ✅ | — Good/Caution/Bad | — | — |
 | Owner adjustments (offset a known counter, leave an attribute out of health) | ✅ ATA attributes and NVMe media errors, shared by the app, `dvg` and the monitor | — | — | — |
-| Temperature limits from the drive (WCTEMP/CCTEMP) | ✅ | ◐ | — | — |
+| Temperature limits from the drive (WCTEMP/CCTEMP), or your own per drive | ✅ | ◐ | — | — |
 | Self-tests (short / extended / abort, results log) | ✅ behind serial confirmation | — | — | ✅ |
 | Surface scan (latency map, unreadable LBAs) | ✅ read-only | — | — | — |
 | Surface repair, refresh (read-write-read), verified overwrite | ✅ CLI and desktop app, serial-gated, system disk refused. Run for real on an attached virtual disk: overwrite and refresh verified with 0 mismatches, and refresh under a live NTFS volume kept a 4 MiB file hash-identical with a clean chkdsk. Repair of truly bad sectors is tested on a simulated failing disk only | — | — | — |
@@ -32,7 +32,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Benchmark a network share | ✅ | — | ✅ | — |
 | History and lifetime estimate | ✅ ring file, trend fit | ◐ graphs | — | — |
 | Alerts | ✅ webhook (Slack/Discord/Teams/ntfy) and custom command, from the desktop app or the background monitor, with a log of past changes per disk | ✅ mail, sound, event log | — | — |
-| Daily data written / read charts | ✅ NVMe | — | — | — |
+| Daily data written / read charts | ✅ NVMe and SATA SSDs | — | — | — |
 | Boot-time background monitor | ✅ scheduled task / systemd | ✅ resident tray | — | — |
 | Reports | ✅ HTML / JSON / Markdown, serial redaction | ◐ text copy | ◐ text copy | ◐ text output |
 | Scriptable CLI with JSON | ✅ `dvg` | — | — | ◐ smartctl itself |

@@ -106,23 +106,29 @@ pub fn decode(model: &str, ssd: bool, id: u8, raw: &[u8; 7], unit: PowerOnUnit) 
             (ms > 0).then(|| format!("{} ms", grouped(ms)))
         }
         // Lifetime host writes/reads. The unit depends on the controller, and the vendor attribute name states it.
-        241 | 242 | 246 | 233 | 234 | 249 | 177 | 173 => {
-            let name = attribute_name_for(model, ssd, id);
-            let lower = name.to_ascii_lowercase();
-            let unit_bytes: u128 = if lower.contains("32mib") || lower.contains("32 mib") {
-                32 << 20
-            } else if lower.contains("gib") || lower.contains("(gb)") || lower.contains(" gb") {
-                1 << 30
-            } else if lower.contains("lba") && (lower.contains("written") || lower.contains("read")) {
-                512
-            } else {
-                return None;
-            };
-            let v = raw48(raw);
-            (v > 0).then(|| bytes(u128::from(v) * unit_bytes))
-        }
+        241 | 242 | 246 | 233 | 234 | 249 | 177 | 173 => lifetime_bytes(model, ssd, id, raw).map(bytes),
         _ => None,
     }
+}
+
+/// Bytes counted by a lifetime host write or read attribute (241, 242, 246, 233, 234, 249, 177, 173), when the vendor
+/// attribute name states its unit (LBAs, 32 MiB or GiB). `None` when the unit is unknown or the counter is zero.
+pub fn lifetime_bytes(model: &str, ssd: bool, id: u8, raw: &[u8; 7]) -> Option<u128> {
+    if !matches!(id, 241 | 242 | 246 | 233 | 234 | 249 | 177 | 173) {
+        return None;
+    }
+    let lower = attribute_name_for(model, ssd, id).to_ascii_lowercase();
+    let unit_bytes: u128 = if lower.contains("32mib") || lower.contains("32 mib") {
+        32 << 20
+    } else if lower.contains("gib") || lower.contains("(gb)") || lower.contains(" gb") {
+        1 << 30
+    } else if lower.contains("lba") && (lower.contains("written") || lower.contains("read")) {
+        512
+    } else {
+        return None;
+    };
+    let v = raw48(raw);
+    (v > 0).then(|| u128::from(v) * unit_bytes)
 }
 
 /// Decodes a raw value given in one of the smartmontools drive-database formats (`-v ID,FORMAT`). `None` for the

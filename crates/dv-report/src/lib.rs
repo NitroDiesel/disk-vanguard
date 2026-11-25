@@ -5,7 +5,7 @@ pub mod notify;
 
 use std::fmt::Write as _;
 
-use dv_core::{assess, evaluate_temperature, HealthParams, HealthReport, SmartSource, Status, TempState};
+use dv_core::{assess, HealthParams, HealthReport, SmartSource, Status, TempState};
 use dv_detect::Detected;
 
 /// Output format.
@@ -118,7 +118,7 @@ fn json(drives: &[Detected], o: &Options) -> String {
     let rs = rows(drives, o);
     for (i, r) in rs.iter().enumerate() {
         let id = &r.d.drive.identity;
-        let t = evaluate_temperature(&r.d.drive);
+        let t = evaluate_temp(r.d);
         let reasons: Vec<String> = r.health.reasons.iter().map(|x| format!("{{\"indicator\":{},\"value\":{},\"penalty\":{}}}", esc_json(&format!("{:?}", x.indicator)), x.value, x.penalty)).collect();
         let smart = match &r.d.drive.smart {
             SmartSource::Ata(sd) => {
@@ -211,7 +211,7 @@ fn html(drives: &[Detected], o: &Options) -> String {
         let id = &r.d.drive.identity;
         let (col, cls) = color_for(r.health.health);
         let h = r.health.health.unwrap_or(0);
-        let t = evaluate_temperature(&r.d.drive);
+        let t = evaluate_temp(r.d);
         let tcls = match t.state {
             TempState::Critical => "crit",
             TempState::Warning => "warn",
@@ -403,6 +403,21 @@ pub fn assess_adjusted(d: &Detected) -> HealthReport {
     assess(&drive, &HealthParams::default())
 }
 
+/// Temperature of `d` against the owner's own limits when set, otherwise the drive's.
+pub fn evaluate_temp(d: &Detected) -> dv_core::TempReport {
+    let base = dv_core::temp::limits_for(&d.drive);
+    dv_core::evaluate_temperature_with(&d.drive, dv_core::adjust::temp_limits(&adjustments_for(d), base))
+}
+
+/// Lifetime bytes (read, written) a SATA SSD reports in its vendor attributes, when the unit is known.
+fn ata_traffic(d: &Detected) -> (Option<u128>, Option<u128>) {
+    let SmartSource::Ata(s) = &d.drive.smart else { return (None, None) };
+    let id = &d.drive.identity;
+    let ssd = d.drive.is_ssd();
+    let pick = |ids: &[u8]| ids.iter().find_map(|i| s.get(*i).and_then(|a| dv_core::rawfmt::lifetime_bytes(&id.model, ssd, *i, &a.raw)));
+    (pick(&[242, 234]), pick(&[241, 246, 233, 249]))
+}
+
 /// Problem counter tracked over time: reallocated + pending + offline uncorrectable (ATA), media errors (NVMe),
 /// uncorrected errors (SCSI).
 pub fn problems(d: &dv_core::Drive) -> u32 {
@@ -417,8 +432,13 @@ pub fn problems(d: &dv_core::Drive) -> u32 {
 
 /// One history sample of a drive, taken at `time_s` (Unix seconds).
 pub fn history_record(d: &Detected, r: &HealthReport, time_s: u64) -> dv_history::Record {
+    let mb = |b: u128| u64::try_from(b / 1_000_000).unwrap_or(u64::MAX);
     let (read_mb, written_mb) = match &d.drive.smart {
-        SmartSource::Nvme(h) => (u64::try_from(h.bytes_read() / 1_000_000).unwrap_or(u64::MAX), u64::try_from(h.bytes_written() / 1_000_000).unwrap_or(u64::MAX)),
+        SmartSource::Nvme(h) => (mb(h.bytes_read()), mb(h.bytes_written())),
+        SmartSource::Ata(_) => {
+            let (r, w) = ata_traffic(d);
+            (r.map_or(0, mb), w.map_or(0, mb))
+        }
         _ => (0, 0),
     };
     dv_history::Record {
