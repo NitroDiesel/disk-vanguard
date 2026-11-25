@@ -142,11 +142,31 @@ fn sat_protocol(p: Protocol) -> u8 {
     }
 }
 
-/// SAT byte 2: CK_COND=1, T_DIR, BYT_BLOK=1, T_LENGTH=2 (length in the COUNT field, in blocks).
+/// SAT byte 2: CK_COND, T_DIR, BYT_BLOK=1, T_LENGTH=2 (length in the COUNT field, in blocks).
+///
+/// CK_COND (return the ATA registers as sense data) is set only for non-data commands, which need the result
+/// registers (SMART RETURN STATUS, CHECK POWER MODE). Data commands leave it clear, as smartctl does. With CK_COND
+/// set on a data-in command, Linux libata answers with synthesized CHECK CONDITION sense (seen as ABORTED COMMAND on
+/// kernel 6.18 under AHCI), and several USB bridges mishandle the combination too.
 fn sat_flags(cmd: &AtaCommand) -> u8 {
+    let no_data = matches!(cmd.data, DataDir::None);
+    let ck_cond = if no_data { 0x20 } else { 0 };
     let t_dir = matches!(cmd.data, DataDir::In(_)) as u8;
-    let t_length = if matches!(cmd.data, DataDir::None) { 0 } else { 2 };
-    0x20 | (t_dir << 3) | (1 << 2) | t_length
+    let t_length = if no_data { 0 } else { 2 };
+    ck_cond | (t_dir << 3) | (1 << 2) | t_length
+}
+
+#[cfg(test)]
+mod sat_flag_tests {
+    use super::*;
+
+    #[test]
+    fn ck_cond_only_for_non_data_commands() {
+        // IDENTIFY: PIO data-in, no CK_COND, T_DIR=1, BYT_BLOK=1, T_LENGTH=2.
+        assert_eq!(Cdb::sat16(&AtaCommand::identify()).bytes[2], 0x0E);
+        // SMART RETURN STATUS: non-data, CK_COND=1 so the LBA mid/high result registers come back.
+        assert_eq!(Cdb::sat16(&AtaCommand::smart_return_status()).bytes[2], 0x24);
+    }
 }
 
 pub mod inquiry;

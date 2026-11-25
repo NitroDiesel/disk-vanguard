@@ -107,8 +107,11 @@ You need Rust 1.88 or newer. The GUI uses `eframe`/`egui` with the OpenGL (`glow
 Disk Vanguard is **0.1, early**.
 
 - **Windows:** verified on real NVMe hardware.
-- **Linux:** the backend (SG_IO, NVMe ioctl, sysfs, O_DIRECT) builds and type-checks in CI, but has not yet been run
-  on Linux hardware.
+- **Linux:** verified on a real Linux kernel (Alpine 3.24, kernel 6.18) in a VM with emulated NVMe and AHCI SATA disks.
+  - The run covered detection through sysfs, NVMe admin ioctls, SAT over SG_IO with the full S.M.A.R.T. table, the O_DIRECT
+    volume benchmark, and refresh and repair through the O_EXCL writer.
+  - That run found and fixed a SAT bug: CK_COND was set on data-in commands, which libata rejects.
+  - It has not yet been run on physical Linux hardware.
 - **USB bridges, RAID, CSMI and NAS:** the bridge, CSMI, RAID-tool, SSH and compatibility paths are covered by unit tests against
   reference layouts and sample tool output. They have not yet been run against real bridges, controllers or NAS units.
 
