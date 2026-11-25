@@ -728,6 +728,9 @@ dependencies = [
 [[package]]
 name = "dv-tests"
 version = "0.1.0"
+dependencies = [
+ "dv-safety",
+]
 
 [[package]]
 name = "dv-transport"

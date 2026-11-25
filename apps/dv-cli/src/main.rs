@@ -35,6 +35,7 @@ fn main() -> ExitCode {
         "history" => return history(pick, &args),
         "report" => return report(&args),
         "selftest" => return selftest(pick, &args),
+        "repair" => return repair_cmd(pick, &args),
         "service" => return service_cmd(&args),
         "-V" | "--version" | "version" => print(&format!("dvg {}\n", env!("CARGO_PKG_VERSION"))),
         _ => {
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
                 "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | benchfs DIR [--preset P] [--profile LIST] [--mix PCT] [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]\n             | remote [USER@]HOST[:PORT] [--sudo] [--json]\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] [--remote HOST]... [--sudo] | history N
              | report [--format html|json|md] [--out FILE] [--redact]
              | selftest N status|short|extended|abort [--confirm SERIAL]
+             | repair N repair|refresh|overwrite [--pattern P --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]
              | watch ... [--webhook URL] | service install|uninstall [--interval S] [--webhook URL] | --version]\n\
                  history is kept in $DVG_DATA (default: {})",
                 data_dir().display()
@@ -693,6 +695,110 @@ fn service_cmd(args: &[String]) -> ExitCode {
 }
 
 /// Device self-test: `status` is read-only; starting or aborting needs the drive serial typed as confirmation.
+/// `dvg repair N repair|refresh|overwrite`: the write-capable surface operations (dv_tests::repair). Every mode needs
+/// the drive's serial typed in; `overwrite` also needs `--erase`. The system disk and disks with volumes that cannot
+/// be locked are refused by the platform layer.
+fn repair_cmd(pick: Option<u32>, args: &[String]) -> ExitCode {
+    use dv_tests::repair::{self, Mode, Pattern};
+    let Some(n) = need_drive(pick, "repair") else { return ExitCode::from(2) };
+    let mode = match args.get(2).map(String::as_str) {
+        Some("repair") => Mode::Repair,
+        Some("refresh") => Mode::Refresh,
+        Some("overwrite") => {
+            let p = match arg_value(args, "--pattern").unwrap_or("zero") {
+                "zero" => Pattern::Zero,
+                "alt" | "alternating" => Pattern::Alternating,
+                "random" => Pattern::Random,
+                "lba" | "sector-number" => Pattern::SectorNumber,
+                other => {
+                    eprintln!("unknown pattern {other}: zero, alt, random or lba");
+                    return ExitCode::from(2);
+                }
+            };
+            if !args.iter().any(|a| a == "--erase") {
+                eprintln!("overwrite DESTROYS ALL DATA on the drive. Add --erase to confirm you mean it.");
+                return ExitCode::from(3);
+            }
+            Mode::Overwrite(p)
+        }
+        _ => {
+            eprintln!("usage: dvg repair N repair|refresh|overwrite [--pattern zero|alt|random|lba --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]\n  repair:    rewrite only unreadable sectors (their data is already lost; nothing else is touched)\n  refresh:   read every sector, write the same data back, verify (data kept; do not power off)\n  overwrite: write a pattern over the whole range and verify (DESTROYS DATA)");
+            return ExitCode::from(2);
+        }
+    };
+    let Some(d) = detect_all().into_iter().find(|d| d.index == n) else {
+        eprintln!("no drive {n}");
+        return ExitCode::from(1);
+    };
+    let id = &d.drive.identity;
+    let what = match mode {
+        Mode::Repair => "Repair: unreadable sectors are rewritten so the drive can recover or reallocate them. Readable sectors are not touched.",
+        Mode::Refresh => "Refresh: every sector is read, written back with the same data and verified. Do not power off or unplug the drive while it runs.",
+        Mode::Overwrite(_) => "OVERWRITE: every sector in the range is replaced with a pattern. ALL DATA IN THE RANGE WILL BE DESTROYED.",
+    };
+    eprintln!("{what}\nDrive {n}: {} (S/N {}), {}", id.model, id.serial, gb(id.capacity_bytes));
+    let typed = match arg_value(args, "--confirm") {
+        Some(s) => s.to_string(),
+        None => {
+            eprint!("Type the serial number to confirm: ");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            line
+        }
+    };
+    let Some(conf) = dv_safety::Confirmation::check(d.drive.id, &id.serial, &typed) else {
+        eprintln!("serial does not match; nothing was written");
+        return ExitCode::from(3);
+    };
+    let cap = dv_safety::Capability::confirmed(conf, dv_safety::Class::Destructive);
+    let mut opt = repair::Options::new(mode);
+    if let Some(r) = arg_value(args, "--range") {
+        match r.split_once(':').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
+            Some((a, b)) if a < b => opt.range = Some(a << 20..b << 20),
+            _ => {
+                eprintln!("--range takes START_MIB:END_MIB");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let mut w = match dv_detect::open_writer(n, d.drive.id) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("cannot open drive {n} for writing: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut last = std::time::Instant::now();
+    let res = repair::run(&mut w, &cap, &opt, |done, total| {
+        if last.elapsed().as_secs() >= 2 {
+            eprintln!("{:.1} %", done as f64 * 100.0 / total.max(1) as f64);
+            last = std::time::Instant::now();
+        }
+        true
+    });
+    match res {
+        Ok(r) => {
+            println!("processed {} · sectors written {}", gb(r.bytes_done), r.sectors_written);
+            println!("repaired {} · unrepairable {} · verify mismatches {}", r.repaired.len(), r.unrepairable.len(), r.verify_mismatch.len());
+            for (label, list) in [("repaired LBAs", &r.repaired), ("unrepairable LBAs", &r.unrepairable), ("mismatch LBAs", &r.verify_mismatch)] {
+                if !list.is_empty() {
+                    let shown: Vec<String> = list.iter().take(50).map(u64::to_string).collect();
+                    println!("{label}: {}{}", shown.join(" "), if list.len() > 50 { " …" } else { "" });
+                }
+            }
+            if let Some(a) = &r.aborted {
+                eprintln!("stopped: {a}");
+                return ExitCode::from(1);
+            }
+            if r.unrepairable.is_empty() && r.verify_mismatch.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(5) }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
 fn selftest(pick: Option<u32>, args: &[String]) -> ExitCode {
     let Some(n) = need_drive(pick, "selftest") else { return ExitCode::from(2) };
     let action = args.get(2).map(String::as_str).unwrap_or("status");

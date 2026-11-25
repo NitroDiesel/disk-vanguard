@@ -26,7 +26,7 @@
 | `dv-win` | std, unsafe | Enumeration (`\\.\PhysicalDriveN` storage, adapter and size descriptors), ATA pass-through, SMART IOCTL, SCSI pass-through, NVMe protocol-specific query, USB-NVMe bridges with the shared JMicron mutex, CSMI transport for Intel RST / AMD RAID members, Intel RST NVMe pass-through, aligned unbuffered reads |
 | `dv-linux` | std, unsafe | sysfs enumeration, SG_IO, NVMe admin ioctl, O_DIRECT reads |
 | `dv-detect` | std | Probe pipeline that turns a device path into a `dv_core::Drive`; self-test control |
-| `dv-tests` | std | Surface scan (progress callback, latency buckets, bad-block list), raw read benchmarks, and the volume benchmark (`filebench`: unbuffered positioned I/O, Q×T worker threads, reads and writes to its own temp file; Standard, Peak and Real-world presets, custom profiles, mixed tests, best-of-N runs) |
+| `dv-tests` | std | Surface scan, the capability-gated repair / refresh / overwrite engine (`repair`), (progress callback, latency buckets, bad-block list), raw read benchmarks, and the volume benchmark (`filebench`: unbuffered positioned I/O, Q×T worker threads, reads and writes to its own temp file; Standard, Peak and Real-world presets, custom profiles, mixed tests, best-of-N runs) |
 | `dv-history` | std | Fixed-size ring file (48-byte records, CRC-32, sequence numbers) |
 | `dv-report` | std | HTML / JSON / Markdown reports, with serial redaction |
 | `dv-raid` | std | StorCLI / PERCCLI (JSON) and SSACLI (text) parsers; runs `show` commands only |

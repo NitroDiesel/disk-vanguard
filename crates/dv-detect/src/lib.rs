@@ -6,10 +6,12 @@
 pub mod block;
 pub mod control;
 pub mod read;
+pub mod writer;
 
 pub use block::{open_reader, BlockRead};
 pub use control::{open_control, Control, SelfTest, SelfTestStatus};
 pub use read::{read_ata, read_nvme, read_scsi, ReadError};
+pub use writer::{open_writer, SectorIo, Writer};
 use dv_core::Drive;
 
 /// One drive found on this machine.

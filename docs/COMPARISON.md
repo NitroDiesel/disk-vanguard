@@ -24,6 +24,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Temperature limits from the drive (WCTEMP/CCTEMP) | ✅ | ◐ | — | — |
 | Self-tests (short / extended / abort, results log) | ✅ behind serial confirmation | — | — | ✅ |
 | Surface scan (latency map, unreadable LBAs) | ✅ read-only | — | — | — |
+| Surface repair, refresh (read-write-read), verified overwrite | ✅ serial-gated; system disk refused; tested against a simulated failing disk, not yet run on a real one | — | — | — |
 | Raw-device read benchmark | ✅ SEQ1M / RND4K Q1T1 | — | — | — |
 | Volume benchmark, reads and writes | ✅ Standard, Peak and Real-world presets, any custom SEQ/RND QnTn profile | — | ✅ | — |
 | Mixed read/write test, best-of-N runs | ✅ R70/W30 (any ratio in the CLI), 1–9 runs | — | ✅ | — |

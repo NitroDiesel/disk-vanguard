@@ -1,9 +1,12 @@
 [package]
 name = "dv-tests"
-description = "Disk tests that need no device commands: read-only surface scan and read benchmarks over a BlockRead source."
+description = "Disk tests: read-only surface scan, read and volume benchmarks, and the capability-gated repair / refresh / overwrite engine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+dv-safety.workspace = true
 
 [lints]
 workspace = true

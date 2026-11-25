@@ -13,6 +13,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 pub mod filebench;
+pub mod repair;
 
 /// A readable block device or file.
 pub trait BlockRead {

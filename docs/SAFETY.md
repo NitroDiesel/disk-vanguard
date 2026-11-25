@@ -51,8 +51,25 @@ never reach the device.
 | Benchmark | unbuffered reads | ReadOnly |
 | Self-test start / abort | SMART EXECUTE OFFLINE IMMEDIATE, NVMe Device Self-test, SEND DIAGNOSTIC | StateChanging, needs confirmation |
 | Self-test status | SMART READ DATA / self-test log, NVMe log 06h | ReadOnly |
+| Volume benchmark | unbuffered reads and writes of its own temporary file, through the file system | file I/O, no device command |
+| Surface repair / refresh / overwrite (`dvg repair`) | raw sector writes to the block device | **Destructive**: needs the typed serial, and `--erase` for overwrite |
 
-No shipped feature sends a Destructive command.
+No pass-through feature sends a Destructive command. The only raw writes are in the surface repair engine
+(`dv_tests::repair`). It is fenced as follows:
+
+- **One capability.** It authorizes a Destructive capability for the exact device before its first write. A
+  capability for another drive, or of a lower class, writes nothing; tests prove this.
+- **The platform layer refuses risky targets:**
+  - On Windows it refuses the disk holding `%SystemDrive%`.
+  - On Windows it locks and dismounts every volume on the target disk first. A volume that cannot be locked aborts
+    the open; there is never a "continue unlocked".
+  - On Linux the block node is opened with `O_EXCL`, which the kernel refuses for a disk with any mounted partition.
+- **No kernel driver** is installed.
+- **Repair writes only sectors that are already unreadable.** Tests check that every readable sector stays
+  byte-identical.
+- **Repair stops on a dying disk:** once it fails at least `max_unrepairable` sectors and fails more than it fixes.
+- **Refresh and overwrite verify every block.** Mismatching sectors are listed.
+- **Cancelling** finishes the block in flight, so no block is left half-written by the tool.
 
 ## 5. External programs
 
