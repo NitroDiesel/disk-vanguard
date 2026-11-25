@@ -730,6 +730,7 @@ dependencies = [
 name = "dv-tests"
 version = "0.1.0"
 dependencies = [
+ "dv-linux",
  "dv-safety",
  "dv-win",
 ]

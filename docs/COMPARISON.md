@@ -68,8 +68,9 @@ All values are MB/s. Every profile agrees within about 0–13 %; a second round 
 
 Running this comparison found a real bug, now fixed. `benchfs` used to run "Q32T1" as 32 threads with one request
 each. That reported about 2.4 times what CrystalDiskMark shows for RND4K Q32T1, because it drops the submission cost
-of a single thread. On Windows, each thread now keeps Q overlapped requests in flight through an I/O completion port,
-as DiskSpd does. On Linux the Q×T-threads model remains, so its Q32T1 numbers read high in the same way.
+of a single thread. Each thread now keeps Q requests in flight, as DiskSpd does: through an I/O completion port on Windows, and with
+the kernel's native AIO on `O_DIRECT` files on Linux. The Linux engine was run on kernel 6.18 in QEMU, where every
+profile completed and Q32 reached about 2.8 times the IOPS of Q1.
 
 ## Where the others are still better
 
@@ -78,8 +79,7 @@ as DiskSpd does. On Linux the Q×T-threads model remains, so its Q32T1 numbers r
   real bridges or RST systems.
 - **CrystalDiskMark** has a long track record, and its scores are the reference people quote. Disk Vanguard covers
   its presets, custom profiles, mixed test and repeated runs. On Windows, side by side with CrystalDiskMark's own
-  engine and arguments, its results agree within about 0–13 % (above), but that was measured on one machine only. On
-  Linux, queue depth is still emulated with threads.
+  engine and arguments, its results agree within about 0–13 % (above), but that was measured on one machine only.
 - **GSmartControl**, through smartmontools, runs on more operating systems. Disk Vanguard reads the same drive
   database natively when smartmontools is installed: per-model names, families, power-on units, firmware warnings and
   the common raw-value formats. Without it, hard disks get generic names and the built-in vendor decoders. A few rare

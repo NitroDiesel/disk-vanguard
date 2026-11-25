@@ -56,7 +56,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Explainable health, temperature limits | ✅ | |
 | Vendor attribute names and raw decoding | ✅ | 29 SSD families built in. The smartmontools drive database is read natively when installed: 792 entries parse, every pattern compiles, about 6 ms per lookup |
 | Surface scan, raw benchmark | ✅ | Windows and Linux VM |
-| Volume benchmark (presets, mix, best-of-N, network shares) | ✅ | Windows: true queue depth (I/O completion port), within about 0–13 % of DiskSpd run with CrystalDiskMark's arguments. Linux: queue depth emulated with threads |
+| Volume benchmark (presets, mix, best-of-N, network shares) | ✅ | True queue depth: an I/O completion port on Windows, native AIO on Linux. On Windows, within about 0–13 % of DiskSpd run with CrystalDiskMark's arguments. Linux engine run on kernel 6.18 in QEMU |
 | Self-tests (ATA, NVMe, SCSI) | ◐ | Encoders tested; started on real hardware only with consent |
 | Surface repair, refresh, overwrite | ✅ | Windows VHD; Linux scsi_debug with a real MEDIUM ERROR; system and mounted disks refused |
 | History, lifetime estimate, alerts, service | ✅ | |
@@ -108,7 +108,8 @@ Still open on the UI:
   - On Windows, the volume benchmark now uses true queue depth: overlapped I/O through a completion port
     (`dv_win::queued`).
   - Results now agree with DiskSpd within about 0–13 % on every profile.
-  - Linux still emulates queue depth with threads; io_uring is open.
+  - Linux now has true queue depth too, through native AIO (`dv_linux::queued`). It was run on kernel 6.18 in QEMU,
+    on a vfat volume made inside the VM.
 - **2026-11-26:** Bootable Linux pre-OS image (`preos/linux`):
   - `build.sh` remasters the Alpine standard ISO, with a checksum check and an initramfs overlay holding `dvg` and
     our init.

@@ -4,8 +4,8 @@
 //! - The folder can be on a local volume, a USB disk or a NAS share (SMB/NFS), which makes it a NAS throughput test.
 //! - I/O is unbuffered: FILE_FLAG_NO_BUFFERING plus WRITE_THROUGH on Windows, O_DIRECT on Linux. The OS cache is
 //!   bypassed and the device is measured.
-//! - Queue depth Q with T threads: on Windows, T threads each keep Q overlapped requests in flight through an I/O
-//!   completion port, as CrystalDiskMark's engine does. Elsewhere, Q×T workers each keep one positioned synchronous
+//! - Queue depth Q with T threads: T threads each keep Q requests in flight, as CrystalDiskMark's engine does (an I/O
+//!   completion port on Windows, native AIO on Linux). Elsewhere, Q×T workers each keep one positioned synchronous
 //!   request in flight. For sequential profiles, each thread streams its own contiguous region.
 
 use std::fs::{File, OpenOptions};
@@ -234,7 +234,7 @@ fn open(path: &Path, write: bool, create: bool) -> io::Result<File> {
     o.open(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
     #[cfg(windows)]
     {
@@ -377,14 +377,21 @@ impl Gen {
     }
 }
 
-/// One worker: on Windows, `depth` requests in flight through a completion port; elsewhere one synchronous request.
+/// One worker: `depth` requests in flight (Windows completion port, Linux native AIO); elsewhere one synchronous
+/// request.
 #[cfg(windows)]
 fn worker(path: &Path, p: Profile, depth: usize, mut g: Gen, seed: u64, write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
     let f = dv_win::queued::QueuedFile::open(path, write)?;
     f.run(depth, p.block, |i, b| fill_random(b, seed ^ i as u64), || g.next(), stop)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn worker(path: &Path, p: Profile, depth: usize, mut g: Gen, seed: u64, write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
+    let f = dv_linux::queued::QueuedFile::open(path, write, depth)?;
+    f.run(depth, p.block, |i, b| fill_random(b, seed ^ i as u64), || g.next(), stop)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn worker(path: &Path, p: Profile, _depth: usize, mut g: Gen, seed: u64, write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
     let f = open(path, write, false)?;
     let mut buf = Aligned::new(p.block, seed);
@@ -404,8 +411,8 @@ fn worker(path: &Path, p: Profile, _depth: usize, mut g: Gen, seed: u64, write: 
 
 fn measure(path: &Path, size: u64, p: Profile, duration: Duration, mode: Mode) -> io::Result<BenchResult> {
     let write = mode != Mode::Read;
-    // Windows: T threads with Q requests each (true queue depth). Elsewhere: Q×T threads with one request each.
-    let (workers, depth) = if cfg!(windows) { (p.threads.max(1) as usize, p.queues.max(1) as usize) } else { (p.workers(), 1) };
+    // Windows and Linux: T threads with Q requests each (true queue depth). Elsewhere: Q×T threads with one each.
+    let (workers, depth) = if cfg!(any(windows, target_os = "linux")) { (p.threads.max(1) as usize, p.queues.max(1) as usize) } else { (p.workers(), 1) };
     let stop = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
     let handles: Vec<_> = (0..workers)

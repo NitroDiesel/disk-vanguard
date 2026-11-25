@@ -13,3 +13,6 @@ workspace = true
 
 [target.'cfg(windows)'.dependencies]
 dv-win.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dv-linux.workspace = true

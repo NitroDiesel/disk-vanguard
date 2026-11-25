@@ -4,6 +4,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod clock;
+pub mod queued;
 pub mod raw;
 pub mod volumes;
 
