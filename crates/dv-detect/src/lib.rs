@@ -262,7 +262,7 @@ pub struct Volume {
     pub disks: Vec<u32>,
 }
 
-/// Mounted volumes with size and free space (Windows: lettered volumes; elsewhere not yet reported).
+/// Mounted volumes with size and free space: lettered volumes on Windows, mounted block-device filesystems on Linux.
 pub fn volumes() -> Vec<Volume> {
     #[cfg(windows)]
     {
@@ -271,7 +271,22 @@ pub fn volumes() -> Vec<Volume> {
             .map(|v| Volume { name: format!("{}:", v.letter), label: v.label, total: v.total, free: v.free, disks: v.disks })
             .collect()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Drive indices follow dv_linux::enumerate() order, as in detect_all.
+        let disks: Vec<String> = dv_linux::enumerate().map(|v| v.into_iter().map(|d| d.name).collect()).unwrap_or_default();
+        dv_linux::volumes::mounted()
+            .into_iter()
+            .map(|m| Volume {
+                disks: m.disk.as_ref().and_then(|n| disks.iter().position(|d| d == n)).map(|i| vec![i as u32]).unwrap_or_default(),
+                label: m.device,
+                name: m.mount,
+                total: m.total,
+                free: m.free,
+            })
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
     }

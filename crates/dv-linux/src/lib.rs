@@ -4,6 +4,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod raw;
+pub mod volumes;
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
