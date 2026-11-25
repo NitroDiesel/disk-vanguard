@@ -27,6 +27,7 @@ pub mod handle;
 pub mod id;
 pub mod nvme;
 pub mod probe;
+pub mod csmi;
 pub mod raw;
 pub mod usbnvme;
 pub mod scsi;

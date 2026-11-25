@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         "-V" | "--version" | "version" => print(&format!("dvg {}\n", env!("CARGO_PKG_VERSION"))),
         _ => {
             eprintln!(
-                "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | benchfs DIR [--size MIB] [--seconds S] [--read-only] [--json]\n             | remote [USER@]HOST[:PORT] [--sudo] [--json]\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] [--remote HOST]... [--sudo] | history N
+                "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | benchfs DIR [--preset P] [--profile LIST] [--mix PCT] [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]\n             | remote [USER@]HOST[:PORT] [--sudo] [--json]\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] [--remote HOST]... [--sudo] | history N
              | report [--format html|json|md] [--out FILE] [--redact]
              | selftest N status|short|extended|abort [--confirm SERIAL]
              | watch ... [--webhook URL] | service install|uninstall [--interval S] [--webhook URL] | --version]\n\
@@ -197,11 +197,11 @@ fn smart(d: &Detected) -> String {
     let _ = writeln!(o, "Drive {}: {}", d.index, d.drive.identity.model);
     match &d.drive.smart {
         SmartSource::Ata(s) => {
-            let _ = writeln!(o, "  {:>3}  {:<34} {:>4} {:>4} {:>4} {:>14}  type", "id", "attribute", "cur", "wst", "thr", "raw");
+            let _ = writeln!(o, "  {:>3}  {:<34} {:>4} {:>4} {:>4} {:>14}  {:<8}  decoded", "id", "attribute", "cur", "wst", "thr", "raw", "type");
             for a in s.iter() {
                 let _ = writeln!(
                     o,
-                    "  {:>3}  {:<34} {:>4} {:>4} {:>4} {:>14}  {}{}",
+                    "  {:>3}  {:<34} {:>4} {:>4} {:>4} {:>14}  {:<8}  {}{}",
                     a.id,
                     trunc(d.drive.attribute_name(a.id), 34),
                     a.current,
@@ -209,6 +209,7 @@ fn smart(d: &Detected) -> String {
                     a.threshold.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
                     a.raw48(),
                     if a.prefailure() { "pre-fail" } else { "advisory" },
+                    d.drive.attribute_raw_text(a).unwrap_or_default(),
                     if a.failing_now() { "  FAILING" } else { "" },
                 );
             }
@@ -325,11 +326,42 @@ fn bench(pick: Option<u32>) -> ExitCode {
 
 /// Read/write benchmark on a temporary file in DIR (a volume, USB disk or NAS share), standard four profiles.
 fn benchfs(args: &[String]) -> ExitCode {
+    use dv_tests::filebench::{Preset, Profile};
+    let usage = "usage: dvg benchfs DIR [--preset standard|peak|real] [--profile \"SEQ1M Q8T1,RND4K Q32T16\"] [--mix READ_PCT]\n                     [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]";
     let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
-        eprintln!("usage: dvg benchfs DIR [--size MIB] [--seconds S] [--read-only] [--json]");
+        eprintln!("{usage}");
         return ExitCode::from(2);
     };
     let mut o = dv_tests::filebench::Options::standard(dir);
+    if let Some(p) = arg_value(args, "--preset") {
+        let Some(p) = Preset::parse(p) else {
+            eprintln!("unknown preset {p} (standard, peak, real)");
+            return ExitCode::from(2);
+        };
+        o.profiles = p.profiles();
+    }
+    if let Some(list) = arg_value(args, "--profile") {
+        let parsed: Option<Vec<Profile>> = list.split(',').map(Profile::parse).collect();
+        match parsed {
+            Some(v) if !v.is_empty() && v.len() <= 16 => o.profiles = v,
+            _ => {
+                eprintln!("invalid --profile {list}: use e.g. \"SEQ1M Q8T1,RND4K Q32T16\" (block 4K..64M, Q1..512, T1..64)");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if let Some(m) = arg_value(args, "--mix") {
+        match m.parse::<u8>() {
+            Ok(p) if (1..=99).contains(&p) => o.mix_read_pct = Some(p),
+            _ => {
+                eprintln!("--mix takes the read percentage, 1 to 99 (e.g. 70 for R70/W30)");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if let Some(n) = arg_value(args, "--runs").and_then(|v| v.parse::<u32>().ok()) {
+        o.runs = n.clamp(1, 9);
+    }
     if let Some(m) = arg_value(args, "--size").and_then(|v| v.parse::<u64>().ok()) {
         o.file_bytes = m << 20;
     }
@@ -345,6 +377,7 @@ fn benchfs(args: &[String]) -> ExitCode {
                 dv_tests::filebench::Stage::Preparing => eprintln!("preparing {} MiB test file in {dir} ...", o.file_bytes >> 20),
                 dv_tests::filebench::Stage::Reading(i) => eprintln!("read  {}", names[i]),
                 dv_tests::filebench::Stage::Writing(i) => eprintln!("write {}", names[i]),
+                dv_tests::filebench::Stage::Mixing(i) => eprintln!("mix   {}", names[i]),
             }
         }
         true
@@ -354,18 +387,30 @@ fn benchfs(args: &[String]) -> ExitCode {
             let rows: Vec<String> = r
                 .iter()
                 .map(|x| {
-                    let w = x.write.map(|w| format!("{{\"mb_s\":{:.2},\"iops\":{:.0},\"latency_us\":{:.1}}}", w.mb_s, w.iops, w.avg_latency_us)).unwrap_or_else(|| "null".into());
-                    format!("{{\"profile\":\"{}\",\"read\":{{\"mb_s\":{:.2},\"iops\":{:.0},\"latency_us\":{:.1}}},\"write\":{w}}}", x.profile.name(), x.read.mb_s, x.read.iops, x.read.avg_latency_us)
+                    let j = |b: Option<dv_tests::BenchResult>| b.map(|w| format!("{{\"mb_s\":{:.2},\"iops\":{:.0},\"latency_us\":{:.1}}}", w.mb_s, w.iops, w.avg_latency_us)).unwrap_or_else(|| "null".into());
+                    format!("{{\"profile\":\"{}\",\"read\":{},\"write\":{},\"mix\":{}}}", x.profile.name(), j(Some(x.read)), j(x.write), j(x.mix))
                 })
                 .collect();
-            println!("[{}]", rows.join(","));
+            println!("{{\"runs\":{},\"mix_read_pct\":{},\"results\":[{}]}}", o.runs, o.mix_read_pct.map(|p| p.to_string()).unwrap_or_else(|| "null".into()), rows.join(","));
             ExitCode::SUCCESS
         }
         Ok(r) => {
-            println!("{:<12} {:>12} {:>12} {:>10} {:>10}", "profile", "read MB/s", "write MB/s", "read IOPS", "write IOPS");
+            let mix_h = o.mix_read_pct.map(|p| format!("mix R{p}/W{} MB/s", 100 - p));
+            print!("{:<14} {:>12} {:>12} {:>11} {:>11}", "profile", "read MB/s", "write MB/s", "read IOPS", "write IOPS");
+            if let Some(h) = &mix_h {
+                print!(" {h:>18}");
+            }
+            println!();
             for x in &r {
                 let (wm, wi) = x.write.map(|w| (format!("{:.2}", w.mb_s), format!("{:.0}", w.iops))).unwrap_or(("—".into(), "—".into()));
-                println!("{:<12} {:>12.2} {:>12} {:>10.0} {:>10}", x.profile.name(), x.read.mb_s, wm, x.read.iops, wi);
+                print!("{:<14} {:>12.2} {:>12} {:>11.0} {:>11}", x.profile.name(), x.read.mb_s, wm, x.read.iops, wi);
+                if mix_h.is_some() {
+                    print!(" {:>18}", x.mix.map(|m| format!("{:.2}", m.mb_s)).unwrap_or_else(|| "—".into()));
+                }
+                println!();
+            }
+            if o.runs > 1 {
+                eprintln!("best of {} runs per profile", o.runs);
             }
             ExitCode::SUCCESS
         }
@@ -525,39 +570,7 @@ fn watch(args: &[String]) -> ExitCode {
     }
 }
 
-/// Reads every disk of a NAS or Linux server over SSH (remote smartmontools, read-only). Remote drives are numbered
-/// from 2000 + 100 × host position, so they never collide with local drives or RAID members (1000+).
-fn remote_drives(target: &str, sudo: bool, host_pos: u32) -> Result<Vec<Detected>, String> {
-    let r = dv_compat::remote::Remote::new(target, sudo)?;
-    let devs = r.scan()?;
-    if devs.is_empty() {
-        return Err(format!("{} reported no disks (try --sudo)", r.host()));
-    }
-    Ok(devs
-        .iter()
-        .enumerate()
-        .map(|(i, dev)| {
-            let index = 2000 + host_pos * 100 + i as u32;
-            let path = format!("ssh://{}{}", r.host(), dev.name);
-            match r.read(dev) {
-                Ok(drive) => Detected { index, path, via: "ssh", drive, notes: Vec::new() },
-                Err(e) => {
-                    let identity = dv_core::Identity {
-                        model: dev.name.clone(),
-                        serial: String::new(),
-                        firmware: String::new(),
-                        capacity_bytes: 0,
-                        bus: dv_core::BusKind::Unknown,
-                        media: dv_core::MediaKind::Unknown,
-                        rpm: None,
-                    };
-                    let drive = dv_core::Drive::new(identity, SmartSource::None);
-                    Detected { index, path, via: "ssh", drive, notes: vec![e] }
-                }
-            }
-        })
-        .collect())
-}
+use dv_detect::detect_remote as remote_drives;
 
 fn remote(args: &[String]) -> ExitCode {
     let Some(target) = args.get(1).filter(|a| !a.starts_with('-')) else {

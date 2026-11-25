@@ -187,7 +187,14 @@ impl Drive {
         crate::attr::ssd_family(&self.identity.model, self.identity.media == MediaKind::Ssd)
     }
 
+    /// Readable interpretation of an attribute's raw value for this drive (packed counters, min/max temperatures,
+    /// lifetime writes in bytes), or `None` when the plain integer is already the right reading.
+    pub fn attribute_raw_text(&self, a: &dv_proto::ata::smart_data::Attribute) -> Option<alloc::string::String> {
+        crate::rawfmt::decode(&self.identity.model, self.identity.media == MediaKind::Ssd, a.id, &a.raw, self.power_on_unit)
+    }
+
     pub fn new(identity: Identity, smart: SmartSource) -> Self {
+        let power_on_unit = power::unit_for(power::BUILTIN, &identity.model);
         let mut d = Self {
             id: identity.id(),
             identity,
@@ -197,7 +204,7 @@ impl Drive {
             power_cycles: None,
             nvme_wctemp_k: 0,
             nvme_cctemp_k: 0,
-            power_on_unit: PowerOnUnit::Hours,
+            power_on_unit,
         };
         d.refresh();
         d

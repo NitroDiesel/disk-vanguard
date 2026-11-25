@@ -23,7 +23,7 @@ evidence behind a verdict:
   the NVMe protocol-specific query, the JMicron, ASMedia and Realtek USB-to-NVMe bridges, and six legacy USB-to-ATA
   bridge families. It needs no driver and no helper service.
 - **Your NAS too.** `dvg remote nas` reads every disk in a Synology, QNAP, TrueNAS, Unraid or OpenMediaVault box over
-  SSH, read-only. `dvg watch --remote nas` gives those disks history and alerts like local ones.
+  SSH, read-only. `dvg watch --remote nas` gives those disks history and alerts like local ones, and the desktop app lists them in the fleet rail.
 - **Safe by construction.** Commands are classified as read-only, state-changing or destructive. Anything that is not
   read-only needs a capability token, and the only way to mint one is to type the drive's serial number. Surface scans
   and benchmarks are read-only.
@@ -49,11 +49,11 @@ evidence behind a verdict:
 
 | Area | What you get |
 |---|---|
-| **Detection** | SATA/PATA (ATA pass-through, SMART IOCTL), SAS/SCSI, NVMe (inbox Windows driver, Linux admin ioctl), USB SATA (SAT-12/16), USB NVMe (JMicron JMS583, ASMedia ASM236x, Realtek RTL92xx), legacy USB-ATA bridges (JMicron JM203xx, Cypress, Sunplus, I-O DATA, Logitec, Prolific), NAS and Linux servers over SSH, hardware RAID members through StorCLI/PERCCLI or SSACLI when installed, and an optional extended compatibility backend for anything else |
-| **Attributes** | Vendor attribute names for 29 SSD families (Samsung, Crucial/Micron, Intel/Solidigm, Kingston, SanDisk, WD, Seagate, SK hynix, Kioxia, …), and generic names for the rest |
+| **Detection** | SATA/PATA (ATA pass-through, SMART IOCTL), SAS/SCSI, NVMe (inbox Windows driver, Linux admin ioctl), USB SATA (SAT-12/16), USB NVMe (JMicron JMS583, ASMedia ASM236x, Realtek RTL92xx), legacy USB-ATA bridges (JMicron JM203xx, Cypress, Sunplus, I-O DATA, Logitec, Prolific), NAS and Linux servers over SSH, SATA members of Intel RST and AMD RAID volumes (CSMI), hardware RAID members through StorCLI/PERCCLI or SSACLI when installed, and an optional extended compatibility backend for anything else |
+| **Attributes** | Vendor attribute names for 29 SSD families (Samsung, Crucial/Micron, Intel/Solidigm, Kingston, SanDisk, WD, Seagate, SK hynix, Kioxia, …), and generic names for the rest. Raw values are decoded next to the raw number: Seagate packed error counters, temperature min/max, lifetime writes in bytes, and power-on time in the drive family's own unit |
 | **Health** | Explainable 0–100 score from reallocated/pending/uncorrectable sectors, CRC errors, spin retries, NVMe spare/wear/media errors/thermal throttling, SCSI failure prediction and wear |
 | **Temperature** | Per-drive warning and critical limits (the drive's own WCTEMP/CCTEMP where reported), time above the limits, sensor list |
-| **Diagnostics** | Read-only surface scan (quick 1 % or full), with a latency-bucket map and an unreadable-LBA list. Raw-device read benchmark (SEQ1M and RND4K, Q1T1). Volume benchmark with reads and writes at Q1 to Q32 (SEQ1M Q8T1 and Q1T1, RND4K Q32T1 and Q1T1), also on network shares. ATA, NVMe and SCSI self-tests (short, extended, abort) behind serial confirmation, with status and result log |
+| **Diagnostics** | Read-only surface scan (quick 1 % or full), with a latency-bucket map and an unreadable-LBA list. Raw-device read benchmark (SEQ1M and RND4K, Q1T1). Volume benchmark with reads and writes, also on network shares: Standard, Peak and Real-world presets, custom profiles, a mixed R70/W30 test and best-of-N runs. ATA, NVMe and SCSI self-tests (short, extended, abort) behind serial confirmation, with status and result log |
 | **History** | Ring file per drive with per-record CRC-32. Health and temperature timeline. Lifetime estimate from a robust trend fit |
 | **Alerts** | Health drop, status change, new problem sectors, temperature over limit. Delivered to a webhook (Slack, Discord, Teams, ntfy, any JSON endpoint) or to your own command |
 | **Service** | `dvg service install` registers a boot-time monitor: a SYSTEM scheduled task on Windows, a hardened systemd unit on Linux |
@@ -69,6 +69,7 @@ dvg smart 0                    # raw S.M.A.R.T. / NVMe health log / SCSI log val
 dvg surface 0 --quick          # read-only surface scan
 dvg bench 0                    # SEQ1M + RND4K raw read benchmark
 dvg benchfs D:\ --size 1024    # volume benchmark: reads and writes, Q1 to Q32
+dvg benchfs D:\ --preset peak --mix 70 --runs 3
 dvg remote admin@nas --sudo    # every disk in a NAS, over SSH
 dvg selftest 0 short --confirm <SERIAL>
 dvg watch --interval 300 --webhook https://ntfy.sh/my-disks
@@ -104,7 +105,7 @@ Disk Vanguard is **0.1, early**.
 - **Windows:** verified on real NVMe hardware.
 - **Linux:** the backend (SG_IO, NVMe ioctl, sysfs, O_DIRECT) builds and type-checks in CI, but has not yet been run
   on Linux hardware.
-- **USB bridges, RAID and NAS:** the bridge, RAID-tool, SSH and compatibility paths are covered by unit tests against
+- **USB bridges, RAID, CSMI and NAS:** the bridge, CSMI, RAID-tool, SSH and compatibility paths are covered by unit tests against
   reference layouts and sample tool output. They have not yet been run against real bridges, controllers or NAS units.
 
 Reports from other hardware are very welcome.
@@ -112,8 +113,7 @@ Reports from other hardware are very welcome.
 ### Coming soon
 
 - **Pre-OS edition:** a UEFI application and a bootable Linux image, for drives in machines that will not boot.
-- Intel RST/VROC and CSMI.
-- A NAS view in the desktop app.
+- NVMe drives inside Intel RST/VROC volumes.
 - Tray agent and e-mail alerts.
 
 ## License

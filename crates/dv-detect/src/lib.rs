@@ -66,7 +66,20 @@ mod platform {
     }
 
     pub fn detect_all() -> Vec<Detected> {
-        dv_win::enumerate().into_iter().map(detect_one).collect()
+        let mut v: Vec<Detected> = dv_win::enumerate().into_iter().map(detect_one).collect();
+        // SATA members of Intel RST / AMD RAID volumes, reachable only through CSMI. Drives already listed through
+        // a per-disk path (same serial) are skipped; the rest join the RAID group (indices from 1500).
+        for (k, mut c) in dv_win::csmi::enumerate().into_iter().enumerate() {
+            let path = c.location();
+            let Ok(drive) = read_ata(&mut c, None) else { continue };
+            let serial = drive.identity.serial.trim();
+            if drive.identity.model.trim().is_empty() || (!serial.is_empty() && v.iter().any(|d| d.drive.identity.serial.trim() == serial)) {
+                continue;
+            }
+            c.set_device_id(drive.id);
+            v.push(Detected { index: 1500 + k as u32, path, via: "csmi", drive, notes: vec!["RAID member, reached through the RAID driver's CSMI interface".into()] });
+        }
+        v
     }
 
     fn detect_one(info: DriveInfo) -> Detected {
@@ -212,6 +225,40 @@ mod platform {
     pub fn detect_all() -> Vec<Detected> {
         Vec::new()
     }
+}
+
+/// Reads every disk of a NAS or Linux server over SSH (remote smartmontools, read-only; see `dv_compat::remote`).
+/// Remote drives are numbered from 2000 + 100 × `host_pos`, so they never collide with local drives or RAID members
+/// (1000+). A disk that cannot be read is still listed, with the reason in `notes` and no serial.
+pub fn detect_remote(target: &str, sudo: bool, host_pos: u32) -> Result<Vec<Detected>, String> {
+    let r = dv_compat::remote::Remote::new(target, sudo)?;
+    let devs = r.scan()?;
+    if devs.is_empty() {
+        return Err(format!("{} reported no disks (try sudo)", r.host()));
+    }
+    Ok(devs
+        .iter()
+        .enumerate()
+        .map(|(i, dev)| {
+            let index = 2000 + host_pos * 100 + i as u32;
+            let path = format!("ssh://{}{}", r.host(), dev.name);
+            match r.read(dev) {
+                Ok(drive) => Detected { index, path, via: "ssh", drive, notes: Vec::new() },
+                Err(e) => {
+                    let identity = dv_core::Identity {
+                        model: dev.name.clone(),
+                        serial: String::new(),
+                        firmware: String::new(),
+                        capacity_bytes: 0,
+                        bus: dv_core::BusKind::Unknown,
+                        media: dv_core::MediaKind::Unknown,
+                        rpm: None,
+                    };
+                    Detected { index, path, via: "ssh", drive: Drive::new(identity, dv_core::SmartSource::None), notes: vec![e] }
+                }
+            }
+        })
+        .collect())
 }
 
 /// Finds every drive and reads its identity and health (read-only). Hardware RAID members reported by an

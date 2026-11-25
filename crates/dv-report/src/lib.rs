@@ -122,7 +122,7 @@ fn json(drives: &[Detected], o: &Options) -> String {
             SmartSource::Ata(sd) => {
                 let a: Vec<String> = sd
                     .iter()
-                    .map(|a| format!("{{\"id\":{},\"name\":{},\"current\":{},\"worst\":{},\"threshold\":{},\"raw\":{},\"prefailure\":{},\"failing\":{}}}", a.id, esc_json(r.d.drive.attribute_name(a.id)), a.current, a.worst, a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), a.raw48(), a.prefailure(), a.failing_now()))
+                    .map(|a| format!("{{\"id\":{},\"name\":{},\"current\":{},\"worst\":{},\"threshold\":{},\"raw\":{},\"decoded\":{},\"prefailure\":{},\"failing\":{}}}", a.id, esc_json(r.d.drive.attribute_name(a.id)), a.current, a.worst, a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), a.raw48(), r.d.drive.attribute_raw_text(a).map(|t| esc_json(&t)).unwrap_or_else(|| "null".into()), a.prefailure(), a.failing_now()))
                     .collect();
                 format!("{{\"type\":\"ata\",\"attributes\":[{}]}}", a.join(","))
             }
@@ -190,14 +190,14 @@ fn markdown(drives: &[Detected], o: &Options) -> String {
     s
 }
 
-const CSS: &str = "*{box-sizing:border-box}body{margin:0;background:#07080b;color:#e6eaf1;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif;padding:40px 24px}main{max-width:1080px;margin:0 auto}h1{font-weight:600;font-size:28px;margin:0 0 4px}.sub{color:#6b7688;margin:0 0 28px}.card{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:18px;padding:6px;margin-bottom:18px}.core{background:#0e1117;border-radius:14px;padding:22px}.top{display:flex;gap:22px;align-items:center}.ring{width:96px;height:96px;border-radius:50%;display:grid;place-items:center;font:600 26px ui-monospace,Consolas,monospace}.model{font-size:19px;font-weight:600}.meta{color:#a4aebe;font:12.5px ui-monospace,Consolas,monospace}.pill{display:inline-block;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:600;margin-right:6px}.eyebrow{text-transform:uppercase;letter-spacing:.18em;font-size:10.5px;color:#6b7688;margin:18px 0 8px}table{width:100%;border-collapse:collapse;font:12.5px ui-monospace,Consolas,monospace}td,th{padding:6px 8px;text-align:left;border-bottom:1px solid rgba(255,255,255,.05)}th{color:#6b7688;font-weight:500;font-family:ui-sans-serif,system-ui,sans-serif;text-transform:uppercase;letter-spacing:.08em;font-size:10.5px}.ok{color:#34d399}.warn{color:#f5b041}.crit{color:#fb607a}footer{color:#6b7688;font-size:12px;margin-top:28px}";
+const CSS: &str = "*{box-sizing:border-box}body{margin:0;background:#0b0c0e;color:#e8eaed;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif;padding:40px 24px}main{max-width:1080px;margin:0 auto}h1{font-weight:600;font-size:28px;margin:0 0 4px}.sub{color:#6d747e;margin:0 0 28px}.card{background:#121418;border:1px solid #23272d;border-radius:8px;margin-bottom:14px}.core{padding:20px}.muted{color:#6d747e}.top{display:flex;gap:22px;align-items:center}.ring{width:96px;height:96px;border-radius:50%;display:grid;place-items:center;font:600 26px ui-monospace,Consolas,monospace}.model{font-size:19px;font-weight:600}.meta{color:#a4aab3;font:12.5px ui-monospace,Consolas,monospace}.pill{display:inline-block;border-radius:4px;padding:2px 10px;font-size:11px;font-weight:600;margin-right:6px}.eyebrow{font-size:12px;font-weight:500;color:#a4aab3;margin:18px 0 8px}table{width:100%;border-collapse:collapse;font:12.5px ui-monospace,Consolas,monospace}td,th{padding:6px 8px;text-align:left;border-bottom:1px solid #23272d}th{color:#6d747e;font-weight:500;font-family:ui-sans-serif,system-ui,sans-serif;text-transform:uppercase;letter-spacing:.08em;font-size:10.5px}.ok{color:#3ec28f}.warn{color:#e2a53b}.crit{color:#e85a6e}footer{color:#6d747e;font-size:12px;margin-top:28px}";
 
 fn color_for(h: Option<u8>) -> (&'static str, &'static str) {
     match h {
-        Some(h) if h >= 75 => ("#34d399", "ok"),
-        Some(h) if h >= 40 => ("#f5b041", "warn"),
-        Some(_) => ("#fb607a", "crit"),
-        None => ("#6b7688", ""),
+        Some(h) if h >= 75 => ("#3ec28f", "ok"),
+        Some(h) if h >= 40 => ("#e2a53b", "warn"),
+        Some(_) => ("#e85a6e", "crit"),
+        None => ("#6d747e", ""),
     }
 }
 
@@ -217,7 +217,7 @@ fn html(drives: &[Detected], o: &Options) -> String {
         };
         let _ = write!(
             s,
-            "<section class=\"card\"><div class=\"core\"><div class=\"top\"><div class=\"ring\" style=\"background:conic-gradient({col} {h}%, #1a1f2a 0);\"><div style=\"width:78px;height:78px;border-radius:50%;background:#0e1117;display:grid;place-items:center\">{}</div></div><div><div class=\"model\">{}</div><div class=\"meta\">S/N {} · FW {} · {} · {:?} · {:?}</div><div style=\"margin-top:8px\"><span class=\"pill {cls}\" style=\"border:1px solid {col}55;background:{col}18\">{}</span><span class=\"pill {tcls}\" style=\"border:1px solid #ffffff22\">{}</span><span class=\"pill\" style=\"border:1px solid #ffffff22;color:#a4aebe\">{}</span></div></div></div>",
+            "<section class=\"card\"><div class=\"core\"><div class=\"top\"><div class=\"ring\" style=\"background:conic-gradient({col} {h}%, #22262c 0);\"><div style=\"width:78px;height:78px;border-radius:50%;background:#121418;display:grid;place-items:center\">{}</div></div><div><div class=\"model\">{}</div><div class=\"meta\">S/N {} · FW {} · {} · {:?} · {:?}</div><div style=\"margin-top:8px\"><span class=\"pill {cls}\" style=\"border:1px solid {col}55;background:{col}18\">{}</span><span class=\"pill {tcls}\" style=\"border:1px solid #ffffff22\">{}</span><span class=\"pill\" style=\"border:1px solid #ffffff22;color:#a4aebe\">{}</span></div></div></div>",
             r.health.health.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
             esc_html(&id.model),
             esc_html(&r.serial),
@@ -251,7 +251,10 @@ fn html(drives: &[Detected], o: &Options) -> String {
                         a.current,
                         a.worst,
                         a.threshold.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                        a.raw48(),
+                        match r.d.drive.attribute_raw_text(a) {
+                            Some(t) => format!("{} <span class=\"muted\">({})</span>", a.raw48(), esc_html(&t)),
+                            None => a.raw48().to_string(),
+                        },
                         if a.failing_now() { "crit" } else { "ok" },
                         if a.failing_now() { "FAILING" } else { "ok" }
                     );

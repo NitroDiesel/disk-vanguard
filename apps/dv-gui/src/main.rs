@@ -64,7 +64,7 @@ pub struct FsBench {
 #[derive(Debug)]
 pub struct App {
     drives: Vec<Detected>,
-    loading: Option<Receiver<Vec<Detected>>>,
+    loading: Option<Receiver<(Vec<Detected>, Vec<String>)>>,
     last_scan: Option<Instant>,
     selected: usize,
     tab: Tab,
@@ -87,6 +87,61 @@ pub struct App {
     pub fs_dir: String,
     pub fs_write: bool,
     pub fs_large: bool,
+    pub fs_preset: dv_tests::filebench::Preset,
+    /// Run a mixed R70/W30 test after reads and writes.
+    pub fs_mix: bool,
+    /// Best of N runs per profile.
+    pub fs_runs: u32,
+    /// NAS / Linux hosts read over SSH on every rescan (saved in the user's config folder).
+    pub remotes: Vec<RemoteHost>,
+    /// Per-host problems from the last rescan ("host: reason").
+    pub remote_errors: Vec<String>,
+    /// "Add NAS host" input.
+    pub new_host: String,
+    pub new_sudo: bool,
+}
+
+/// A NAS or Linux server reached with the user's SSH configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHost {
+    pub target: String,
+    pub sudo: bool,
+}
+
+/// `%APPDATA%\DiskVanguard\nas-hosts.txt`, or `$XDG_CONFIG_HOME/disk-vanguard/nas-hosts.txt` (`~/.config/...`).
+fn remotes_file() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("DiskVanguard").join("nas-hosts.txt"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|c| c.join("disk-vanguard").join("nas-hosts.txt"))
+    }
+}
+
+/// One host per line: `target` or `target sudo`. Lines that are not valid targets are ignored.
+pub fn load_remotes() -> Vec<RemoteHost> {
+    let Some(text) = remotes_file().and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let target = it.next()?.to_string();
+            let sudo = it.next() == Some("sudo");
+            dv_compat::remote::Remote::new(&target, sudo).ok().map(|_| RemoteHost { target, sudo })
+        })
+        .take(32)
+        .collect()
+}
+
+pub fn save_remotes(r: &[RemoteHost]) -> Result<(), String> {
+    let p = remotes_file().ok_or("no config folder")?;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let text: String = r.iter().map(|h| if h.sudo { format!("{} sudo\n", h.target) } else { format!("{}\n", h.target) }).collect();
+    std::fs::write(&p, text).map_err(|e| e.to_string())
 }
 
 impl App {
@@ -111,19 +166,36 @@ impl App {
             fs_dir: views::TEMP_TOKEN.into(),
             fs_write: true,
             fs_large: false,
+            fs_preset: dv_tests::filebench::Preset::Standard,
+            fs_mix: false,
+            fs_runs: 1,
+            remotes: load_remotes(),
+            remote_errors: Vec::new(),
+            new_host: String::new(),
+            new_sudo: false,
         };
         app.refresh(&cc.egui_ctx);
         app
     }
 
+    /// Detects local drives and RAID members, then reads every configured NAS host, on a worker thread.
     fn refresh(&mut self, ctx: &egui::Context) {
         if self.loading.is_some() {
             return;
         }
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        let remotes = self.remotes.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(dv_detect::detect_all());
+            let mut drives = dv_detect::detect_all();
+            let mut errors = Vec::new();
+            for (i, h) in remotes.iter().enumerate() {
+                match dv_detect::detect_remote(&h.target, h.sudo, i as u32) {
+                    Ok(v) => drives.extend(v),
+                    Err(e) => errors.push(format!("{}: {e}", h.target)),
+                }
+            }
+            let _ = tx.send((drives, errors));
             ctx.request_repaint();
         });
         self.loading = Some(rx);
@@ -131,7 +203,8 @@ impl App {
 
     fn poll_loading(&mut self) {
         if let Some(rx) = &self.loading
-            && let Ok(d) = rx.try_recv() {
+            && let Ok((d, errors)) = rx.try_recv() {
+                self.remote_errors = errors;
                 self.drives = d;
                 self.loading = None;
                 self.last_scan = Some(Instant::now());

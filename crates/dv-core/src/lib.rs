@@ -18,6 +18,7 @@ pub mod life;
 pub mod model;
 pub mod perf;
 pub mod power;
+pub mod rawfmt;
 pub mod temp;
 
 mod fmath;

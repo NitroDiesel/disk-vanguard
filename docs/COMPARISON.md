@@ -17,13 +17,15 @@ page shows where it already does that, and where those mature tools are still ah
 | USB NVMe bridges | ✅ JMicron, ASMedia, Realtek | ✅ | — | ✅ via smartctl |
 | Legacy USB-ATA bridges (JMicron 203xx, Cypress, Sunplus, I-O DATA, Logitec, Prolific) | ◐ implemented to reference layouts, not yet run on real bridges | ✅ | — | ◐ some, via smartctl |
 | Hardware RAID members | ◐ via StorCLI/PERCCLI/SSACLI if installed | ◐ MegaRAID, CSMI, Intel RST | — | ◐ via smartctl device types |
+| SATA members behind Intel RST / AMD RAID (CSMI) | ◐ native, built to the CSMI layout, not yet run on an RST system | ✅ | — | — |
 | NAS disks (Synology, QNAP, TrueNAS, Unraid, OMV) | ✅ over SSH, read-only, with history and alerts | — | — | — |
 | Explainable health score (each deduction shown) | ✅ | — Good/Caution/Bad | — | — |
 | Temperature limits from the drive (WCTEMP/CCTEMP) | ✅ | ◐ | — | — |
 | Self-tests (short / extended / abort, results log) | ✅ behind serial confirmation | — | — | ✅ |
 | Surface scan (latency map, unreadable LBAs) | ✅ read-only | — | — | — |
 | Raw-device read benchmark | ✅ SEQ1M / RND4K Q1T1 | — | — | — |
-| Volume benchmark, reads and writes, Q1–Q32 | ✅ SEQ1M Q8T1/Q1T1, RND4K Q32T1/Q1T1 | — | ✅ more profiles and presets | — |
+| Volume benchmark, reads and writes | ✅ Standard, Peak and Real-world presets, any custom SEQ/RND QnTn profile | — | ✅ | — |
+| Mixed read/write test, best-of-N runs | ✅ R70/W30 (any ratio in the CLI), 1–9 runs | — | ✅ | — |
 | Benchmark a network share | ✅ | — | ✅ | — |
 | History and lifetime estimate | ✅ ring file, trend fit | ◐ graphs | — | — |
 | Alerts | ✅ webhook (Slack/Discord/Teams/ntfy) and custom command | ✅ mail, sound, event log | — | — |
@@ -33,6 +35,8 @@ page shows where it already does that, and where those mature tools are still ah
 | Default-deny command safety gate | ✅ | — | — | — |
 | Memory-safe implementation | ✅ Rust, `unsafe` only in FFI crates | — C++ | — C++ | — C++ |
 | Vendor attribute names | ◐ 29 SSD vendor families; generic names for HDDs | ✅ | — | ✅ smartmontools drivedb, per model |
+| Raw-value decoding (packed Seagate counters, temperature min/max, lifetime writes in bytes, power-on units) | ✅ shown next to the raw value | ◐ | — | ✅ drivedb |
+| NAS disks in the desktop app | ✅ add hosts in the fleet rail | — | — | — |
 | Pre-OS (bootable) edition | coming soon | — | — | — |
 
 ## Footprint (measured on Windows 11, two NVMe drives)
@@ -58,10 +62,12 @@ Samsung 970 EVO Plus, `dvg benchfs`, 256 MiB test file, 5 s per profile:
 ## Where the others are still better
 
 - **CrystalDiskInfo** has years of field testing across thousands of drive and bridge combinations. Disk Vanguard
-  implements the same legacy bridge protocols, but they have only been checked against reference layouts, not real
-  bridges. CrystalDiskInfo also supports Intel RST and CSMI natively.
-- **CrystalDiskMark** offers more profiles, a mixed read/write test, real-world presets and adjustable queue and
-  thread counts. Disk Vanguard runs its four standard profiles.
-- **GSmartControl**, through smartmontools, runs on more operating systems and interprets attributes per drive model
-  from the drivedb, including hard disks. Disk Vanguard can use smartmontools as its optional extended compatibility
-  backend.
+  implements the same legacy bridge and CSMI protocols, but they have only been checked against reference layouts, not
+  real bridges or RST systems. CrystalDiskInfo also reads NVMe drives inside Intel RST/VROC volumes, which Disk
+  Vanguard does not yet do.
+- **CrystalDiskMark** has a long track record, and its scores are the reference people quote. Disk Vanguard now
+  covers its presets, custom profiles, mixed test and repeated runs, but its numbers have been compared on one machine
+  only.
+- **GSmartControl**, through smartmontools, runs on more operating systems, and its drivedb names and decodes
+  attributes for thousands of individual hard-disk models. Disk Vanguard decodes the common vendor formats; for the
+  long tail it can use smartmontools as its optional extended compatibility backend.

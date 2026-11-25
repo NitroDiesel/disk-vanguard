@@ -31,6 +31,14 @@ pub struct PowerOnOverride<'a> {
     pub unit: PowerOnUnit,
 }
 
+/// Built-in rules for drive families whose attribute 9 is not in hours (publicly documented vendor behaviour).
+pub const BUILTIN: &[PowerOnOverride<'static>] = &[
+    PowerOnOverride { model_contains: "MAXTOR", unit: PowerOnUnit::Minutes },
+    PowerOnOverride { model_contains: "FUJITSU MH", unit: PowerOnUnit::Seconds },
+    PowerOnOverride { model_contains: "SAMSUNG SV", unit: PowerOnUnit::HalfMinutes },
+    PowerOnOverride { model_contains: "SAMSUNG SP", unit: PowerOnUnit::HalfMinutes },
+];
+
 /// First matching override for `model`, or [`PowerOnUnit::Hours`].
 pub fn unit_for(overrides: &[PowerOnOverride<'_>], model: &str) -> PowerOnUnit {
     overrides.iter().find(|o| contains_ignore_case(model, o.model_contains)).map_or(PowerOnUnit::Hours, |o| o.unit)

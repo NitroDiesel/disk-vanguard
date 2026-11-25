@@ -47,6 +47,28 @@ impl Profile {
     fn workers(&self) -> usize {
         (self.queues.max(1) * self.threads.max(1)) as usize
     }
+
+    /// Parses `SEQ1M Q8T1`, `seq1m:q8t1`, `RND4K-Q32T16` or `SEQ128K Q32T1`. Block 4 KiB to 64 MiB (a multiple of
+    /// 4 KiB), queues 1 to 512, threads 1 to 64.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s: String = s.chars().filter(|c| !matches!(c, ' ' | ':' | '-' | '_')).collect::<String>().to_ascii_uppercase();
+        let (pattern, rest) = match s.strip_prefix("SEQ") {
+            Some(r) => (Pattern::Sequential, r),
+            None => (Pattern::Random, s.strip_prefix("RND")?),
+        };
+        let q = rest.find('Q')?;
+        let (size, qt) = rest.split_at(q);
+        let (num, mult) = match size.chars().last()? {
+            'K' => (&size[..size.len() - 1], 1usize << 10),
+            'M' => (&size[..size.len() - 1], 1 << 20),
+            _ => return None,
+        };
+        let block = num.parse::<usize>().ok()?.checked_mul(mult)?;
+        let (q, t) = qt[1..].split_once('T')?;
+        let (queues, threads) = (q.parse::<u32>().ok()?, t.parse::<u32>().ok()?);
+        let ok = (4096..=64 << 20).contains(&block) && block % 4096 == 0 && (1..=512).contains(&queues) && (1..=64).contains(&threads);
+        ok.then_some(Self { pattern, block, queues, threads })
+    }
 }
 
 /// The standard four profiles: SEQ1M Q8T1, SEQ1M Q1T1, RND4K Q32T1, RND4K Q1T1.
@@ -56,6 +78,51 @@ pub const STANDARD: [Profile; 4] = [
     Profile::new(Pattern::Random, 4096, 32, 1),
     Profile::new(Pattern::Random, 4096, 1, 1),
 ];
+
+/// Peak performance: deep queues and many threads, to find the device's ceiling (NVMe needs T > 1 to saturate).
+pub const PEAK: [Profile; 4] = [
+    Profile::new(Pattern::Sequential, 1 << 20, 8, 1),
+    Profile::new(Pattern::Sequential, 128 << 10, 32, 1),
+    Profile::new(Pattern::Random, 4096, 32, 16),
+    Profile::new(Pattern::Random, 4096, 1, 1),
+];
+
+/// Real-world desktop load: one request at a time, as most applications issue I/O.
+pub const REAL_WORLD: [Profile; 2] = [Profile::new(Pattern::Sequential, 1 << 20, 1, 1), Profile::new(Pattern::Random, 4096, 1, 1)];
+
+/// Named profile sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Standard,
+    Peak,
+    RealWorld,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 3] = [Preset::Standard, Preset::Peak, Preset::RealWorld];
+    pub fn profiles(self) -> Vec<Profile> {
+        match self {
+            Preset::Standard => STANDARD.to_vec(),
+            Preset::Peak => PEAK.to_vec(),
+            Preset::RealWorld => REAL_WORLD.to_vec(),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Standard => "Standard",
+            Preset::Peak => "Peak",
+            Preset::RealWorld => "Real world",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "standard" | "default" => Some(Preset::Standard),
+            "peak" => Some(Preset::Peak),
+            "real" | "realworld" | "real-world" => Some(Preset::RealWorld),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -68,11 +135,15 @@ pub struct Options {
     /// Also run write tests (they write only to the test file).
     pub write: bool,
     pub profiles: Vec<Profile>,
+    /// Mixed test: percentage of reads (1..=99) in a combined read/write load, e.g. 70 for R70/W30. Needs `write`.
+    pub mix_read_pct: Option<u8>,
+    /// Measure each profile this many times and keep the best run (1..=9).
+    pub runs: u32,
 }
 
 impl Options {
     pub fn standard(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), file_bytes: 1 << 30, duration: Duration::from_secs(5), write: true, profiles: STANDARD.to_vec() }
+        Self { dir: dir.into(), file_bytes: 1 << 30, duration: Duration::from_secs(5), write: true, profiles: STANDARD.to_vec(), mix_read_pct: None, runs: 1 }
     }
 }
 
@@ -82,14 +153,25 @@ pub struct ProfileResult {
     pub profile: Profile,
     pub read: BenchResult,
     pub write: Option<BenchResult>,
+    /// Combined read/write throughput when a mixed test was requested.
+    pub mix: Option<BenchResult>,
 }
 
-/// Stage reported to the progress callback.
+/// Stage reported to the progress callback, with the profile index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Preparing,
     Reading(usize),
     Writing(usize),
+    Mixing(usize),
+}
+
+/// What the workers do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Read,
+    Write,
+    Mix(u8),
 }
 
 /// Deletes the test file however the benchmark ends.
@@ -195,26 +277,47 @@ pub fn run(o: &Options, mut progress: impl FnMut(Stage) -> bool) -> io::Result<V
         }
         f.sync_all()?;
     }
+    let runs = o.runs.clamp(1, 9);
+    let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "cancelled");
+    // Best of `runs`, as benchmark tools conventionally report.
+    let best = |p: Profile, mode: Mode| -> io::Result<BenchResult> {
+        let mut b: Option<BenchResult> = None;
+        for _ in 0..runs {
+            let r = measure(&path, size, p, o.duration, mode)?;
+            if b.as_ref().is_none_or(|x| r.mb_s > x.mb_s) {
+                b = Some(r);
+            }
+        }
+        Ok(b.expect("runs >= 1"))
+    };
     let mut out: Vec<ProfileResult> = Vec::new();
     for (i, p) in o.profiles.iter().enumerate() {
         if !progress(Stage::Reading(i)) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            return Err(cancelled());
         }
-        let read = measure(&path, size, *p, o.duration, false)?;
-        out.push(ProfileResult { profile: *p, read, write: None });
+        out.push(ProfileResult { profile: *p, read: best(*p, Mode::Read)?, write: None, mix: None });
     }
     if o.write {
         for (i, r) in out.iter_mut().enumerate() {
             if !progress(Stage::Writing(i)) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                return Err(cancelled());
             }
-            r.write = Some(measure(&path, size, r.profile, o.duration, true)?);
+            r.write = Some(best(r.profile, Mode::Write)?);
+        }
+        if let Some(pct) = o.mix_read_pct.map(|p| p.clamp(1, 99)) {
+            for (i, r) in out.iter_mut().enumerate() {
+                if !progress(Stage::Mixing(i)) {
+                    return Err(cancelled());
+                }
+                r.mix = Some(best(r.profile, Mode::Mix(pct))?);
+            }
         }
     }
     Ok(out)
 }
 
-fn measure(path: &Path, size: u64, p: Profile, duration: Duration, write: bool) -> io::Result<BenchResult> {
+fn measure(path: &Path, size: u64, p: Profile, duration: Duration, mode: Mode) -> io::Result<BenchResult> {
+    let write = mode != Mode::Read;
     let workers = p.workers();
     let stop = Arc::new(AtomicBool::new(false));
     let block = p.block as u64;
@@ -231,6 +334,7 @@ fn measure(path: &Path, size: u64, p: Profile, duration: Duration, write: bool) 
                 let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (w as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                 let blocks = size / block;
                 let mut seq = 0u64;
+                let mut mix = 0xD6E8_FEB8_6659_FD93u64 ^ (w as u64 + 7).wrapping_mul(0x94D0_49BB_1331_11EB);
                 while !stop.load(Ordering::Relaxed) {
                     let off = match p.pattern {
                         Pattern::Sequential => {
@@ -245,8 +349,19 @@ fn measure(path: &Path, size: u64, p: Profile, duration: Duration, write: bool) 
                             (rng % blocks) * block
                         }
                     };
+                    let this_write = match mode {
+                        Mode::Read => false,
+                        Mode::Write => true,
+                        // Independent stream from the offset generator, so the mix ratio is not tied to positions.
+                        Mode::Mix(pct) => {
+                            mix ^= mix << 13;
+                            mix ^= mix >> 7;
+                            mix ^= mix << 17;
+                            (mix % 100) as u8 >= pct
+                        }
+                    };
                     let t = Instant::now();
-                    let n = if write { write_at(&f, buf.get(), off)? } else { read_at(&f, buf.get(), off)? };
+                    let n = if this_write { write_at(&f, buf.get(), off)? } else { read_at(&f, buf.get(), off)? };
                     busy += t.elapsed();
                     if n == 0 {
                         break;
@@ -286,6 +401,20 @@ mod tests {
     }
 
     #[test]
+    fn presets_and_parsing() {
+        let peak: Vec<String> = Preset::Peak.profiles().iter().map(Profile::name).collect();
+        assert_eq!(peak, ["SEQ1M Q8T1", "SEQ128K Q32T1", "RND4K Q32T16", "RND4K Q1T1"]);
+        assert_eq!(Preset::parse("real-world"), Some(Preset::RealWorld));
+        for s in ["SEQ1M Q8T1", "seq1m:q8t1", "RND4K-Q32T16", "SEQ128K Q32T1", "rnd512k q4t2"] {
+            let p = Profile::parse(s).unwrap_or_else(|| panic!("{s}"));
+            assert_eq!(Profile::parse(&p.name()), Some(p), "round trip {s}");
+        }
+        for bad in ["SEQ1G Q1T1", "RND3K Q1T1", "SEQ1M Q0T1", "SEQ1M Q1T65", "FOO1M Q1T1", "SEQ1M", "SEQ1M Q8"] {
+            assert_eq!(Profile::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn aligned_buffers() {
         for len in [4096, 1 << 20] {
             let mut a = Aligned::new(len, 7);
@@ -306,6 +435,8 @@ mod tests {
             duration: Duration::from_millis(150),
             write: true,
             profiles: vec![Profile::new(Pattern::Sequential, 1 << 20, 2, 1), Profile::new(Pattern::Random, 4096, 4, 1)],
+            mix_read_pct: Some(70),
+            runs: 2,
         };
         let mut stages = Vec::new();
         let r = run(&o, |s| {
@@ -314,8 +445,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(r.len(), 2);
-        assert!(r.iter().all(|x| x.read.ops > 0 && x.write.as_ref().is_some_and(|w| w.ops > 0)));
+        assert!(r.iter().all(|x| x.read.ops > 0 && x.write.as_ref().is_some_and(|w| w.ops > 0) && x.mix.as_ref().is_some_and(|m| m.ops > 0)));
         assert_eq!(stages.first(), Some(&Stage::Preparing));
+        assert!(stages.contains(&Stage::Mixing(1)));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "test file removed");
         std::fs::remove_dir(&dir).unwrap();
     }
@@ -324,7 +456,7 @@ mod tests {
     fn cancel_removes_file() {
         let dir = std::env::temp_dir().join(format!("dvbench-c-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let o = Options { dir: dir.clone(), file_bytes: 16 << 20, duration: Duration::from_millis(50), write: false, profiles: STANDARD.to_vec() };
+        let o = Options { dir: dir.clone(), file_bytes: 16 << 20, duration: Duration::from_millis(50), write: false, profiles: STANDARD.to_vec(), mix_read_pct: None, runs: 1 };
         let e = run(&o, |s| s == Stage::Preparing).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Interrupted);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);

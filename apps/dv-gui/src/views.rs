@@ -214,6 +214,7 @@ fn logo(ui: &mut Ui) {
 /// Fleet rail: drives grouped Local / RAID / NAS, one dense row each with a status edge.
 pub fn drive_list(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
+    let mut changed = false;
     let r = egui::Panel::left("drives").exact_size(288.0).resizable(false).frame(egui::Frame::new().fill(RAIL).inner_margin(egui::Margin { left: 0, right: 0, top: 12, bottom: 8 })).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.add_space(16.0);
@@ -253,6 +254,8 @@ pub fn drive_list(app: &mut App, ui: &mut Ui) {
                     clicked = Some(i);
                 }
             }
+            ui.add_space(16.0);
+            changed = nas_hosts(ui, &mut app.remotes, &app.remote_errors, &mut app.new_host, &mut app.new_sudo, app.loading.is_some());
         });
         if let Some(i) = clicked
             && app.selected != i {
@@ -261,8 +264,75 @@ pub fn drive_list(app: &mut App, ui: &mut Ui) {
                 app.anim_start = Instant::now();
             }
     });
+    if changed {
+        if let Err(e) = crate::save_remotes(&app.remotes) {
+            app.remote_errors.push(format!("could not save the host list: {e}"));
+        }
+        app.refresh(&ctx);
+    }
     let rect = r.response.rect;
     ctx.layer_painter(egui::LayerId::background()).vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, HAIRLINE));
+}
+
+/// NAS hosts section of the fleet rail: configured hosts (removable), their last errors, and an add row.
+/// Returns true when the list changed (the caller saves it and rescans).
+fn nas_hosts(ui: &mut Ui, remotes: &mut Vec<crate::RemoteHost>, errors: &[String], new_host: &mut String, new_sudo: &mut bool, busy: bool) -> bool {
+    let mut changed = false;
+    let pad = |ui: &mut Ui, f: &mut dyn FnMut(&mut Ui)| {
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 16.0);
+                f(ui);
+            });
+        });
+    };
+    pad(ui, &mut |ui| {
+        ui.label(t::caps("NAS hosts over SSH"));
+        ui.add_space(2.0);
+        let mut remove = None;
+        for (i, h) in remotes.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(t::icon_text(icon::PLUG, 12.0, MUTED));
+                ui.label(mono_small(&h.target, TEXT_2));
+                if h.sudo {
+                    ui.label(mono_small("sudo", MUTED));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let b = ui.add(egui::Button::new(t::icon_text(icon::CROSS, 12.0, MUTED)).frame(false)).on_hover_text("Remove host");
+                    if b.clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            remotes.remove(i);
+            changed = true;
+        }
+        for e in errors {
+            ui.label(small(e, WARN));
+        }
+        ui.add_space(4.0);
+        let valid = dv_compat::remote::Remote::new(new_host.trim(), *new_sudo).is_ok();
+        let edit = ui.add(egui::TextEdit::singleline(new_host).hint_text("user@nas.local").font(FontId::new(12.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
+        ui.horizontal(|ui| {
+            ui.checkbox(new_sudo, small("sudo", TEXT_2)).on_hover_text("Run smartctl with sudo -n (it never prompts)");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (t::action(ui, "Add", icon::PLUG, false, valid && !busy).clicked() || (enter && valid && !busy)) && !remotes.iter().any(|h| h.target == new_host.trim()) && remotes.len() < 32 {
+                    remotes.push(crate::RemoteHost { target: new_host.trim().to_string(), sudo: *new_sudo });
+                    new_host.clear();
+                    changed = true;
+                }
+            });
+        });
+        if !new_host.trim().is_empty() && !valid {
+            ui.label(small("Use [user@]host[:port]", WARN));
+        }
+        ui.label(small("Read-only: runs smartctl over your SSH keys. Nothing is installed on the NAS.", MUTED));
+    });
+    changed
 }
 
 fn fleet_row(ui: &mut Ui, d: &Detected, selected: bool, i: usize) -> egui::Response {
@@ -675,6 +745,7 @@ fn smart(ui: &mut Ui, d: &Detected, k: f32) {
                     for a in s.iter() {
                         let bad = a.failing_now();
                         let name = d.drive.attribute_name(a.id);
+                        let decoded = d.drive.attribute_raw_text(a);
                         table_row(ui, 30.0, bad.then_some(t::alpha(CRIT, 0.08)), |p, rect| {
                             let cy = rect.center().y;
                             let m = FontId::new(12.5, FontFamily::Monospace);
@@ -683,6 +754,9 @@ fn smart(ui: &mut Ui, d: &Detected, k: f32) {
                             x += cols[0];
                             let g = p.layout_job({
                                 let mut j = egui::text::LayoutJob::simple_singleline(name.to_string(), FontId::new(12.5, FontFamily::Proportional), TEXT);
+                                if let Some(t) = &decoded {
+                                    j.append(&format!("   {t}"), 0.0, egui::TextFormat::simple(FontId::new(11.5, FontFamily::Monospace), MUTED));
+                                }
                                 j.wrap = egui::text::TextWrapping { max_width: cols[1] - 12.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                                 j
                             });
@@ -879,6 +953,9 @@ pub(crate) fn start_fsbench(app: &mut App, ctx: &egui::Context) {
     let mut o = filebench::Options::standard(dir);
     o.write = app.fs_write;
     o.file_bytes = if app.fs_large { 1 << 30 } else { 256 << 20 };
+    o.profiles = app.fs_preset.profiles();
+    o.mix_read_pct = (app.fs_write && app.fs_mix).then_some(70);
+    o.runs = app.fs_runs;
     *app.fsb.lock().unwrap_or_else(|e| e.into_inner()) = crate::FsBench { running: true, stage: "Preparing test file".into(), ..Default::default() };
     let state = Arc::clone(&app.fsb);
     let ctx = ctx.clone();
@@ -890,6 +967,7 @@ pub(crate) fn start_fsbench(app: &mut App, ctx: &egui::Context) {
                 Stage::Preparing => "Preparing test file".into(),
                 Stage::Reading(i) => format!("Reading · {}", names[i]),
                 Stage::Writing(i) => format!("Writing · {}", names[i]),
+                Stage::Mixing(i) => format!("Mixed R70/W30 · {}", names[i]),
             };
             ctx.request_repaint();
             !st.cancel
@@ -953,17 +1031,37 @@ fn volume_bench(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             }
         },
         |ui| {
-            ui.label(small("Reads and writes through the file system at queue depths 1 to 32, unbuffered. Works on any mounted volume or network share. Writes go only to a temporary file, which is deleted afterwards.", TEXT_2));
+            ui.label(small("Reads and writes through the file system, unbuffered. Works on any mounted volume or network share. Writes go only to a temporary file, which is deleted afterwards.", TEXT_2));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(small("Folder", MUTED));
-                ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.fs_dir).font(FontId::new(12.5, FontFamily::Monospace)).desired_width((ui.available_width() - 330.0).max(160.0)));
+                fixed_label(ui, 52.0, small("Folder", MUTED));
+                ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.fs_dir).font(FontId::new(12.5, FontFamily::Monospace)).desired_width((ui.available_width() - 200.0).max(160.0)));
                 ui.add_space(8.0);
                 ui.add_enabled_ui(!running, |ui| {
                     ui.selectable_value(&mut app.fs_large, false, "256 MiB");
                     ui.selectable_value(&mut app.fs_large, true, "1 GiB");
-                    ui.add_space(8.0);
-                    ui.checkbox(&mut app.fs_write, "Include writes");
+                });
+            });
+            ui.add_space(2.0);
+            ui.add_enabled_ui(!running, |ui| {
+                ui.horizontal(|ui| {
+                    fixed_label(ui, 52.0, small("Preset", MUTED));
+                    for p in dv_tests::filebench::Preset::ALL {
+                        ui.selectable_value(&mut app.fs_preset, p, p.name());
+                    }
+                    ui.add_space(12.0);
+                    ui.label(small("Runs", MUTED));
+                    for n in [1u32, 3, 5] {
+                        ui.selectable_value(&mut app.fs_runs, n, format!("{n}"));
+                    }
+                    ui.add_space(12.0);
+                    ui.checkbox(&mut app.fs_write, "Writes");
+                    ui.add_enabled(app.fs_write, egui::Checkbox::new(&mut app.fs_mix, "Mixed R70/W30"));
+                });
+                let names: Vec<String> = app.fs_preset.profiles().iter().map(|p| p.name()).collect();
+                ui.horizontal(|ui| {
+                    ui.add_space(60.0);
+                    ui.label(mono_small(names.join("  ·  "), MUTED));
                 });
             });
             if !running && !has {
@@ -984,23 +1082,34 @@ fn volume_bench(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             if st.results.is_empty() {
                 return;
             }
-            let max = st.results.iter().flat_map(|r| [Some(r.read.mb_s), r.write.map(|w| w.mb_s)]).flatten().fold(1.0, f64::max);
+            let max = st.results.iter().flat_map(|r| [Some(r.read.mb_s), r.write.map(|w| w.mb_s), r.mix.map(|m| m.mb_s)]).flatten().fold(1.0, f64::max);
+            let has_mix = st.results.iter().any(|r| r.mix.is_some());
+            let cols = if has_mix { 3.0 } else { 2.0 };
             let name_w = 120.0;
-            let cell_w = ((ui.available_width() - name_w - 48.0) / 2.0).max(140.0);
+            let gap = 16.0;
+            let cell_w = ((ui.available_width() - name_w - 12.0 - gap * (cols - 1.0)) / cols).max(140.0);
             table_row(ui, 24.0, None, |p, rect| {
                 let f = FontId::new(10.0, t::fam(t::MEDIUM));
                 p.text(egui::pos2(rect.left(), rect.center().y), egui::Align2::LEFT_CENTER, "PROFILE", f.clone(), MUTED);
-                p.text(egui::pos2(rect.left() + name_w + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, "READ", f.clone(), MUTED);
-                p.text(egui::pos2(rect.left() + name_w + 18.0 + cell_w + 24.0, rect.center().y), egui::Align2::LEFT_CENTER, "WRITE", f, MUTED);
+                let mut x = rect.left() + name_w + 6.0;
+                for h in ["READ", "WRITE", "MIXED R70/W30"].iter().take(cols as usize) {
+                    p.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, *h, f.clone(), MUTED);
+                    x += cell_w + gap;
+                }
             });
             for r in &st.results {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     fixed_label(ui, name_w, t::mono(r.profile.name(), 13.0).color(TEXT));
                     ui.add_space(12.0);
                     bench_cell(ui, cell_w, Some(&r.read), max, ACCENT);
-                    ui.add_space(16.0);
+                    ui.add_space(gap);
                     bench_cell(ui, cell_w, r.write.as_ref(), max, ACCENT_2);
+                    if has_mix {
+                        ui.add_space(gap);
+                        bench_cell(ui, cell_w, r.mix.as_ref(), max, t::TEXT_2);
+                    }
                 });
                 t::divider(ui);
             }
@@ -1035,6 +1144,15 @@ fn test_row(ui: &mut Ui, ic: &str, title: &str, body: &str, button: &str, primar
 }
 
 fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
+    if d.via == "ssh" {
+        // Surface scans, raw benchmarks and self-tests need direct device access, which SSH reads do not give.
+        t::panel(ui, "Remote disk", |ui| t::pill(ui, Some(icon::PLUG), "SSH", ACCENT), |ui| {
+            ui.label(small("This disk is read over SSH with the NAS's own smartmontools, which is read-only. Surface scans, raw benchmarks and self-tests need direct device access and run only on local drives. To measure the NAS's throughput, run the volume benchmark below on one of its mounted shares.", TEXT_2));
+        });
+        ui.add_space(GAP);
+        volume_bench(app, ui, ctx);
+        return;
+    }
     let running = app.test.lock().map(|s| s.running).unwrap_or(false);
     let mut start: Option<&'static str> = None;
     t::panel(ui, "Read tests", |ui| t::pill(ui, Some(icon::LOCK), "read-only", GOOD), |ui| {
