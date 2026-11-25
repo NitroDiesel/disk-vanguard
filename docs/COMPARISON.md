@@ -18,6 +18,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Legacy USB-ATA bridges (JMicron 203xx, Cypress, Sunplus, I-O DATA, Logitec, Prolific) | ◐ implemented to reference layouts, not yet run on real bridges | ✅ | — | ◐ some, via smartctl |
 | Hardware RAID members | ◐ via StorCLI/PERCCLI/SSACLI if installed | ◐ MegaRAID, CSMI, Intel RST | — | ◐ via smartctl device types |
 | SATA members behind Intel RST / AMD RAID (CSMI) | ◐ native, built to the CSMI layout, not yet run on an RST system | ✅ | — | — |
+| NVMe members of Intel RST / VROC volumes | ◐ native (`IntelNvm` pass-through), not yet run on an RST system | ✅ | — | — |
 | NAS disks (Synology, QNAP, TrueNAS, Unraid, OMV) | ✅ over SSH, read-only, with history and alerts | — | — | — |
 | Explainable health score (each deduction shown) | ✅ | — Good/Caution/Bad | — | — |
 | Temperature limits from the drive (WCTEMP/CCTEMP) | ✅ | ◐ | — | — |
@@ -62,9 +63,8 @@ Samsung 970 EVO Plus, `dvg benchfs`, 256 MiB test file, 5 s per profile:
 ## Where the others are still better
 
 - **CrystalDiskInfo** has years of field testing across thousands of drive and bridge combinations. Disk Vanguard
-  implements the same legacy bridge and CSMI protocols, but they have only been checked against reference layouts, not
-  real bridges or RST systems. CrystalDiskInfo also reads NVMe drives inside Intel RST/VROC volumes, which Disk
-  Vanguard does not yet do.
+  implements the same legacy bridge, CSMI and RST NVMe protocols, but they have only been checked against reference layouts, not
+  real bridges or RST systems.
 - **CrystalDiskMark** has a long track record, and its scores are the reference people quote. Disk Vanguard now
   covers its presets, custom profiles, mixed test and repeated runs, but its numbers have been compared on one machine
   only.

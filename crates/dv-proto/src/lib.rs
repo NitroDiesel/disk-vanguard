@@ -9,6 +9,7 @@ pub mod ata;
 pub mod nvme;
 pub mod scsi;
 pub mod csmi;
+pub mod intel_nvme;
 pub mod usb;
 mod bytes;
 

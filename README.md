@@ -49,7 +49,7 @@ evidence behind a verdict:
 
 | Area | What you get |
 |---|---|
-| **Detection** | SATA/PATA (ATA pass-through, SMART IOCTL), SAS/SCSI, NVMe (inbox Windows driver, Linux admin ioctl), USB SATA (SAT-12/16), USB NVMe (JMicron JMS583, ASMedia ASM236x, Realtek RTL92xx), legacy USB-ATA bridges (JMicron JM203xx, Cypress, Sunplus, I-O DATA, Logitec, Prolific), NAS and Linux servers over SSH, SATA members of Intel RST and AMD RAID volumes (CSMI), hardware RAID members through StorCLI/PERCCLI or SSACLI when installed, and an optional extended compatibility backend for anything else |
+| **Detection** | SATA/PATA (ATA pass-through, SMART IOCTL), SAS/SCSI, NVMe (inbox Windows driver, Linux admin ioctl), USB SATA (SAT-12/16), USB NVMe (JMicron JMS583, ASMedia ASM236x, Realtek RTL92xx), legacy USB-ATA bridges (JMicron JM203xx, Cypress, Sunplus, I-O DATA, Logitec, Prolific), NAS and Linux servers over SSH, SATA members of Intel RST and AMD RAID volumes (CSMI), NVMe members of Intel RST/VROC volumes, hardware RAID members through StorCLI/PERCCLI or SSACLI when installed, and an optional extended compatibility backend for anything else |
 | **Attributes** | Vendor attribute names for 29 SSD families (Samsung, Crucial/Micron, Intel/Solidigm, Kingston, SanDisk, WD, Seagate, SK hynix, Kioxia, …), and generic names for the rest. Raw values are decoded next to the raw number: Seagate packed error counters, temperature min/max, lifetime writes in bytes, and power-on time in the drive family's own unit |
 | **Health** | Explainable 0–100 score from reallocated/pending/uncorrectable sectors, CRC errors, spin retries, NVMe spare/wear/media errors/thermal throttling, SCSI failure prediction and wear |
 | **Temperature** | Per-drive warning and critical limits (the drive's own WCTEMP/CCTEMP where reported), time above the limits, sensor list |
@@ -113,7 +113,6 @@ Reports from other hardware are very welcome.
 ### Coming soon
 
 - **Pre-OS edition:** a UEFI application and a bootable Linux image, for drives in machines that will not boot.
-- NVMe drives inside Intel RST/VROC volumes.
 - Tray agent and e-mail alerts.
 
 ## License

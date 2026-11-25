@@ -79,6 +79,17 @@ mod platform {
             c.set_device_id(drive.id);
             v.push(Detected { index: 1500 + k as u32, path, via: "csmi", drive, notes: vec!["RAID member, reached through the RAID driver's CSMI interface".into()] });
         }
+        // NVMe members of Intel RST / VROC volumes (indices from 1600).
+        for (k, mut r) in dv_win::rstnvme::enumerate().into_iter().enumerate() {
+            let path = r.location();
+            let Ok(drive) = read_nvme(&mut r, None) else { continue };
+            let serial = drive.identity.serial.trim();
+            if drive.identity.model.trim().is_empty() || (!serial.is_empty() && v.iter().any(|d| d.drive.identity.serial.trim() == serial)) {
+                continue;
+            }
+            r.set_device_id(drive.id);
+            v.push(Detected { index: 1600 + k as u32, path, via: "rst-nvme", drive, notes: vec!["NVMe RAID member, reached through the Intel RST pass-through".into()] });
+        }
         v
     }
 

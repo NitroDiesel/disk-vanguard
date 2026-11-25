@@ -19,11 +19,11 @@
 
 | Crate | `std`? | Role |
 |---|---|---|
-| `dv-proto` | no_std | Command builders and parsers: ATA IDENTIFY / SMART data / thresholds / logs (summary and extended self-test, device statistics), SAT-12/16, SCSI INQUIRY / sense (fixed and descriptor) / log pages, NVMe Identify / SMART-health / self-test log, USB-to-NVMe and legacy USB-to-ATA bridge CDBs, CSMI (`IOCTL_SCSI_MINIPORT`) phy info and STP pass-through buffers |
+| `dv-proto` | no_std | Command builders and parsers: ATA IDENTIFY / SMART data / thresholds / logs (summary and extended self-test, device statistics), SAT-12/16, SCSI INQUIRY / sense (fixed and descriptor) / log pages, NVMe Identify / SMART-health / self-test log, USB-to-NVMe and legacy USB-to-ATA bridge CDBs, CSMI (`IOCTL_SCSI_MINIPORT`) phy info and STP pass-through buffers, Intel RST NVMe (`IntelNvm`) pass-through |
 | `dv-safety` | no_std | Command classifier, `Confirmation`, `Capability`, `authorize` |
 | `dv-transport` | no_std | `AtaTransport` / `ScsiTransport` / `NvmeTransport` (`raw_*` vs authorized `send_*`), `SatOverScsi`, `NvmeOverUsb`, `AtaOverUsb`, recording fixture |
 | `dv-core` | no_std + alloc | Drive model; explainable health engine; temperature limits; power-on normalisation (with built-in vendor units); performance and lifetime estimation; attribute names (29 SSD vendor families) and raw-value decoding (`rawfmt`) |
-| `dv-win` | std, unsafe | Enumeration (`\\.\PhysicalDriveN` storage, adapter and size descriptors), ATA pass-through, SMART IOCTL, SCSI pass-through, NVMe protocol-specific query, USB-NVMe bridges with the shared JMicron mutex, CSMI transport for Intel RST / AMD RAID members, aligned unbuffered reads |
+| `dv-win` | std, unsafe | Enumeration (`\\.\PhysicalDriveN` storage, adapter and size descriptors), ATA pass-through, SMART IOCTL, SCSI pass-through, NVMe protocol-specific query, USB-NVMe bridges with the shared JMicron mutex, CSMI transport for Intel RST / AMD RAID members, Intel RST NVMe pass-through, aligned unbuffered reads |
 | `dv-linux` | std, unsafe | sysfs enumeration, SG_IO, NVMe admin ioctl, O_DIRECT reads |
 | `dv-detect` | std | Probe pipeline that turns a device path into a `dv_core::Drive`; self-test control |
 | `dv-tests` | std | Surface scan (progress callback, latency buckets, bad-block list), raw read benchmarks, and the volume benchmark (`filebench`: unbuffered positioned I/O, Q×T worker threads, reads and writes to its own temp file; Standard, Peak and Real-world presets, custom profiles, mixed tests, best-of-N runs) |
