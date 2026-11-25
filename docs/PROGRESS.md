@@ -114,6 +114,9 @@ Still open on the UI:
   - firmware warnings.
 
   The database is not shipped and is dropped after detection. The CLI grows by about 60 KB (regex-lite).
+  - The per-model raw formats are decoded too (`dv_core::rawfmt::decode_format`): packed counters, byte and word
+    views, hex, time formats and tenths of a degree. These cover every format in the current database except the
+    byte-order variants and a few special counters.
 - **2026-11-25, latest:** The Windows TRIM setting is shown in the SSD note (`dv_detect::os_trim_enabled`). History
   chart dates are in local time.
 - **2026-11-25, later:**

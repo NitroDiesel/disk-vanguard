@@ -174,6 +174,8 @@ pub struct DbInfo {
     pub warning: alloc::string::String,
     /// Attribute names specific to this model, readable form ("Head Flying Hours").
     pub names: alloc::vec::Vec<(u8, alloc::string::String)>,
+    /// Raw-value formats specific to this model ("raw24/raw32"), decoded by [`crate::rawfmt::decode_format`].
+    pub formats: alloc::vec::Vec<(u8, alloc::string::String)>,
 }
 
 /// A monitored drive and the values derived from its payload.
@@ -212,7 +214,11 @@ impl Drive {
     /// Readable interpretation of an attribute's raw value for this drive (packed counters, min/max temperatures,
     /// lifetime writes in bytes), or `None` when the plain integer is already the right reading.
     pub fn attribute_raw_text(&self, a: &dv_proto::ata::smart_data::Attribute) -> Option<alloc::string::String> {
-        crate::rawfmt::decode(&self.identity.model, self.identity.media == MediaKind::Ssd, a.id, &a.raw, self.power_on_unit)
+        crate::rawfmt::decode(&self.identity.model, self.identity.media == MediaKind::Ssd, a.id, &a.raw, self.power_on_unit).or_else(|| {
+            let db = self.db.as_ref()?;
+            let (_, f) = db.formats.iter().find(|(i, _)| *i == a.id)?;
+            crate::rawfmt::decode_format(f, &a.raw)
+        })
     }
 
     pub fn new(identity: Identity, smart: SmartSource) -> Self {

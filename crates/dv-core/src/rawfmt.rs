@@ -125,9 +125,68 @@ pub fn decode(model: &str, ssd: bool, id: u8, raw: &[u8; 7], unit: PowerOnUnit) 
     }
 }
 
+/// Decodes a raw value given in one of the smartmontools drive-database formats (`-v ID,FORMAT`). `None` for the
+/// plain integer formats, byte-order variants (`FORMAT:ORDER`) and formats that [`decode`] already covers
+/// (temperatures).
+pub fn decode_format(fmt: &str, raw: &[u8; 7]) -> Option<String> {
+    let v48 = raw48(raw);
+    let v56 = v48 | (u64::from(raw[6]) << 48);
+    let w = |i: usize| u16_at(raw, 2 * i);
+    let hm = |minutes: u64| format!("{} h {} min", grouped(minutes / 60), minutes % 60);
+    Some(match fmt {
+        "raw8" => format!("{} {} {} {} {} {}", raw[5], raw[4], raw[3], raw[2], raw[1], raw[0]),
+        "raw16" => format!("{} {} {}", w(2), w(1), w(0)),
+        "hex48" => format!("0x{v48:012x}"),
+        "hex56" => format!("0x{v56:014x}"),
+        // The 64-bit forms include the reserved byte, the only byte past the 48-bit value that the attribute carries.
+        "hex64" => format!("0x{v56:016x}"),
+        "raw64" if raw[6] != 0 => grouped(v56),
+        "raw24/raw24" => format!("{} / {}", grouped(v48 >> 24), grouped(v48 & 0xFF_FFFF)),
+        "raw24/raw32" => format!("{} / {}", grouped(v56 >> 32), grouped(v56 & 0xFFFF_FFFF)),
+        "raw16(raw16)" if w(1) != 0 || w(2) != 0 => format!("{} ({} {})", grouped(w(0)), w(2), w(1)),
+        "raw16(avg16)" if w(1) != 0 => format!("{} (average {})", grouped(w(0)), grouped(w(1))),
+        "raw24(raw8)" if raw[3] | raw[4] | raw[5] != 0 => format!("{} ({} {} {})", grouped(v48 & 0xFF_FFFF), raw[5], raw[4], raw[3]),
+        "temp10x" | "10xCelsius" => format!("{}.{} °C", w(0) / 10, w(0) % 10),
+        "sec2hour" => format!("{} {} s", hm(v48 / 60), v48 % 60),
+        "min2hour" => hm(u32_low(raw)),
+        "halfmin2hour" => hm(u32_low(raw) / 2),
+        "msec24hour32" => {
+            let ms = v56 >> 32;
+            format!("{} h {} min {} s", grouped(u32_low(raw)), ms / 60_000, (ms / 1000) % 60)
+        }
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_database_formats() {
+        let r = |b: [u8; 7]| b;
+        assert_eq!(decode_format("raw24/raw32", &r([0x10, 0, 0, 0, 0x05, 0, 0])).as_deref(), Some("5 / 16"));
+        assert_eq!(decode_format("raw24/raw24", &r([3, 0, 0, 2, 0, 0, 0])).as_deref(), Some("2 / 3"));
+        assert_eq!(decode_format("raw16(raw16)", &r([7, 0, 1, 0, 2, 0, 0])).as_deref(), Some("7 (2 1)"));
+        assert_eq!(decode_format("raw16(raw16)", &r([7, 0, 0, 0, 0, 0, 0])), None, "plain when the high words are 0");
+        assert_eq!(decode_format("raw16(avg16)", &r([0xE8, 0x03, 0xD0, 0x07, 0, 0, 0])).as_deref(), Some("1,000 (average 2,000)"));
+        assert_eq!(decode_format("raw24(raw8)", &r([1, 0, 0, 4, 5, 6, 0])).as_deref(), Some("1 (6 5 4)"));
+        assert_eq!(decode_format("temp10x", &r([0x9B, 0x01, 0, 0, 0, 0, 0])).as_deref(), Some("41.1 °C"));
+        assert_eq!(decode_format("min2hour", &r([125, 0, 0, 0, 0, 0, 0])).as_deref(), Some("2 h 5 min"));
+        assert_eq!(decode_format("halfmin2hour", &r([250, 0, 0, 0, 0, 0, 0])).as_deref(), Some("2 h 5 min"));
+        assert_eq!(decode_format("sec2hour", &r([0x11, 0x0E, 0, 0, 0, 0, 0])).as_deref(), Some("1 h 0 min 1 s"));
+        // 10 hours, 90,500 ms in bytes 4-6.
+        assert_eq!(decode_format("msec24hour32", &r([10, 0, 0, 0, 0x84, 0x61, 0x01])).as_deref(), Some("10 h 1 min 30 s"));
+        assert_eq!(decode_format("hex48", &r([0xAB, 0, 0, 0, 0, 0x01, 0])).as_deref(), Some("0x0100000000ab"));
+        assert_eq!(decode_format("raw8", &r([1, 2, 3, 4, 5, 6, 0])).as_deref(), Some("6 5 4 3 2 1"));
+        assert_eq!(decode_format("hex64", &r([1, 0, 0, 0, 0, 0, 2])).as_deref(), Some("0x0002000000000001"));
+        assert_eq!(decode_format("raw64", &r([1, 0, 0, 0, 0, 0, 1])).as_deref(), Some("281,474,976,710,657"));
+        assert_eq!(decode_format("raw64", &r([1, 0, 0, 0, 0, 0, 0])), None);
+        assert_eq!(decode_format("10xCelsius", &r([0x9B, 0x01, 0, 0, 0, 0, 0])).as_deref(), Some("41.1 °C"));
+        for plain in ["raw48", "raw56", "tempminmax", "raw48:54", "nonsense"] {
+            assert_eq!(decode_format(plain, &r([1, 2, 3, 4, 5, 6, 7])), None, "{plain}");
+        }
+    }
 
     fn raw(b: [u8; 6]) -> [u8; 7] {
         [b[0], b[1], b[2], b[3], b[4], b[5], 0]

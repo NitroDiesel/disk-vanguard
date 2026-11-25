@@ -69,6 +69,7 @@ Samsung 970 EVO Plus, `dvg benchfs`, 256 MiB test file, 5 s per profile:
 - **CrystalDiskMark** has a long track record, and its scores are the reference people quote. Disk Vanguard now
   covers its presets, custom profiles, mixed test and repeated runs, but its numbers have been compared on one machine
   only.
-- **GSmartControl**, through smartmontools, runs on more operating systems, and decodes more raw-value formats per
-  model. Disk Vanguard reads the same drive database natively for names, families, power-on units and firmware
-  warnings when smartmontools is installed. Without it, hard disks get generic attribute names.
+- **GSmartControl**, through smartmontools, runs on more operating systems. Disk Vanguard reads the same drive
+  database natively when smartmontools is installed: per-model names, families, power-on units, firmware warnings and
+  the common raw-value formats. Without it, hard disks get generic names and the built-in vendor decoders. A few rare
+  formats are still shown as plain numbers: byte-order variants and special counters such as `loadunload`.

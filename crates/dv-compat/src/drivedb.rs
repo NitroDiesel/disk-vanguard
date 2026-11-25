@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use dv_core::model::DbInfo;
 use dv_core::PowerOnUnit;
 
+/// One string per attribute id.
+type PerId = Vec<(u8, String)>;
+
 /// One database entry, as written in the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -77,8 +80,8 @@ impl DriveDb {
                 && full_match(&e.model, model)
                 && (e.firmware.is_empty() || full_match(&e.firmware, firmware))
         })?;
-        let (names, power_on) = presets(&e.presets, ssd);
-        Some(Match { info: DbInfo { family: e.family.clone(), warning: e.warning.trim().to_string(), names }, power_on })
+        let (names, formats, power_on) = presets(&e.presets, ssd);
+        Some(Match { info: DbInfo { family: e.family.clone(), warning: e.warning.trim().to_string(), names, formats }, power_on })
     }
 }
 
@@ -138,8 +141,10 @@ fn candidates() -> Vec<PathBuf> {
 
 /// Attribute names and the power-on unit from an entry's preset string (`-v ID,FORMAT[,NAME[,HDD|SSD]]` options;
 /// other options are ignored). A name marked for the other media type is skipped.
-fn presets(s: &str, ssd: bool) -> (Vec<(u8, String)>, Option<PowerOnUnit>) {
+/// Raw formats that only say "plain integer" are not kept.
+fn presets(s: &str, ssd: bool) -> (PerId, PerId, Option<PowerOnUnit>) {
     let mut names: Vec<(u8, String)> = Vec::new();
+    let mut formats: Vec<(u8, String)> = Vec::new();
     let mut unit = None;
     let mut it = s.split_whitespace();
     while let Some(opt) = it.next() {
@@ -165,6 +170,10 @@ fn presets(s: &str, ssd: bool) -> (Vec<(u8, String)>, Option<PowerOnUnit>) {
                 _ => unit,
             };
         }
+        if !format.is_empty() && !matches!(format, "raw48" | "raw56" | "minutes" | "halfminutes" | "seconds") {
+            formats.retain(|(i, _)| *i != id);
+            formats.push((id, format.to_string()));
+        }
         if let Some(n) = name.filter(|n| !n.is_empty()) {
             let readable = n.replace('_', " ");
             match names.iter_mut().find(|(i, _)| *i == id) {
@@ -173,7 +182,7 @@ fn presets(s: &str, ssd: bool) -> (Vec<(u8, String)>, Option<PowerOnUnit>) {
             }
         }
     }
-    (names, unit)
+    (names, formats, unit)
 }
 
 /// Splits the array body into entries of five concatenated string literals.
