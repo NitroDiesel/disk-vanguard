@@ -11,8 +11,9 @@ You are validating Disk Vanguard, a Rust storage-health tool, on Linux.
 - Read `docs/PROGRESS.md` and `docs/SAFETY.md` first. They say what is done, what is already verified and the safety
   rules.
 - An earlier run on a QEMU VM with Alpine 3.24 and kernel 6.18 passed. It found one SAT bug, which is fixed in commit
-  `eec5df0`: CK_COND was set on data-in commands. This run checks a different kernel and distribution, and any real
-  disks this machine has.
+  `eec5df0`: CK_COND was set on data-in commands. A cloud run on Ubuntu 24.04 (Firecracker, virtio disks) found nine
+  smaller bugs, fixed afterwards (see the PROGRESS log). This run checks a different kernel and distribution, and any
+  real disks this machine has.
 
 Hard rules:
 - **Never write to any real block device.** Do not run `dd`, `mkfs`, `wipefs`, `hdparm --security-*`, `nvme format`

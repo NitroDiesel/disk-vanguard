@@ -91,6 +91,8 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
     };
     let start = Instant::now();
     let mut bytes_ok = 0u64;
+    // Time spent in successful reads only, so the average is on the same footing as the per-window min and max.
+    let mut read_t = Duration::ZERO;
     let mut window_bytes = 0u64;
     let mut window_t = Duration::ZERO;
     let mut last_pct = u8::MAX;
@@ -109,6 +111,7 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
                 bucket = b as u8;
                 rep.buckets[b] += 1;
                 bytes_ok += n as u64;
+                read_t += dt;
                 window_bytes += n as u64;
                 window_t += dt;
             }
@@ -138,7 +141,13 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
         i += stride;
     }
     rep.elapsed = start.elapsed();
-    let busy: f64 = rep.elapsed.as_secs_f64();
+    // The reads after the last whole percent still count towards min and max.
+    if window_t > Duration::ZERO {
+        let mbs = window_bytes as f64 / 1e6 / window_t.as_secs_f64();
+        rep.min_mb_s = rep.min_mb_s.min(mbs);
+        rep.max_mb_s = rep.max_mb_s.max(mbs);
+    }
+    let busy = read_t.as_secs_f64();
     rep.avg_mb_s = if busy > 0.0 { bytes_ok as f64 / 1e6 / busy } else { 0.0 };
     if rep.min_mb_s == f64::MAX {
         rep.min_mb_s = 0.0;
@@ -235,6 +244,31 @@ mod tests {
         assert_eq!(r.bad_offsets, vec![5 << 20, 50 << 20]);
         assert_eq!(r.buckets.iter().sum::<u64>(), 100);
         assert!(!r.stopped_early);
+    }
+
+    /// Reads that take a millisecond, with slow progress handling in between: the average must stay between the
+    /// minimum and maximum, because time spent outside reads is not read time.
+    #[test]
+    fn average_speed_lies_between_min_and_max() {
+        /// A disk of this many 1 MiB blocks.
+        struct Slow(u64);
+        impl BlockRead for Slow {
+            fn size_bytes(&self) -> u64 {
+                self.0 << 20
+            }
+            fn read(&mut self, _offset: u64, len: usize) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(1));
+                Ok(len)
+            }
+        }
+        for size in [1u64, 3] {
+            let r = surface_scan(&mut Slow(size), ScanOptions::default(), |_| {
+                std::thread::sleep(Duration::from_millis(5));
+                true
+            });
+            assert!(r.min_mb_s > 0.0, "{size} block(s): {r:?}");
+            assert!(r.min_mb_s <= r.avg_mb_s * 1.0001 && r.avg_mb_s <= r.max_mb_s * 1.0001, "{size} block(s): avg {} min {} max {}", r.avg_mb_s, r.min_mb_s, r.max_mb_s);
+        }
     }
 
     #[test]

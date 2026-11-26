@@ -29,7 +29,7 @@ impl From<Error> for ReadError {
 impl core::fmt::Display for ReadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ReadError::Transport(e) => write!(f, "transport: {e:?}"),
+            ReadError::Transport(e) => write!(f, "{e}"),
             ReadError::Parse(s) => write!(f, "parse: {s}"),
         }
     }

@@ -181,7 +181,7 @@ mod platform {
         } else if let Some(t) = set.scsi.as_mut() {
             out("scsi", read_scsi(t), &mut notes)
         } else {
-            notes.push("no pass-through transport answered (run as Administrator for SMART data)".into());
+            notes.push(if elevated() { "no pass-through transport answered".into() } else { "no pass-through transport answered (run as Administrator for SMART data)".into() });
             None
         };
         // Extended compatibility backend: only when the native engine got nothing and smartmontools is installed.
@@ -222,6 +222,10 @@ mod platform {
                         .ok()
                         .and_then(|mut t| read_nvme(&mut t, None).map_err(|e| notes.push(e.to_string())).ok())
                         .map(|d| ("nvme", d)),
+                    DevKind::Virtual => {
+                        notes.push("virtual disk: the hypervisor does not pass S.M.A.R.T. data through".into());
+                        None
+                    }
                     DevKind::Scsi | DevKind::Mmc => SgDevice::open(&dev.command_node, tmp)
                         .map_err(|e| notes.push(format!("open: {e}")))
                         .ok()
@@ -257,6 +261,9 @@ mod platform {
                         }),
                 };
                 let res = res.or_else(|| {
+                    if dev.kind == DevKind::Virtual {
+                        return None;
+                    }
                     let c = dv_compat::Compat::locate()?;
                     c.read(&dev.command_node.display().to_string(), None).map_err(|e| notes.push(format!("compat: {e}"))).ok().map(|d| ("compat", d))
                 });
@@ -302,6 +309,23 @@ mod platform {
     }
 }
 
+/// Whether this process has the rights raw drive access needs: Administrator on Windows, root on Linux. Always
+/// `false` elsewhere (those systems go through smartctl, which has its own rules).
+pub fn elevated() -> bool {
+    #[cfg(windows)]
+    {
+        dv_win::elevation::is_elevated()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dv_linux::is_root()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// The PCI Express link of a drive's controller, as text ("PCIe 3.0 x4"): (negotiated, highest supported). `None` for
 /// drives not attached through PCI Express. Read-only: Configuration Manager on Windows, sysfs on Linux.
 pub fn pcie_link(d: &Detected) -> Option<(String, String)> {
@@ -312,11 +336,16 @@ pub fn pcie_link(d: &Detected) -> Option<(String, String)> {
     }
     #[cfg(target_os = "linux")]
     {
-        // /dev/nvme0n1 -> /sys/block/nvme0n1/device (the controller) -> device (its PCI function).
+        // NVMe drives are listed by their controller (/dev/nvme0), whose sysfs `device` is the PCI function. Other
+        // disks: /sys/block/<name>/device/device, which only has link files when it is a PCI Express device.
         let name = std::path::Path::new(&d.path).file_name()?.to_str()?;
-        let pci = std::path::Path::new("/sys/block").join(name).join("device/device");
+        let pci = if name.strip_prefix("nvme").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            std::path::Path::new("/sys/class/nvme").join(name).join("device")
+        } else {
+            std::path::Path::new("/sys/block").join(name).join("device/device")
+        };
         let read = |f: &str| std::fs::read_to_string(pci.join(f)).ok().map(|s| s.trim().to_string());
-        let link = |speed: Option<String>, width: Option<String>| Some(linux_link_text(&speed?, &width?)?);
+        let link = |speed: Option<String>, width: Option<String>| linux_link_text(&speed?, &width?);
         Some((link(read("current_link_speed"), read("current_link_width"))?, link(read("max_link_speed"), read("max_link_width"))?))
     }
     #[cfg(not(any(windows, target_os = "linux")))]

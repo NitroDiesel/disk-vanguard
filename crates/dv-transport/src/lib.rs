@@ -34,6 +34,20 @@ pub enum Error {
     BadResponse(&'static str),
 }
 
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::Denied(d) => write!(f, "refused by the safety layer ({d:?})"),
+            Error::Os(code) => write!(f, "the system refused the request (error {code})"),
+            Error::Unsupported => f.write_str("not supported on this connection"),
+            // The meaning of the codes depends on the protocol, so they are shown as numbers.
+            Error::Device { a, b, c } => write!(f, "the device rejected the command (codes {a:#04X} {b:#04X} {c:#06X})"),
+            Error::Timeout => f.write_str("the command timed out"),
+            Error::BadResponse(what) => write!(f, "malformed response ({what})"),
+        }
+    }
+}
+
 impl From<Denial> for Error {
     fn from(d: Denial) -> Self {
         Error::Denied(d)

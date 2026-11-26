@@ -75,7 +75,18 @@ fn gb(bytes: u64) -> String {
         return "?".into();
     }
     let g = bytes as f64 / 1e9;
-    if g >= 1000.0 { format!("{:.2} TB", g / 1000.0) } else { format!("{g:.1} GB") }
+    if g >= 1000.0 {
+        format!("{:.2} TB", g / 1000.0)
+    } else if g >= 1.0 {
+        format!("{g:.1} GB")
+    } else {
+        format!("{:.0} MB", (bytes as f64 / 1e6).max(1.0))
+    }
+}
+
+/// " (run as Administrator/root)" when this process lacks those rights, and nothing when it already has them.
+fn rights_hint() -> &'static str {
+    if dv_detect::elevated() { "" } else { " (run as Administrator/root)" }
 }
 
 fn health_of(d: &Detected) -> HealthReport {
@@ -93,12 +104,12 @@ fn status_word(r: &HealthReport) -> &'static str {
 
 fn list(all: &[Detected]) -> String {
     let mut o = String::new();
-    let _ = writeln!(o, "{:<3} {:<36} {:>10} {:<6} {:<12} {:>5} {:>7}  status", "#", "model", "size", "bus", "via", "temp", "health");
+    let _ = writeln!(o, "{:<3} {:<36} {:>10} {:<7} {:<12} {:>5} {:>7}  status", "#", "model", "size", "bus", "via", "temp", "health");
     for d in all {
         let r = health_of(d);
         let _ = writeln!(
             o,
-            "{:<3} {:<36} {:>10} {:<6} {:<12} {:>5} {:>7}  {}",
+            "{:<3} {:<36} {:>10} {:<7} {:<12} {:>5} {:>7}  {}",
             d.index,
             trunc(&d.drive.identity.model, 36),
             gb(d.drive.identity.capacity_bytes),
@@ -168,7 +179,7 @@ fn info(d: &Detected) -> String {
             }
         }
         None => {
-            let _ = writeln!(o, "  Health     unknown (no SMART data — run as Administrator/root)");
+            let _ = writeln!(o, "  Health     unknown (no SMART data{})", if dv_detect::elevated() { "" } else { " — run as Administrator/root" });
         }
     }
     let state = match t.state {
@@ -245,10 +256,35 @@ fn smart(d: &Detected) -> String {
             }
         }
         SmartSource::Scsi(s) => {
-            let _ = writeln!(o, "  {s:#?}");
+            let num = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+            let temp = |v: Option<i16>| v.map(|c| format!("{c} °C")).unwrap_or_else(|| "-".into());
+            let exception = match (s.ie_asc, s.ie_ascq) {
+                (None, _) => "-".to_string(),
+                (Some(0), _) => "none".into(),
+                (Some(0x5D), _) => "failure predicted".into(),
+                (Some(0x0B), _) => "warning".into(),
+                (Some(asc), q) => format!("ASC 0x{asc:02X}, ASCQ 0x{:02X}", q.unwrap_or(0)),
+            };
+            let rows: [(&str, String); 9] = [
+                ("Informational exception", exception),
+                ("Uncorrected read errors", num(s.uncorrected_read)),
+                ("Uncorrected write errors", num(s.uncorrected_write)),
+                ("Uncorrected verify errors", num(s.uncorrected_verify)),
+                ("Endurance used", s.percent_used.map(|p| format!("{p} %")).unwrap_or_else(|| "-".into())),
+                ("Temperature", temp(s.temperature_c)),
+                ("Reference temperature", temp(s.reference_temperature_c)),
+                ("Power-on hours", num(s.power_on_hours)),
+                ("Start/stop cycles", num(s.start_stop_cycles)),
+            ];
+            for (k, v) in rows {
+                let _ = writeln!(o, "  {k:<30} {v}");
+            }
         }
         SmartSource::None => {
-            let _ = writeln!(o, "  no SMART data (run as Administrator/root)");
+            let _ = writeln!(o, "  no SMART data{}", rights_hint());
+            for n in &d.notes {
+                let _ = writeln!(o, "  note: {n}");
+            }
         }
     }
     o
@@ -267,7 +303,7 @@ fn surface(pick: Option<u32>, quick: bool) -> ExitCode {
     let mut r = match dv_detect::open_reader(n) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("cannot open drive {n} for reading: {e} (run as Administrator/root)");
+            eprintln!("cannot open drive {n} for reading: {e}{}", rights_hint());
             return ExitCode::from(1);
         }
     };
@@ -308,7 +344,7 @@ fn bench(pick: Option<u32>) -> ExitCode {
     let mut r = match dv_detect::open_reader(n) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("cannot open drive {n} for reading: {e} (run as Administrator/root)");
+            eprintln!("cannot open drive {n} for reading: {e}{}", rights_hint());
             return ExitCode::from(1);
         }
     };
@@ -559,9 +595,14 @@ fn history(pick: Option<u32>, _args: &[String]) -> ExitCode {
         );
     }
     let samples: Vec<dv_core::life::Sample> = recs.iter().filter_map(|r| r.health.map(|h| dv_core::life::Sample { t_s: r.time_s, health: h })).collect();
+    let Some(health) = health_of(&d).health else {
+        // No health figure means no basis for an estimate; the estimator would treat the drive as new.
+        println!("estimated remaining lifetime: unknown (the drive reports no health data)");
+        return ExitCode::SUCCESS;
+    };
     let input = dv_core::LifetimeInput {
         power_on_seconds: d.drive.power_on_hours.unwrap_or(0).saturating_mul(3600),
-        health: health_of(&d).health,
+        health: Some(health),
         samples: &samples,
         thermal_penalty_days: 0,
     };
@@ -674,7 +715,11 @@ fn repair_cmd(pick: Option<u32>, args: &[String]) -> ExitCode {
         }
     };
     let Some(conf) = dv_safety::Confirmation::check(d.drive.id, &token, &typed) else {
-        eprintln!("confirmation does not match (expected the serial number, or {token} for a drive without one); nothing was written");
+        if id.serial.trim().is_empty() {
+            eprintln!("confirmation does not match (expected {token}); nothing was written");
+        } else {
+            eprintln!("confirmation does not match (expected the drive's serial number); nothing was written");
+        }
         return ExitCode::from(3);
     };
     let cap = dv_safety::Capability::confirmed(conf, dv_safety::Class::Destructive);

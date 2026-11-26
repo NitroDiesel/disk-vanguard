@@ -46,7 +46,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Area | Status | Notes |
 |---|---|---|
 | Windows detection (ATA, SMART IOCTL, SAT, SCSI, NVMe) | ✅ | Real NVMe hardware |
-| Linux detection (sysfs, SG_IO, NVMe ioctl) | ◐ | Real kernel 6.18 in QEMU with emulated NVMe and AHCI; no physical Linux machine yet |
+| Linux detection (sysfs, SG_IO, NVMe ioctl) | ◐ | Real kernel 6.18 in QEMU with emulated NVMe and AHCI; a Firecracker cloud VM (Ubuntu 24.04, kernel 6.18) with virtio disks; no physical Linux machine yet |
 | USB NVMe bridges (JMicron, ASMedia, Realtek) | ◐ | Unit tests against reference layouts |
 | Legacy USB-ATA bridges (six families) | ◐ | Unit tests only |
 | CSMI (Intel RST, AMD RAID SATA members), RST NVMe | ◐ | Unit tests only |
@@ -63,7 +63,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Reports with redaction | ✅ | |
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
-| Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. Its kernel and initramfs boot in QEMU (NVMe and SATA disks detected; smart, surface and the repair refusal checked from the shell). The ISO remaster is not yet tested (it needs `xorriso` on Linux), and it has not run on physical hardware |
+| Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. The kernel and initramfs, and the ISO itself under BIOS and under UEFI, boot in QEMU and list the NVMe and SATA disks with their health. Not yet run on physical hardware |
 | Tray agent, e-mail alerts | ☐ | |
 
 ## Still to verify on real hardware
@@ -101,6 +101,29 @@ The Overview page:
   only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-11-26, cloud Linux validation:** A cloud session ran [LINUX-VALIDATION.md](LINUX-VALIDATION.md) on a
+  Firecracker VM (Ubuntu 24.04, kernel 6.18, six virtio disks), and steps 5 and 6 inside a nested QEMU VM with the
+  Alpine 6.18 kernel and image-file disks only.
+  - Verified: 216 tests; every other CI gate; `benchfs`; the UEFI app under OVMF; `build.sh`, and the ISO booting
+    under BIOS and UEFI; surface scans of NVMe, IDE and virtio disks; with `scsi_debug`, the unreadable block at LBA
+    4660–4669 found, repair writing only those 10 LBAs × 5 attempts, refresh with 0 mismatches, and a wrong serial
+    and a mounted disk both refused with nothing written. No panics.
+  - Fixed from its report:
+    - Linux clippy error in `pcie_link`, which a Windows build never compiles. `ci/check.sh` now runs clippy for
+      the Linux target, not only a type-check.
+    - Virtio (`vd*`) and Xen (`xvd*`) disks were skipped. They are now listed via sysfs with a note: the serial
+      comes from `/sys/block/vdX/serial`, the PCI vendor id is not used as a name, and media type is unknown
+      (hypervisors report every disk as rotational).
+    - "Run as Administrator/root" was shown to processes that already have those rights (`dv_detect::elevated`).
+    - `dvg history` estimated "more than 1000 days" for a drive with no health data; it now says unknown.
+    - The pre-OS help banner was wider than the 80-column BIOS console.
+    - `dvg smart` printed SCSI health as a Rust debug dump; it is a table now.
+    - Transport errors in notes were debug dumps (`Device { a: 5, b: 32, c: 0 }`); they are plain text now.
+    - After a wrong confirmation on a drive with a serial, the message also offered the no-serial token.
+    - The scan average used wall time, including time outside reads, so it could fall below the minimum.
+    - Also: disks under 1 GB show in MB instead of "0.0 GB"; the `list` bus column fits "Unknown"; the Linux PCIe
+      link of an NVMe drive is read from `/sys/class/nvme/nvmeX/device`.
 
 - **2026-11-26, attribute history and drive details:**
   - **Attribute history.** A second bounded ring per drive (`<model>_<serial>.dva`, 2048 snapshots, about 650 KB)

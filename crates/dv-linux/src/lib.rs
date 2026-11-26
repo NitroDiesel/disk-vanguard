@@ -29,6 +29,8 @@ pub enum DevKind {
     Nvme,
     /// `mmcblkX`: eMMC / SD.
     Mmc,
+    /// `vdX` (virtio) or `xvdX` (Xen): a disk the hypervisor provides. It has no S.M.A.R.T. data of its own.
+    Virtual,
 }
 
 /// One whole-disk block device found in `/sys/block`.
@@ -66,6 +68,8 @@ pub fn enumerate_in(sysfs_block: &Path, dev: &Path) -> io::Result<Vec<BlockDevic
             DevKind::Nvme
         } else if name.starts_with("mmcblk") && !name.contains("boot") && !name.contains("rpmb") {
             DevKind::Mmc
+        } else if name.starts_with("vd") || name.starts_with("xvd") {
+            DevKind::Virtual
         } else {
             continue;
         };
@@ -77,17 +81,27 @@ pub fn enumerate_in(sysfs_block: &Path, dev: &Path) -> io::Result<Vec<BlockDevic
             _ => dev.join(&name),
         };
         let devdir = base.join("device");
-        let model = read_trim(&devdir.join("model")).unwrap_or_default();
-        let vendor = read_trim(&devdir.join("vendor")).unwrap_or_default();
+        let virtual_disk = kind == DevKind::Virtual;
+        let model = read_trim(&devdir.join("model")).filter(|m| !m.is_empty()).unwrap_or_else(|| match (virtual_disk, name.starts_with("xvd")) {
+            (true, true) => "Xen virtual disk".into(),
+            (true, false) => "Virtio disk".into(),
+            _ => String::new(),
+        });
+        // A virtio disk's `device/vendor` is the PCI vendor id ("0x1af4"), not a name.
+        let vendor = read_trim(&devdir.join("vendor")).filter(|v| !v.starts_with("0x")).unwrap_or_default();
+        // virtio-blk puts the serial next to the disk, not under `device`.
         let serial = read_trim(&devdir.join("serial"))
+            .or_else(|| read_trim(&base.join("serial")))
             .or_else(|| read_trim(&base.join("device/wwid")))
+            .filter(|s| !s.is_empty())
             .unwrap_or_default();
         out.push(BlockDevice {
             command_node,
             kind,
             size_bytes: sectors.saturating_mul(512),
             removable: read_trim(&base.join("removable")).as_deref() == Some("1"),
-            rotational: read_trim(&base.join("queue/rotational")).map(|s| s == "1"),
+            // Hypervisors report their disks as rotational whatever is behind them, so the flag means nothing there.
+            rotational: if virtual_disk { None } else { read_trim(&base.join("queue/rotational")).map(|s| s == "1") },
             model,
             vendor,
             serial,
@@ -97,6 +111,12 @@ pub fn enumerate_in(sysfs_block: &Path, dev: &Path) -> io::Result<Vec<BlockDevic
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// `true` when this process runs as root (effective uid 0).
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
 }
 
 /// Enumerates whole disks from `/sys/block`.
@@ -338,8 +358,26 @@ mod tests {
         mk("sda", "1953525168\n", "1\n", "WDC WD10EZEX\n");
         mk("nvme0n1", "1000215216\n", "0\n", "Samsung SSD 970 EVO Plus 500GB\n");
         fs::create_dir_all(blk.join("loop0")).unwrap();
+        // A virtio disk: no model file, the PCI vendor id as vendor, the serial beside the disk, rotational 1.
+        mk("vda", "2097152
+", "1
+", "");
+        fs::remove_file(blk.join("vda/device/model")).unwrap();
+        fs::write(blk.join("vda/device/vendor"), "0x1af4
+").unwrap();
+        fs::write(blk.join("vda/serial"), "FAKE-VIRTIO-01
+").unwrap();
+        mk("xvdb", "4194304
+", "1
+", "");
         let devs = enumerate_in(&blk, Path::new("/dev")).unwrap();
-        assert_eq!(devs.len(), 2);
+        assert_eq!(devs.len(), 4);
+        let vda = devs.iter().find(|d| d.name == "vda").unwrap();
+        assert_eq!((vda.kind, vda.model.as_str(), vda.vendor.as_str(), vda.serial.as_str()), (DevKind::Virtual, "Virtio disk", "", "FAKE-VIRTIO-01"));
+        assert_eq!((vda.rotational, vda.size_bytes, vda.command_node.clone()), (None, 2097152 * 512, PathBuf::from("/dev/vda")));
+        let xvdb = devs.iter().find(|d| d.name == "xvdb").unwrap();
+        assert_eq!((xvdb.kind, xvdb.model.as_str()), (DevKind::Virtual, "Xen virtual disk"));
+        let devs: Vec<_> = devs.into_iter().filter(|d| d.kind != DevKind::Virtual).collect();
         assert_eq!(devs[0].name, "nvme0n1");
         assert_eq!(devs[0].command_node, PathBuf::from("/dev/nvme0"));
         assert_eq!(devs[1].size_bytes, 1953525168 * 512);

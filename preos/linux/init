@@ -36,15 +36,15 @@ echo
 dvg info
 
 cat <<'EOF'
-------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------
  Disk Vanguard pre-OS. Nothing has been written to any disk.
 
-   dvg list | dvg info N | dvg smart N       health, identity, S.M.A.R.T.
-   dvg surface N --quick                     read-only surface scan (drop --quick for all)
-   dvg repair N repair --confirm SERIAL      rewrite only unreadable sectors (asks for the serial)
-   dvg help                                  every command
-   poweroff -f  |  reboot -f                 leave
-------------------------------------------------------------------------------------------
+   dvg list | dvg info N | dvg smart N   health, identity, S.M.A.R.T.
+   dvg surface N --quick                 read-only scan of 1% (all: no --quick)
+   dvg repair N repair --confirm SERIAL  rewrite only unreadable sectors
+   dvg help                              every command
+   poweroff -f  |  reboot -f             leave
+------------------------------------------------------------------------------
 EOF
 
 # A shell with a controlling terminal (so Ctrl+C stops a scan) on the console the kernel is using.
