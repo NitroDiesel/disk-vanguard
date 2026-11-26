@@ -102,6 +102,13 @@ The Overview page:
 
 ## Log
 
+- **2026-11-26, Windows installer and releases:** `installer/diskvanguard.iss` (Inno Setup 6) installs the desktop
+  app and `dvg` for all users, with optional desktop shortcut, PATH entry and background monitor; uninstalling stops
+  and removes the monitor task and the PATH entry and keeps the data folder. `.github/workflows/release.yml` builds it
+  for every `v*` tag, installs and uninstalls it silently on the runner as a test, adds a portable zip and SHA-256
+  checksums, and publishes the GitHub release (0.x as pre-release; notes from `docs/releases/<tag>.md`). The app
+  takes `--elevate` (the shortcuts pass it) to restart through the elevation prompt. Not code-signed yet.
+
 - **2026-11-26, cloud Linux validation:** A cloud session ran [LINUX-VALIDATION.md](LINUX-VALIDATION.md) on a
   Firecracker VM (Ubuntu 24.04, kernel 6.18, six virtio disks), and steps 5 and 6 inside a nested QEMU VM with the
   Alpine 6.18 kernel and image-file disks only.

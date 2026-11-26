@@ -64,6 +64,12 @@ A classic disk-utility layout. Disk cards with health and temperature bars sit o
 | **Reports** | Self-contained HTML, JSON or Markdown, with optional serial redaction for sharing |
 | **Interfaces** | Desktop GUI (`diskvanguard`) and a scriptable CLI (`dvg`) with JSON output |
 
+## Install
+
+Windows 10 and 11 (64-bit): download `DiskVanguard-<version>-setup-x64.exe` from
+[Releases](https://github.com/NitroDiesel/disk-vanguard/releases). A portable zip is there too. The files are not
+code-signed yet, so SmartScreen may warn; choose **More info**, then **Run anyway**. On Linux, build from source (below).
+
 ## Quick start
 
 ```text

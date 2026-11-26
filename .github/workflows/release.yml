@@ -1,0 +1,85 @@
+# Builds the Windows installer and portable zip for a version tag and publishes them as a GitHub release.
+# Push a tag such as v0.1.0 whose version matches Cargo.toml. Notes come from docs/releases/<tag>.md when it exists.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the crate version
+        shell: pwsh
+        run: |
+          $v = $env:TAG.TrimStart("v")
+          $crate = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($v -ne $crate) { throw "tag $env:TAG does not match Cargo.toml version $crate" }
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build
+        run: cargo build --release --locked -p dv-cli -p dv-gui
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$env:VERSION" installer\diskvanguard.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+
+      # Install silently, check the files, the version and PATH, then uninstall and check everything is gone.
+      - name: Test install and uninstall
+        shell: pwsh
+        run: |
+          $setup = "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "Disk Vanguard"
+          Start-Process $setup -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=addtopath", "/DIR=`"$dir`""
+          foreach ($f in "diskvanguard.exe", "dvg.exe", "unins000.exe", "LICENSE-MIT", "LICENSE-APACHE") {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "missing after install: $f" }
+          }
+          $out = & (Join-Path $dir "dvg.exe") --version
+          if ($out -notmatch [regex]::Escape($env:VERSION)) { throw "dvg --version printed '$out'" }
+          $envKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+          if ((Get-ItemProperty $envKey).Path -notlike "*$dir*") { throw "install folder not added to PATH" }
+          Start-Process (Join-Path $dir "unins000.exe") -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          # The uninstaller finishes from a temporary copy of itself; give it a moment.
+          for ($i = 0; $i -lt 30 -and (Test-Path (Join-Path $dir "dvg.exe")); $i++) { Start-Sleep 1 }
+          if (Test-Path (Join-Path $dir "dvg.exe")) { throw "files left after uninstall" }
+          if ((Get-ItemProperty $envKey).Path -like "*$dir*") { throw "install folder left in PATH" }
+          "install and uninstall OK"
+
+      - name: Portable zip and checksums
+        shell: pwsh
+        run: |
+          $out = "target\installer"
+          $zip = "$out\DiskVanguard-$env:VERSION-portable-x64.zip"
+          Compress-Archive -Path target\release\diskvanguard.exe, target\release\dvg.exe, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY.md -DestinationPath $zip
+          Get-ChildItem "$out\*.exe", $zip | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Out-File "$out\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "docs\releases\$env:TAG.md"
+          $flags = @("--title", "Disk Vanguard $env:VERSION")
+          if (Test-Path $notes) { $flags += @("--notes-file", $notes) } else { $flags += "--generate-notes" }
+          # 0.x versions are previews.
+          if ($env:VERSION.StartsWith("0.")) { $flags += "--prerelease" }
+          gh release create $env:TAG @flags `
+            "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe" `
+            "target\installer\DiskVanguard-$env:VERSION-portable-x64.zip" `
+            "target\installer\SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

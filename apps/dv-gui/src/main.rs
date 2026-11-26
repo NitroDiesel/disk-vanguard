@@ -438,6 +438,15 @@ impl soft::AppUi for App {
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    // `--elevate` (the installed shortcuts pass it): restart through the elevation prompt, since S.M.A.R.T. access needs
+    // Administrator rights. If the prompt is declined, the app carries on without them and says so.
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--elevate")
+        && !dv_win::elevation::is_elevated()
+        && std::env::current_exe().is_ok_and(|exe| dv_win::elevation::relaunch_elevated(&exe, ""))
+    {
+        return Ok(());
+    }
     let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)).and_then(|s| Tab::parse(s)).unwrap_or(Tab::Overview);
     let selected = args.iter().position(|a| a == "--select").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(0);
     let run = args.iter().position(|a| a == "--run").and_then(|i| args.get(i + 1)).and_then(|s| match s.as_str() {
