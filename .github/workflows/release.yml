@@ -76,8 +76,8 @@ jobs:
           $notes = "docs\releases\$env:TAG.md"
           $flags = @("--title", "Disk Vanguard $env:VERSION")
           if (Test-Path $notes) { $flags += @("--notes-file", $notes) } else { $flags += "--generate-notes" }
-          # 0.x versions are previews.
-          if ($env:VERSION.StartsWith("0.")) { $flags += "--prerelease" }
+          # A tag with a suffix (v0.2.0-rc1) is a pre-release; a plain version is a full release.
+          if ($env:VERSION.Contains("-")) { $flags += "--prerelease" }
           gh release create $env:TAG @flags `
             "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe" `
             "target\installer\DiskVanguard-$env:VERSION-portable-x64.zip" `
