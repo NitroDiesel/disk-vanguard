@@ -436,16 +436,59 @@ impl soft::AppUi for App {
     }
 }
 
+/// Restarts the app with Administrator (Windows) or root (Linux) rights through the system prompt, then exits this
+/// unprivileged copy. Never returns.
+#[cfg(windows)]
+fn restart_elevated(args: &[String]) -> ! {
+    // Windows command-line quoting: wrap arguments that need it, escape embedded quotes.
+    let params: Vec<String> = args[1..]
+        .iter()
+        .map(|a| if a.is_empty() || a.contains([' ', '\t', '"']) { format!("\"{}\"", a.replace('"', "\\\"")) } else { a.clone() })
+        .collect();
+    if let Ok(exe) = std::env::current_exe() {
+        // When the prompt is declined there is nothing to show: the app simply does not start.
+        dv_win::elevation::relaunch_elevated(&exe, &params.join(" "));
+    }
+    std::process::exit(0)
+}
+
+/// Restarts the app as root through polkit (`pkexec`, the password prompt GParted uses) and exits with its status.
+/// `pkexec` clears the environment, so the display variables are passed on through `env`. Never returns.
+#[cfg(target_os = "linux")]
+fn restart_elevated(args: &[String]) -> ! {
+    let Ok(exe) = std::env::current_exe() else { std::process::exit(1) };
+    let mut vars: Vec<String> = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| format!("{k}={v}")))
+        .collect();
+    // Without XAUTHORITY, X11 looks in ~/.Xauthority, and root's home is not the user's.
+    if std::env::var_os("XAUTHORITY").is_none()
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let xa = std::path::Path::new(&home).join(".Xauthority");
+        if xa.exists() {
+            vars.push(format!("XAUTHORITY={}", xa.display()));
+        }
+    }
+    match std::process::Command::new("pkexec").arg("env").args(&vars).arg(&exe).args(&args[1..]).status() {
+        // 126: the prompt was dismissed; 127: not authorized. Either way the app does not start.
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(_) => {
+            eprintln!("Disk Vanguard needs root rights. Install polkit (pkexec), or start it with: sudo {}", exe.display());
+            std::process::exit(1)
+        }
+    }
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    // `--elevate` (the installed shortcuts pass it): restart through the elevation prompt, since S.M.A.R.T. access needs
-    // Administrator rights. If the prompt is declined, the app carries on without them and says so.
-    #[cfg(windows)]
-    if args.iter().any(|a| a == "--elevate")
-        && !dv_win::elevation::is_elevated()
-        && std::env::current_exe().is_ok_and(|exe| dv_win::elevation::relaunch_elevated(&exe, ""))
-    {
-        return Ok(());
+    // Disk Vanguard always runs with full rights: S.M.A.R.T. and raw disk access need them. Without them it restarts
+    // through the system prompt (UAC on Windows, polkit's pkexec on Linux) and this copy exits; if the prompt is
+    // declined, the app does not start. Off-screen documentation captures (`--screenshot`) render once and close, so
+    // they skip this.
+    #[cfg(any(windows, target_os = "linux"))]
+    if !args.iter().any(|a| a == "--screenshot") && !dv_detect::elevated() {
+        restart_elevated(&args);
     }
     let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)).and_then(|s| Tab::parse(s)).unwrap_or(Tab::Overview);
     let selected = args.iter().position(|a| a == "--select").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(0);

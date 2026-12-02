@@ -54,9 +54,9 @@ Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-; --elevate asks for Administrator rights at start, which S.M.A.R.T. access needs.
-Name: "{group}\Disk Vanguard"; Filename: "{app}\diskvanguard.exe"; Parameters: "--elevate"
-Name: "{autodesktop}\Disk Vanguard"; Filename: "{app}\diskvanguard.exe"; Parameters: "--elevate"; Tasks: desktopicon
+; The app asks for Administrator rights itself every time it starts.
+Name: "{group}\Disk Vanguard"; Filename: "{app}\diskvanguard.exe"
+Name: "{autodesktop}\Disk Vanguard"; Filename: "{app}\diskvanguard.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NotOnPath(ExpandConstant('{app}'))

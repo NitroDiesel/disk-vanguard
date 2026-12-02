@@ -86,8 +86,9 @@ dvg watch --interval 300 --webhook https://ntfy.sh/my-disks
 dvg report --format html --out disks.html --redact
 ```
 
-Raw device access needs Administrator rights on Windows or root on Linux. Without them, Disk Vanguard still lists
-drives from the OS descriptor, and tells you what is missing.
+Raw device access needs Administrator rights on Windows or root on Linux. The desktop app asks for them every time it
+starts: the UAC prompt on Windows, the system password prompt (polkit) on Linux. If you decline, it does not start.
+Without them, the `dvg` command still lists drives from the OS descriptor, and tells you what is missing.
 
 Every command is described in [docs/CLI.md](docs/CLI.md).
 
