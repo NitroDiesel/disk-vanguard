@@ -50,7 +50,7 @@ Homepage: https://github.com/NitroDiesel/disk-vanguard
 Description: $summary
 $(printf '%s\n' "$description" | sed 's/^/ /')
 CONTROL
-dpkg-deb --root-owner-group --build "$deb" "$out/DiskVanguard-$ver-amd64.deb"
+dpkg-deb -Zxz --root-owner-group --build "$deb" "$out/DiskVanguard-$ver-amd64.deb"
 
 # Fedora / RHEL / openSUSE. RPM versions cannot contain '-', so a pre-release suffix becomes '~' (sorts earlier).
 rpmver=${ver//-/\~}
