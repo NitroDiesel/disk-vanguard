@@ -1,5 +1,5 @@
 ; Disk Vanguard Windows installer (Inno Setup 6).
-; Build: iscc /DAppVersion=0.1.0 /DBinDir=..\target\release installer\diskvanguard.iss
+; Build: iscc /DAppVersion=0.3.0 /DBinDir=..\target\release installer\diskvanguard.iss
 ; The release workflow (.github/workflows/release.yml) does this for every v* tag.
 
 #ifndef AppVersion
@@ -32,6 +32,8 @@ OutputBaseFilename=DiskVanguard-{#AppVersion}-setup-x64
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\icons\diskvanguard.ico
+WizardSmallImageFile=..\assets\installer\wizard-small-55.bmp,..\assets\installer\wizard-small-64.bmp,..\assets\installer\wizard-small-83.bmp,..\assets\installer\wizard-small-110.bmp
 UninstallDisplayIcon={app}\diskvanguard.exe
 UninstallDisplayName=Disk Vanguard {#AppVersion}
 VersionInfoVersion={#AppVersion}

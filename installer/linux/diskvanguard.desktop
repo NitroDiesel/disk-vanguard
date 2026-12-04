@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Disk Vanguard
+GenericName=Disk Health Monitor
+Comment=Check the health, temperature and speed of your drives
+Exec=diskvanguard
+Icon=diskvanguard
+Terminal=false
+Categories=System;Monitor;
+Keywords=disk;drive;SSD;NVMe;SMART;health;temperature;benchmark;
+StartupWMClass=diskvanguard

@@ -1,0 +1,2 @@
+// Windows resources: the program icon shown by Explorer, the Start menu and the taskbar.
+1 ICON "../../assets/icons/diskvanguard.ico"

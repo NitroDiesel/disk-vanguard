@@ -38,6 +38,8 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | `apps/dv-cli` | `dvg`, the scriptable CLI ([CLI.md](CLI.md)) |
 | `apps/dv-gui` | `diskvanguard`, the egui desktop app |
 | `preos/dv-uefi` | Read-only UEFI application, a separate workspace (target `x86_64-unknown-uefi`) |
+| `installer/` | Windows installer (`diskvanguard.iss`) and Linux packages (`linux/build.sh`: .deb, .rpm, .tar.gz) |
+| `assets/` | The logo (`brand/logo.jpg`), the emblem cut from it, and the icons made from the emblem |
 
 ## Feature status
 
@@ -102,7 +104,18 @@ The Overview page:
 
 ## Log
 
-- **2026-12-02, elevation at start:** The desktop app always runs with full rights, like Hard Disk Sentinel and
+- **2026-12-04, logo and Linux packages:** The owner's logo is in `assets/brand/logo.jpg` and heads the README. The
+  shield emblem was cut out of it (background keyed to transparent; the interior is protected by mirroring the
+  shield's left outline, because its navy matches the background) and rendered to `assets/icons`: a multi-size
+  `diskvanguard.ico` embedded into both executables through `build.rs` + `app.rc` (`embed-resource`, which needs
+  `rc.exe` from the Windows SDK), and PNGs from 16 to 512 px. The window and taskbar use the embedded icon on Windows;
+  on Linux the window carries the 64 px PNG (X11) and the app id `diskvanguard`, which matches the desktop file
+  (Wayland). The installer uses the icon and a small wizard image. `installer/linux/build.sh` builds a .deb, an .rpm
+  and a .tar.gz from release binaries; the release workflow builds them on Ubuntu 22.04, installs and removes the
+  .deb on Ubuntu and the .rpm in a Fedora container, and publishes them with the Windows files. The workflow can be
+  run by hand to build and test without publishing.
+
+- **2026-12-02, elevation at start:** The desktop app always runs with full rights, like other disk utilities and
   GParted. Started without them, it restarts itself through the UAC prompt (Windows, `ShellExecuteW` "runas") or
   polkit's `pkexec` (Linux, with the display variables passed through `env`), and the unprivileged copy exits. If
   the prompt is declined, the app does not start; there is no option to skip it. Only off-screen captures

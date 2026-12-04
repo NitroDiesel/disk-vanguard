@@ -1,10 +1,13 @@
-# Builds the Windows installer and portable zip for a version tag and publishes them as a GitHub release.
-# Push a tag such as v0.1.0 whose version matches Cargo.toml. Notes come from docs/releases/<tag>.md when it exists.
+# Builds the Windows installer and portable zip and the Linux .deb, .rpm and .tar.gz, tests installing and removing
+# each, and publishes them as a GitHub release. Push a tag such as v0.1.0 whose version matches Cargo.toml. Notes come
+# from docs/releases/<tag>.md when it exists. Running it by hand (workflow_dispatch) builds and tests without
+# publishing; the packages are kept as workflow artifacts.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -12,18 +15,17 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    env:
-      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check the tag matches the crate version
+      - name: Version
         shell: pwsh
         run: |
-          $v = $env:TAG.TrimStart("v")
           $crate = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ($v -ne $crate) { throw "tag $env:TAG does not match Cargo.toml version $crate" }
-          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}".TrimStart("v") -ne $crate) {
+            throw "tag ${{ github.ref_name }} does not match Cargo.toml version $crate"
+          }
+          "VERSION=$crate" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build
         run: cargo build --release --locked -p dv-cli -p dv-gui
@@ -58,28 +60,100 @@ jobs:
           if ((Get-ItemProperty $envKey).Path -like "*$dir*") { throw "install folder left in PATH" }
           "install and uninstall OK"
 
-      - name: Portable zip and checksums
+      - name: Portable zip
         shell: pwsh
         run: |
-          $out = "target\installer"
-          $zip = "$out\DiskVanguard-$env:VERSION-portable-x64.zip"
-          Compress-Archive -Path target\release\diskvanguard.exe, target\release\dvg.exe, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY.md -DestinationPath $zip
-          Get-ChildItem "$out\*.exe", $zip | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          } | Out-File "$out\SHA256SUMS.txt" -Encoding ascii
+          Compress-Archive -Path target\release\diskvanguard.exe, target\release\dvg.exe, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY.md `
+            -DestinationPath "target\installer\DiskVanguard-$env:VERSION-portable-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            target/installer/*.exe
+            target/installer/*.zip
+
+  linux:
+    # The oldest supported Ubuntu LTS: the binaries need the glibc they were built against or newer.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${{ github.ref_type }}" = tag ] && [ "${{ github.ref_name }}" != "v$crate" ]; then
+            echo "tag ${{ github.ref_name }} does not match Cargo.toml version $crate"; exit 1
+          fi
+          echo "VERSION=$crate" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked -p dv-cli -p dv-gui
+
+      - name: Build the packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q rpm desktop-file-utils
+          desktop-file-validate installer/linux/diskvanguard.desktop
+          installer/linux/build.sh "$VERSION"
+
+      # Install, check the files and the version, then remove and check everything is gone.
+      - name: Test the .deb (Ubuntu)
+        run: |
+          sudo apt-get install -y -q "./target/installer/DiskVanguard-$VERSION-amd64.deb"
+          for f in /usr/bin/diskvanguard /usr/bin/dvg /usr/share/applications/diskvanguard.desktop \
+                   /usr/share/icons/hicolor/256x256/apps/diskvanguard.png /usr/share/doc/diskvanguard/LICENSE-MIT; do
+            test -f "$f" || { echo "missing after install: $f"; exit 1; }
+          done
+          dvg --version | grep -F "$VERSION"
+          sudo apt-get remove -y -q diskvanguard
+          test ! -e /usr/bin/dvg || { echo "files left after removal"; exit 1; }
+          echo "deb install and removal OK"
+
+      - name: Test the .rpm (Fedora)
+        run: |
+          docker run --rm -v "$PWD/target/installer:/pkg:ro" fedora:latest sh -euc "
+            dnf install -y -q /pkg/DiskVanguard-$VERSION-x86_64.rpm
+            test -f /usr/share/applications/diskvanguard.desktop
+            dvg --version | grep -F '$VERSION'
+            dnf remove -y -q diskvanguard
+            test ! -e /usr/bin/dvg
+            echo 'rpm install and removal OK'"
+
+      - name: Test the .tar.gz
+        run: |
+          mkdir -p "$RUNNER_TEMP/tar" && tar -xzf "target/installer/DiskVanguard-$VERSION-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/tar"
+          "$RUNNER_TEMP/tar/DiskVanguard-$VERSION-linux-x86_64/bin/dvg" --version | grep -F "$VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            target/installer/*.deb
+            target/installer/*.rpm
+            target/installer/*.tar.gz
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Publish the release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $notes = "docs\releases\$env:TAG.md"
-          $flags = @("--title", "Disk Vanguard $env:VERSION")
-          if (Test-Path $notes) { $flags += @("--notes-file", $notes) } else { $flags += "--generate-notes" }
+          version=${TAG#v}
+          (cd dist && sha256sum * > ../SHA256SUMS.txt) && mv SHA256SUMS.txt dist/ && cat dist/SHA256SUMS.txt
+          flags=(--title "Disk Vanguard $version")
+          if [ -f "docs/releases/$TAG.md" ]; then flags+=(--notes-file "docs/releases/$TAG.md"); else flags+=(--generate-notes); fi
           # A tag with a suffix (v0.2.0-rc1) is a pre-release; a plain version is a full release.
-          if ($env:VERSION.Contains("-")) { $flags += "--prerelease" }
-          gh release create $env:TAG @flags `
-            "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe" `
-            "target\installer\DiskVanguard-$env:VERSION-portable-x64.zip" `
-            "target\installer\SHA256SUMS.txt"
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          case $version in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" "${flags[@]}" dist/*

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/brand/logo.jpg" alt="Disk Vanguard logo" width="560">
+
 # Disk Vanguard
 
 **Storage health, diagnostics and benchmarking for HDDs, SSDs, NVMe, USB enclosures and hardware RAID.**
@@ -66,9 +68,18 @@ A classic disk-utility layout. Disk cards with health and temperature bars sit o
 
 ## Install
 
-Windows 10 and 11 (64-bit): download `DiskVanguard-<version>-setup-x64.exe` from
-[Releases](https://github.com/NitroDiesel/disk-vanguard/releases). A portable zip is there too. The files are not
-code-signed yet, so SmartScreen may warn; choose **More info**, then **Run anyway**. On Linux, build from source (below).
+Download from [Releases](https://github.com/NitroDiesel/disk-vanguard/releases):
+
+| System | File |
+|---|---|
+| Windows 10 and 11 (64-bit) | `DiskVanguard-<version>-setup-x64.exe`, or the portable `.zip` |
+| Ubuntu, Debian, Linux Mint, Pop!_OS | `DiskVanguard-<version>-amd64.deb`: `sudo apt install ./DiskVanguard-<version>-amd64.deb` |
+| Fedora, RHEL, openSUSE | `DiskVanguard-<version>-x86_64.rpm`: `sudo dnf install ./DiskVanguard-<version>-x86_64.rpm` |
+| Any other 64-bit Linux | `DiskVanguard-<version>-linux-x86_64.tar.gz`: unpack and run `bin/diskvanguard`, or copy `bin` and `share` under `/usr/local` |
+
+The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 and later). They add Disk
+Vanguard to the application menu and put `dvg` on the path. The Windows files are not code-signed yet, so SmartScreen
+may warn; choose **More info**, then **Run anyway**.
 
 ## Quick start
 

@@ -323,6 +323,30 @@ impl From<egui_winit::accesskit_winit::Event> for UserEvent {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const APP_ID: &str = "diskvanguard";
+
+/// The program icon, embedded in the executable as resource 1 (see app.rc).
+#[cfg(windows)]
+fn window_icon() -> Option<winit::window::Icon> {
+    use winit::platform::windows::IconExtWindows;
+    winit::window::Icon::from_resource(1, None).ok()
+}
+
+/// The program icon for window managers that take it from the window (X11); Wayland uses the desktop file's.
+#[cfg(not(windows))]
+fn window_icon() -> Option<winit::window::Icon> {
+    let png = include_bytes!("../../../assets/icons/png/diskvanguard-64.png");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&png[..])).read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    winit::window::Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
 #[cfg(not(windows))]
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
@@ -377,7 +401,19 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             .with_inner_size(LogicalSize::new(self.opts.size[0], self.opts.size[1]))
             .with_min_inner_size(LogicalSize::new(self.opts.min_size[0], self.opts.min_size[1]))
             // AccessKit has to be attached before the window is first shown; it is shown after the first frame.
-            .with_visible(false);
+            .with_visible(false)
+            .with_window_icon(window_icon());
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs.with_taskbar_icon(window_icon());
+        }
+        // The name links the window to diskvanguard.desktop, which gives it its icon and name on Wayland.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, APP_ID, APP_ID);
+            attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, APP_ID, APP_ID);
+        }
         if self.opts.offscreen {
             attrs = attrs.with_position(PhysicalPosition::new(-4000, 0)).with_active(false);
             #[cfg(windows)]
