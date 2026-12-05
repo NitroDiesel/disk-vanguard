@@ -3,7 +3,7 @@
 The running record of what Disk Vanguard can do, what has been verified and how, and what is still open. Agents
 update this file at the end of every work session. Newest entries go first in the log.
 
-Last updated: 2026-11-26 (version 0.1, early).
+Last updated: 2026-12-05 (version 0.3).
 
 ## Goal
 
@@ -37,6 +37,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | `crates/dv-raid`, `crates/dv-report`, `crates/dv-history` | RAID CLIs, HTML/JSON/Markdown reports, ring-file history |
 | `apps/dv-cli` | `dvg`, the scriptable CLI ([CLI.md](CLI.md)) |
 | `apps/dv-gui` | `diskvanguard`, the egui desktop app |
+| `apps/dv-tray` | `diskvanguard-tray`, the unprivileged notification-area agent; it reads the monitor's `status.json` |
 | `preos/dv-uefi` | Read-only UEFI application, a separate workspace (target `x86_64-unknown-uefi`) |
 | `installer/` | Windows installer (`diskvanguard.iss`) and Linux packages (`linux/build.sh`: .deb, .rpm, .tar.gz) |
 | `assets/` | The logo (`brand/logo.jpg`), the emblem cut from it, and the icons made from the emblem |
@@ -66,7 +67,8 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
 | Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. The kernel and initramfs, and the ISO itself under BIOS and under UEFI, boot in QEMU and list the NVMe and SATA disks with their health. Not yet run on physical hardware |
-| Tray agent, e-mail alerts | ☐ | |
+| Tray agent (`diskvanguard-tray`) | ◐ | Windows: unit tests, `--self-test`, and a short real run (icon added, single instance). Linux: type-checked and clippy-clean from Windows only, never run |
+| E-mail alerts | ☐ | |
 
 ## Still to verify on real hardware
 
@@ -76,6 +78,8 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 4. Legacy USB-ATA bridges and USB NVMe bridges.
 5. A real NAS over SSH.
 6. macOS or BSD with smartmontools.
+7. The tray agent on a Linux desktop (StatusNotifierItem, notifications), with the monitor writing to
+   `/var/lib/disk-vanguard`.
 
 Cloud-session validation prompt: [LINUX-VALIDATION.md](LINUX-VALIDATION.md). The same list is in the README under "Needs testing"; keep the two in step.
 
@@ -103,6 +107,54 @@ The Overview page:
   only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-12-05, tray agent:** New program `diskvanguard-tray` (`apps/dv-tray`). It runs as the signed-in user and
+  never touches drives. The background monitor (`dvg watch`) is still the only process that reads them.
+  - **Status snapshot.** After every cycle `dvg watch` rewrites `status.json` in the data directory (write to
+    `status.json.tmp`, then rename). It holds a format version, the cycle time, the interval, and per drive the index,
+    model, serial, health, condition (good/warning/critical/unknown), temperature, temperature state, problem count
+    and that cycle's `notify::changes` events. The type and `write_status`/`read_status` are in
+    `dv_report::status`, with serde (new dependency of dv-report).
+  - **Linux data directory.** As root, `data_dir()` is now `/var/lib/disk-vanguard` (`dv_report::SYSTEM_DATA_DIR`)
+    instead of `$HOME/.local/share/...`. The systemd unit has `ProtectHome=yes`, so the service could not write to
+    `/root` before. The unit gains `StateDirectory=disk-vanguard` and `StateDirectoryMode=0755`, and the monitor
+    makes its files 0644 when it runs as root. `DVG_DATA` still overrides everything; `XDG_DATA_HOME` applies to
+    other users. The desktop app runs as root, so it now also reads and writes `/var/lib/disk-vanguard`; history
+    it kept in `/root/.local/share/disk-vanguard` before is not moved.
+  - **`dvg service install` on Windows** now also runs the task once (`schtasks /Run`), like `systemctl enable
+    --now`, so the monitor starts without a reboot.
+  - **The tray.** Re-reads the snapshot every 15 s. The icon is a rounded square, green, amber, red or grey (no data),
+    with the hottest drive's temperature drawn in a built-in 3 × 5 pixel font, scaled to the size Windows asks for
+    (16, 20, 24 or 32 px; any size works). The tooltip has one line per drive and fits Windows' 127 characters by
+    shortening model names, then by "+N more". Grey and "The background monitor is not running" when the file is
+    missing or older than 3 × interval + 60 s; the menu then offers "Set up background monitor…", which runs `dvg
+    service install` through UAC (`ShellExecuteW` "runas") or `pkexec`. "Open Disk Vanguard" starts the desktop app,
+    which asks for elevation itself. "Start at login" writes the HKCU `Run` value "Disk Vanguard Tray" or
+    `~/.config/autostart/diskvanguard-tray.desktop`. New events give one notification per snapshot: a balloon
+    (shown as a toast) on Windows, `org.freedesktop.Notifications` on Linux. One copy per session: a named mutex
+    (`Local\DiskVanguardTray`) or the D-Bus name `org.diskvanguard.Tray`.
+  - **Windows code** is in `dv_win::tray`: a hidden top-level window (so it gets "TaskbarCreated" and re-adds the
+    icon when Explorer restarts), `Shell_NotifyIconW` with `NOTIFYICON_VERSION_4`, `TrackPopupMenu` with
+    `TPM_RETURNCMD`, `CreateIcon` from RGBA, the mutex and the `Run` value. The window procedure only queues events;
+    the caller's loop is `Tray::next_event`. Per-monitor DPI awareness is set at start.
+  - **Linux code** uses `ksni` 0.3.8 (async-io + blocking features, no tokio) and zbus 5, both pure Rust; the only
+    build script in the tree is `embed-resource`, as for `dvg`.
+  - **Packaging.** The installer has an unchecked task "Show drive status in the notification area (starts with
+    Windows)": it writes the HKLM `Run` value, also sets up the monitor, and starts the tray as the original
+    (unelevated) user. Uninstalling closes running trays (`taskkill /IM`), removes the HKLM value and the
+    uninstalling user's HKCU value. A user can turn the all-users start off from the menu; that leaves
+    `%APPDATA%\DiskVanguard\tray-autostart-off`, and a copy started with `--autostart` then exits. The .deb, .rpm and
+    .tar.gz ship `/usr/bin/diskvanguard-tray`; the release workflow builds `-p dv-tray` and checks the file in the
+    Windows install test and the .deb, .rpm and .tar.gz tests.
+  - **Verified:** unit tests (snapshot round trip and staleness, data-directory rules, the unit text, view, tooltip
+    fitting, notification de-duplication, icon rendering at every size, menu); `--self-test` with and without a
+    snapshot; the icons as PNGs, checked by eye; on Windows 11 the real tray started with a fake snapshot, stayed up,
+    and a second copy exited at once (stopped by PID afterwards). `ci/check.sh` passes, including Linux clippy for
+    dv-tray.
+  - **Not verified:** the menu, toasts, "TaskbarCreated" and DPI changes by hand; the installer (Inno Setup is not
+    installed here, so the script was not compiled); anything on Linux at run time (StatusNotifierItem hosts,
+    notifications, `pkexec`, the systemd state directory). MSRV 1.88 was not built (no 1.88 toolchain installed);
+    `slice::as_chunks` and let chains need 1.88, which is the declared MSRV.
 
 - **2026-12-05, licence:** The owner chose the MIT License alone. `LICENSE-MIT` became `LICENSE` (the file GitHub
   detects), `LICENSE-APACHE` was removed, and the crates, the installer (`LICENSE.txt`), the Linux packages and the

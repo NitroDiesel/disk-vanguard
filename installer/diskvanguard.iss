@@ -46,10 +46,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 Name: "addtopath"; Description: "Add the dvg command line tool to PATH"; Flags: unchecked
 Name: "monitor"; Description: "Check drive health in the background every 10 minutes (starts with Windows)"; Flags: unchecked
+; The tray shows what the monitor records, so choosing it sets up the monitor as well (see [Run]).
+Name: "tray"; Description: "Show drive status in the notification area (starts with Windows)"; Flags: unchecked
 
 [Files]
 Source: "{#BinDir}\diskvanguard.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\dvg.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\diskvanguard-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 ; Installed as .txt so Windows opens it with a double-click.
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
@@ -62,13 +65,19 @@ Name: "{autodesktop}\Disk Vanguard"; Filename: "{app}\diskvanguard.exe"; Tasks: 
 
 [Registry]
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NotOnPath(ExpandConstant('{app}'))
+; Starts the tray for every user at sign-in. A user can turn it off for themselves from the tray menu.
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Disk Vanguard Tray"; ValueData: """{app}\diskvanguard-tray.exe"" --autostart"; Flags: uninsdeletevalue; Tasks: tray
 
 [Run]
-Filename: "{app}\dvg.exe"; Parameters: "service install"; StatusMsg: "Setting up the background monitor..."; Flags: runhidden; Tasks: monitor
+Filename: "{app}\dvg.exe"; Parameters: "service install"; StatusMsg: "Setting up the background monitor..."; Flags: runhidden; Tasks: monitor or tray
+; Start the tray now, as the signed-in user rather than elevated like the installer.
+Filename: "{app}\diskvanguard-tray.exe"; Flags: nowait runasoriginaluser; Tasks: tray
 ; The installer already runs elevated, so the app started here has S.M.A.R.T. access.
 Filename: "{app}\diskvanguard.exe"; Description: "Start Disk Vanguard"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; Close running trays (every session) so the program file can be removed. Harmless when none runs.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM diskvanguard-tray.exe"; Flags: runhidden; RunOnceId: "StopTray"
 ; Stop and remove the background monitor if it was set up, so its files can be removed. Harmless when it was not.
 Filename: "{sys}\schtasks.exe"; Parameters: "/End /TN ""{#MonitorTask}"""; Flags: runhidden; RunOnceId: "EndMonitor"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""{#MonitorTask}"" /F"; Flags: runhidden; RunOnceId: "DeleteMonitor"
@@ -94,6 +103,9 @@ var
   Path, Dir: string;
   P: Integer;
 begin
+  { The tray's own "Start at login" value for the user who uninstalls; the all-users value goes with [Registry]. }
+  if CurUninstallStep = usUninstall then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Disk Vanguard Tray');
   if CurUninstallStep <> usPostUninstall then
     exit;
   if not RegQueryStringValue(HKLM, EnvKey, 'Path', Path) then

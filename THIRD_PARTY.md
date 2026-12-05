@@ -6,7 +6,7 @@
 |---|---|---|
 | [Geist and Geist Mono](https://github.com/vercel/geist-font) | GUI typefaces | SIL Open Font License 1.1 (`apps/dv-gui/assets/fonts/LICENSE-Geist-OFL.txt`) |
 | [Phosphor Icons](https://github.com/phosphor-icons/core), Light weight | GUI icon font | MIT (`apps/dv-gui/assets/fonts/LICENSE-Phosphor-MIT.txt`) |
-| Rust crates listed in `Cargo.lock` | Libraries | Each crate's own licence (MIT, Apache-2.0 or compatible). `cargo about` or `cargo license` produces the full list. |
+| Rust crates listed in `Cargo.lock` | Libraries | Each crate's own licence (MIT, Apache-2.0 or compatible; `ksni`, the Linux tray icon, is Unlicense). `cargo about` or `cargo license` produces the full list. |
 
 ## Reference implementations
 

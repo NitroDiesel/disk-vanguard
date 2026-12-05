@@ -40,6 +40,7 @@ pub mod rstnvme;
 pub mod usbnvme;
 pub mod scsi;
 pub mod smart;
+pub mod tray;
 
 pub use ata::AtaPassThrough;
 pub use enumerate::{

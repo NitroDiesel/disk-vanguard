@@ -35,6 +35,7 @@ page shows where it already does that, and where those mature tools are still ah
 | Alerts | ✅ webhook (Slack/Discord/Teams/ntfy) and custom command, from the desktop app or the background monitor, with a log of past changes per disk | ✅ mail, sound, event log | — | — |
 | Daily data written / read charts | ✅ NVMe and SATA SSDs | — | — | — |
 | Boot-time background monitor | ✅ scheduled task / systemd | ✅ resident tray | — | — |
+| Notification-area status icon | ◐ `diskvanguard-tray`: worst state and hottest temperature on the icon, one line per drive, notifications; runs unprivileged and reads the monitor's results. Windows run briefly on a real desktop; Linux (StatusNotifierItem) not yet run | ✅ temperature icons per drive | — | — |
 | Reports | ✅ HTML / JSON / Markdown, serial redaction | ◐ text copy | ◐ text copy | ◐ text output |
 | Scriptable CLI with JSON | ✅ `dvg` | — | — | ◐ smartctl itself |
 | Default-deny command safety gate | ✅ | — | — | — |

@@ -15,6 +15,7 @@ members = [
     "crates/dv-raid",
     "apps/dv-cli",
     "apps/dv-gui",
+    "apps/dv-tray",
 ]
 
 [workspace.package]

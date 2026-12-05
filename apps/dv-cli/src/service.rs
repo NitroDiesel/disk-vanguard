@@ -33,6 +33,11 @@ pub fn windows_install_args(exe: &str, args: &[String]) -> Vec<String> {
     ]
 }
 
+/// `schtasks` arguments to start the task now, so the monitor runs without waiting for the next boot.
+pub fn windows_run_args() -> Vec<String> {
+    vec!["/Run".into(), "/TN".into(), TASK_NAME.into()]
+}
+
 pub fn windows_uninstall_args() -> Vec<String> {
     vec!["/Delete".into(), "/TN".into(), TASK_NAME.into(), "/F".into()]
 }
@@ -40,7 +45,7 @@ pub fn windows_uninstall_args() -> Vec<String> {
 /// systemd unit text.
 pub fn systemd_unit(exe: &str, args: &[String]) -> String {
     format!(
-        "[Unit]\nDescription=Disk Vanguard storage monitor\nAfter=local-fs.target\n\n[Service]\nType=simple\nExecStart={exe} {}\nRestart=on-failure\nNice=10\nIOSchedulingClass=idle\nProtectHome=yes\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=Disk Vanguard storage monitor\nAfter=local-fs.target\n\n[Service]\nType=simple\nExecStart={exe} {}\nRestart=on-failure\nNice=10\nIOSchedulingClass=idle\nProtectHome=yes\nNoNewPrivileges=yes\nStateDirectory=disk-vanguard\nStateDirectoryMode=0755\n\n[Install]\nWantedBy=multi-user.target\n",
         args.join(" ")
     )
 }
@@ -58,5 +63,8 @@ mod tests {
         let u = systemd_unit("/usr/bin/dvg", &a);
         assert!(u.contains("ExecStart=/usr/bin/dvg watch --interval 300 --webhook https://ntfy.sh/x"));
         assert!(u.contains("NoNewPrivileges=yes"));
+        // The root service keeps its files in /var/lib/disk-vanguard (ProtectHome hides /root), readable by users.
+        assert!(u.contains("StateDirectory=disk-vanguard\nStateDirectoryMode=0755\n"));
+        assert_eq!(windows_run_args(), ["/Run", "/TN", TASK_NAME]);
     }
 }

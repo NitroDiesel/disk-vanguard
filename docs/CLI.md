@@ -19,7 +19,7 @@ RAID members start at 1000, and remote (SSH) disks at 2000.
 | `dvg watch [--interval S] [--once] [--exec CMD] [--webhook URL] [--remote HOST]… [--sudo]` | Polls every drive and appends to history. Alerts on a health drop, a status change, new problem sectors or temperature over the limit. Each `--remote` adds a NAS or server, whose disks get history and alerts like local ones | read-only |
 | `dvg history N` | Recorded samples and the remaining-lifetime estimate | — |
 | `dvg report [--format html\|json\|md] [--out FILE] [--redact]` | A full report. `--redact` replaces serials with a short non-reversible tag | read-only |
-| `dvg service install [--interval S] [--webhook URL]` | Registers `dvg watch` at boot: a Windows scheduled task (SYSTEM), or the `disk-vanguard.service` systemd unit | — |
+| `dvg service install [--interval S] [--webhook URL]` | Registers `dvg watch` at boot and starts it now: a Windows scheduled task (SYSTEM), or the `disk-vanguard.service` systemd unit | — |
 | `dvg service uninstall` | Removes exactly what `install` created | — |
 
 ## Alerts
@@ -40,8 +40,29 @@ Use `--sudo` when the host allows only root to run smartctl; it runs `sudo -n`, 
 
 ## Data location
 
-History files (`*.dvh`) live in `$DVG_DATA`. If that is not set, they live in `%ProgramData%\DiskVanguard` on Windows
-and in `$XDG_DATA_HOME/disk-vanguard` (or `~/.local/share/disk-vanguard`) on Linux.
+History files (`*.dvh`) live in `$DVG_DATA`. If that is not set, they live in `%ProgramData%\DiskVanguard` on Windows.
+On Linux, root (the monitor service, and the desktop app, which always runs as root) uses `/var/lib/disk-vanguard`;
+other users use `$XDG_DATA_HOME/disk-vanguard` (or `~/.local/share/disk-vanguard`). Files written by root are readable
+by every user.
+
+`dvg watch` also rewrites `status.json` there after every cycle: the time, the interval, and per drive the health,
+status, temperature, problem count and that cycle's alerts. The tray agent reads it.
+
+## Tray agent
+
+`diskvanguard-tray` runs as the signed-in user and only reads `status.json`; it never opens a drive. The icon is
+green, amber or red for the worst drive and shows the hottest drive's temperature; it is grey when the status is
+missing or older than three intervals plus a minute, which means the monitor is not running. Its menu opens the
+desktop app, lists the drives, sets up the monitor when needed (`dvg service install` through the UAC prompt or
+`pkexec`), and turns **Start at login** on or off (the per-user `Run` value "Disk Vanguard Tray" on Windows,
+`~/.config/autostart/diskvanguard-tray.desktop` on Linux). New alerts in a snapshot appear once as a desktop
+notification.
+
+| Option | What it does |
+|---|---|
+| `--autostart` | Used by the sign-in entries. Exits at once if the user turned **Start at login** off while the installer's all-users entry remains |
+| `--self-test` | Prints what the tray would show (state, tooltip, menu) and the icon as text, then exits. Changes nothing |
+| `--version` | Prints the version |
 
 ## Drive database
 

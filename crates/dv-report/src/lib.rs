@@ -2,6 +2,7 @@
 //! machine-readable JSON, and Markdown for issue trackers. Serial numbers can be redacted for public sharing.
 
 pub mod notify;
+pub mod status;
 
 use std::fmt::Write as _;
 
@@ -290,21 +291,56 @@ fn html(drives: &[Detected], o: &Options) -> String {
     s
 }
 
-/// Where history files live: `DVG_DATA` if set; otherwise `%ProgramData%\DiskVanguard` on Windows, and
-/// `$XDG_DATA_HOME/disk-vanguard` or `~/.local/share/disk-vanguard` elsewhere. The CLI and the desktop app share it.
+/// The data directory of the system-wide monitor on Linux (`StateDirectory=disk-vanguard` in its systemd unit).
+pub const SYSTEM_DATA_DIR: &str = "/var/lib/disk-vanguard";
+
+/// Where history files and the monitor's status live: `DVG_DATA` if set; otherwise `%ProgramData%\DiskVanguard` on
+/// Windows; [`SYSTEM_DATA_DIR`] when running as root elsewhere (the monitor service, and the desktop app, which always
+/// runs as root); and `$XDG_DATA_HOME/disk-vanguard` or `~/.local/share/disk-vanguard` for other users. The CLI, the
+/// desktop app and the tray agent share it.
 pub fn data_dir() -> std::path::PathBuf {
+    let var = std::env::var_os;
+    let root = !cfg!(windows) && dv_detect::elevated();
+    data_dir_from(var("DVG_DATA"), cfg!(windows), var("ProgramData"), root, var("XDG_DATA_HOME"), var("HOME"))
+}
+
+/// [`data_dir`] from its inputs, so the rules can be tested without touching the environment.
+fn data_dir_from(
+    dvg: Option<std::ffi::OsString>,
+    windows: bool,
+    program_data: Option<std::ffi::OsString>,
+    root: bool,
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> std::path::PathBuf {
     use std::path::PathBuf;
-    if let Some(d) = std::env::var_os("DVG_DATA") {
+    if let Some(d) = dvg {
         return PathBuf::from(d);
     }
-    if cfg!(windows) {
-        let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        return base.join("DiskVanguard");
+    if windows {
+        return program_data.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join("DiskVanguard");
     }
-    if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
+    if root {
+        return PathBuf::from(SYSTEM_DATA_DIR);
+    }
+    if let Some(x) = xdg {
         return PathBuf::from(x).join("disk-vanguard");
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/disk-vanguard")).unwrap_or_else(|| PathBuf::from("/var/lib/disk-vanguard"))
+    home.map(|h| PathBuf::from(h).join(".local/share/disk-vanguard")).unwrap_or_else(|| PathBuf::from(SYSTEM_DATA_DIR))
+}
+
+/// Makes a file (0644) or directory (0755) readable by every user, so a tray agent running as the signed-in user can
+/// read what the root monitor wrote. Errors are ignored: the owner can still read it. Does nothing on Windows, where
+/// `%ProgramData%` already lets users read.
+pub fn share_readable(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o755 } else { 0o644 };
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// The history file of a drive, inside [`data_dir`].
@@ -530,6 +566,21 @@ pub fn history_record(d: &Detected, r: &HealthReport, time_s: u64) -> dv_history
     }
 }
 
+/// A drive's line in the monitor's status snapshot.
+pub fn drive_status(d: &Detected, r: &HealthReport, t: &dv_core::TempReport, events: Vec<String>) -> status::DriveStatus {
+    status::DriveStatus {
+        index: d.index,
+        model: d.drive.identity.model.clone(),
+        serial: d.drive.identity.serial.clone(),
+        health: r.health,
+        condition: r.status().into(),
+        temp_c: d.drive.temperature_c,
+        temp_state: t.state.into(),
+        problems: problems(&d.drive),
+        events,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,6 +614,19 @@ mod tests {
         assert_eq!(Format::parse("xml"), None);
         assert_eq!(redact("A"), redact("A"));
         assert_ne!(redact("A"), redact("B"));
+    }
+
+    #[test]
+    fn data_dir_rules() {
+        let o = |s: &str| Some(std::ffi::OsString::from(s));
+        let p = std::path::PathBuf::from;
+        assert_eq!(data_dir_from(o("/x"), false, None, true, o("/xdg"), o("/home/u")), p("/x"));
+        assert_eq!(data_dir_from(None, true, o(r"D:\PD"), false, None, None), p(r"D:\PD").join("DiskVanguard"));
+        // Root (the monitor service) uses the system directory even when HOME or XDG_DATA_HOME is set.
+        assert_eq!(data_dir_from(None, false, None, true, o("/xdg"), o("/root")), p(SYSTEM_DATA_DIR));
+        assert_eq!(data_dir_from(None, false, None, false, o("/xdg"), o("/home/u")), p("/xdg").join("disk-vanguard"));
+        assert_eq!(data_dir_from(None, false, None, false, None, o("/home/u")), p("/home/u").join(".local/share/disk-vanguard"));
+        assert_eq!(data_dir_from(None, false, None, false, None, None), p(SYSTEM_DATA_DIR));
     }
 
     #[test]

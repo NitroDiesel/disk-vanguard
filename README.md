@@ -63,8 +63,9 @@ A classic disk-utility layout. Disk cards with health and temperature bars sit o
 | **History** | Ring file per drive with per-record CRC-32. Health and temperature timeline. Lifetime estimate from a robust trend fit |
 | **Alerts** | Health drop, status change, new problem sectors, temperature over limit. Delivered to a webhook (Slack, Discord, Teams, ntfy, any JSON endpoint) or to your own command |
 | **Service** | `dvg service install` registers a boot-time monitor: a SYSTEM scheduled task on Windows, a hardened systemd unit on Linux |
+| **Tray agent** | `diskvanguard-tray` shows the monitor's latest results in the notification area: an icon coloured by the worst drive state with the hottest drive's temperature on it, one line per drive in the tooltip and menu, and a desktop notification when something gets worse. It runs as the signed-in user and never touches drives. Windows 10 and 11, and Linux desktops with StatusNotifierItem support (KDE Plasma, Xfce, Cinnamon, MATE, LXQt; GNOME with the AppIndicator extension) |
 | **Reports** | Self-contained HTML, JSON or Markdown, with optional serial redaction for sharing |
-| **Interfaces** | Desktop GUI (`diskvanguard`) and a scriptable CLI (`dvg`) with JSON output |
+| **Interfaces** | Desktop GUI (`diskvanguard`), a tray agent (`diskvanguard-tray`) and a scriptable CLI (`dvg`) with JSON output |
 
 ## Install
 
@@ -80,6 +81,11 @@ Download from [Releases](https://github.com/NitroDiesel/disk-vanguard/releases):
 The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 and later). They add Disk
 Vanguard to the application menu and put `dvg` on the path. The Windows files are not code-signed yet, so SmartScreen
 may warn; choose **More info**, then **Run anyway**.
+
+For drive status in the notification area, tick **Show drive status in the notification area** in the Windows
+installer; it also sets up the background monitor the tray reads from. On Linux, run `sudo dvg service install` once,
+then start `diskvanguard-tray` and tick **Start at login** in its menu. If the monitor is not running, the tray icon is
+grey and its menu offers to set it up.
 
 ## Quick start
 
@@ -152,6 +158,8 @@ thing:
 - [ ] **Physical boots** of the UEFI app (`preos/dv-uefi`) and the bootable Linux image (`preos/linux`) on real
       firmware, not only QEMU.
 - [ ] **macOS or BSD** with smartmontools installed.
+- [ ] **The tray agent on a Linux desktop** (KDE Plasma, GNOME with the AppIndicator extension, Xfce), with the
+      monitor service writing to `/var/lib/disk-vanguard`.
 
 To help, run `dvg list`, `dvg info N` and `dvg report --format md --redact` on the hardware, then open an issue with
 the output. `--redact` hides serial numbers. Read-only commands are safe on any disk; repair and self-test commands do
@@ -199,7 +207,7 @@ It has not yet been run on physical hardware.
 
 ### Coming soon
 
-- Tray agent and e-mail alerts.
+- E-mail alerts.
 
 ## License
 

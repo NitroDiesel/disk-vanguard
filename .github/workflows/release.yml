@@ -28,7 +28,7 @@ jobs:
           "VERSION=$crate" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build
-        run: cargo build --release --locked -p dv-cli -p dv-gui
+        run: cargo build --release --locked -p dv-cli -p dv-gui -p dv-tray
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
@@ -46,7 +46,7 @@ jobs:
           $setup = "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe"
           $dir = Join-Path $env:RUNNER_TEMP "Disk Vanguard"
           Start-Process $setup -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=addtopath", "/DIR=`"$dir`""
-          foreach ($f in "diskvanguard.exe", "dvg.exe", "unins000.exe", "LICENSE.txt") {
+          foreach ($f in "diskvanguard.exe", "dvg.exe", "diskvanguard-tray.exe", "unins000.exe", "LICENSE.txt") {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "missing after install: $f" }
           }
           $out = & (Join-Path $dir "dvg.exe") --version
@@ -63,7 +63,7 @@ jobs:
       - name: Portable zip
         shell: pwsh
         run: |
-          Compress-Archive -Path target\release\diskvanguard.exe, target\release\dvg.exe, README.md, LICENSE, THIRD_PARTY.md `
+          Compress-Archive -Path target\release\diskvanguard.exe, target\release\dvg.exe, target\release\diskvanguard-tray.exe, README.md, LICENSE, THIRD_PARTY.md `
             -DestinationPath "target\installer\DiskVanguard-$env:VERSION-portable-x64.zip"
 
       - uses: actions/upload-artifact@v4
@@ -88,7 +88,7 @@ jobs:
           echo "VERSION=$crate" >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked -p dv-cli -p dv-gui
+        run: cargo build --release --locked -p dv-cli -p dv-gui -p dv-tray
 
       - name: Build the packages
         run: |
@@ -101,13 +101,15 @@ jobs:
       - name: Test the .deb (Ubuntu)
         run: |
           sudo apt-get install -y -q "./target/installer/DiskVanguard-$VERSION-amd64.deb"
-          for f in /usr/bin/diskvanguard /usr/bin/dvg /usr/share/applications/diskvanguard.desktop \
+          for f in /usr/bin/diskvanguard /usr/bin/dvg /usr/bin/diskvanguard-tray /usr/share/applications/diskvanguard.desktop \
                    /usr/share/icons/hicolor/256x256/apps/diskvanguard.png /usr/share/doc/diskvanguard/LICENSE; do
             test -f "$f" || { echo "missing after install: $f"; exit 1; }
           done
           dvg --version | grep -F "$VERSION"
+          diskvanguard-tray --version | grep -F "$VERSION"
           sudo apt-get remove -y -q diskvanguard
           test ! -e /usr/bin/dvg || { echo "files left after removal"; exit 1; }
+          test ! -e /usr/bin/diskvanguard-tray || { echo "tray left after removal"; exit 1; }
           echo "deb install and removal OK"
 
       - name: Test the .rpm (Fedora)
@@ -115,15 +117,19 @@ jobs:
           docker run --rm -v "$PWD/target/installer:/pkg:ro" fedora:latest sh -euc "
             dnf install -y -q /pkg/DiskVanguard-$VERSION-x86_64.rpm
             test -f /usr/share/applications/diskvanguard.desktop
+            test -x /usr/bin/diskvanguard-tray
             dvg --version | grep -F '$VERSION'
+            diskvanguard-tray --version | grep -F '$VERSION'
             dnf remove -y -q diskvanguard
             test ! -e /usr/bin/dvg
+            test ! -e /usr/bin/diskvanguard-tray
             echo 'rpm install and removal OK'"
 
       - name: Test the .tar.gz
         run: |
           mkdir -p "$RUNNER_TEMP/tar" && tar -xzf "target/installer/DiskVanguard-$VERSION-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/tar"
           "$RUNNER_TEMP/tar/DiskVanguard-$VERSION-linux-x86_64/bin/dvg" --version | grep -F "$VERSION"
+          "$RUNNER_TEMP/tar/DiskVanguard-$VERSION-linux-x86_64/bin/diskvanguard-tray" --version | grep -F "$VERSION"
 
       - uses: actions/upload-artifact@v4
         with:

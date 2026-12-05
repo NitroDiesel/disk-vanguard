@@ -15,6 +15,7 @@ mkdir -p "$out"
 stage=$work/stage/usr
 install -Dm755 "$bin/diskvanguard" "$stage/bin/diskvanguard"
 install -Dm755 "$bin/dvg" "$stage/bin/dvg"
+install -Dm755 "$bin/diskvanguard-tray" "$stage/bin/diskvanguard-tray"
 install -Dm644 installer/linux/diskvanguard.desktop "$stage/share/applications/diskvanguard.desktop"
 for s in 16 24 32 48 64 128 256 512; do
   install -Dm644 "assets/icons/png/diskvanguard-$s.png" "$stage/share/icons/hicolor/${s}x$s/apps/diskvanguard.png"
@@ -24,7 +25,8 @@ install -Dm644 -t "$stage/share/doc/diskvanguard" README.md LICENSE THIRD_PARTY.
 summary="Storage health, diagnostics and benchmarking for HDDs, SSDs and NVMe"
 description="Reads S.M.A.R.T. data from ATA, NVMe and SCSI drives and turns it into an explained health score, tracks
 temperature and history, and runs read-only surface scans, benchmarks and self-tests. Includes the desktop app
-(diskvanguard) and the command line tool (dvg)."
+(diskvanguard), the command line tool (dvg) and a tray agent that shows drive status in the
+notification area (diskvanguard-tray)."
 
 # Portable archive: bin/ and share/, to run in place or copy under /usr/local.
 tarname=DiskVanguard-$ver-linux-x86_64
@@ -32,7 +34,7 @@ cp -a "$stage" "$work/$tarname"
 tar -C "$work" -czf "$out/$tarname.tar.gz" --owner=0 --group=0 "$tarname"
 
 # Debian / Ubuntu. The C library version comes from the newest glibc symbol the binaries use.
-glibc=$(objdump -T "$bin/diskvanguard" "$bin/dvg" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+glibc=$(objdump -T "$bin/diskvanguard" "$bin/dvg" "$bin/diskvanguard-tray" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
 deb=$work/deb
 mkdir -p "$deb/DEBIAN"
 cp -a "$work/stage/usr" "$deb/usr"
@@ -75,6 +77,7 @@ cp -a "$work/stage/." %{buildroot}/
 %files
 /usr/bin/diskvanguard
 /usr/bin/dvg
+/usr/bin/diskvanguard-tray
 /usr/share/applications/diskvanguard.desktop
 /usr/share/icons/hicolor/*/apps/diskvanguard.png
 /usr/share/doc/diskvanguard

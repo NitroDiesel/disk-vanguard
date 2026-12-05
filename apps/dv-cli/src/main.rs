@@ -485,7 +485,14 @@ fn watch(args: &[String]) -> ExitCode {
     eprintln!("dvg watch: every {interval} s, history in {}", dir.display());
     let hosts: Vec<&str> = args.windows(2).filter(|w| w[0] == "--remote").map(|w| w[1].as_str()).collect();
     let sudo = args.iter().any(|a| a == "--sudo");
+    // As root (the Linux service) the files go to /var/lib/disk-vanguard; signed-in users' tray agents read them.
+    let share = !cfg!(windows) && dv_detect::elevated();
+    if share {
+        dv_report::share_readable(&dir);
+    }
     loop {
+        let started = now_s();
+        let mut drives = Vec::new();
         let mut all = detect_all();
         for (i, h) in hosts.iter().enumerate() {
             match remote_drives(h, sudo, i as u32) {
@@ -515,7 +522,12 @@ fn watch(args: &[String]) -> ExitCode {
             if let Err(e) = dv_report::record_attributes(&d, cur.time_s) {
                 eprintln!("attribute history: {e}");
             }
+            if share {
+                dv_report::share_readable(&path);
+                dv_report::share_readable(&dv_report::attr_history_path(&d));
+            }
             let events = prev.map(|p| dv_report::notify::changes(&p, &cur, t.state)).unwrap_or_default();
+            drives.push(dv_report::drive_status(&d, &r, &t, events.clone()));
             let when = now_s();
             println!(
                 "[{when}] drive {} {}: health {} temp {} {}",
@@ -538,6 +550,11 @@ fn watch(args: &[String]) -> ExitCode {
                     eprintln!("webhook failed: {e}");
                 }
             }
+        }
+        // The tray agent shows this snapshot; it never reads drives itself.
+        let snapshot = dv_report::status::Snapshot { version: dv_report::status::VERSION, time_s: started, interval_s: interval, drives };
+        if let Err(e) = dv_report::status::write_status(&dir, &snapshot) {
+            eprintln!("status file in {}: {e}", dir.display());
         }
         if once {
             return ExitCode::SUCCESS;
@@ -636,7 +653,11 @@ fn service_cmd(args: &[String]) -> ExitCode {
         }
     };
     match (action, cfg!(windows)) {
-        ("install", true) => run("schtasks", &service::windows_install_args(&exe, &wargs)),
+        // Start it right away too, like `systemctl enable --now`, so the tray agent has data without a reboot.
+        ("install", true) => match run("schtasks", &service::windows_install_args(&exe, &wargs)) {
+            ExitCode::SUCCESS => run("schtasks", &service::windows_run_args()),
+            failed => failed,
+        },
         ("uninstall", true) => run("schtasks", &service::windows_uninstall_args()),
         ("install", false) => match std::fs::write(service::UNIT_PATH, service::systemd_unit(&exe, &wargs)) {
             Ok(()) => run("systemctl", &["enable".into(), "--now".into(), "disk-vanguard.service".into()]),

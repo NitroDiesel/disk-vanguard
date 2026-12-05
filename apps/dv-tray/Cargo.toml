@@ -1,0 +1,31 @@
+[package]
+name = "dv-tray"
+description = "diskvanguard-tray: drive status from the background monitor in the notification area"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "diskvanguard-tray"
+path = "src/main.rs"
+
+[dependencies]
+dv-report.workspace = true
+
+# Win32 calls live in dv-win (dv_win::tray); this crate has no unsafe code.
+[target.'cfg(windows)'.dependencies]
+dv-win.workspace = true
+
+# StatusNotifierItem and notifications over D-Bus, pure Rust (no C libraries, so it cross-checks from any host).
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+png = "0.18"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+embed-resource = "3.0.12"
