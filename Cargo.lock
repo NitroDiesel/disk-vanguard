@@ -750,7 +750,7 @@ checksum = "edf234dd1594d6dd434a8fb8cada51ddbbc593e40e4a01556a0b31c62da2775b"
 
 [[package]]
 name = "dv-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-core",
  "dv-detect",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "dv-compat"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-core",
  "dv-proto",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "dv-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-proto",
  "dv-safety",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "dv-detect"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-compat",
  "dv-core",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "dv-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-compat",
  "dv-core",
@@ -818,11 +818,11 @@ dependencies = [
 
 [[package]]
 name = "dv-history"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "dv-linux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-proto",
  "dv-safety",
@@ -832,11 +832,11 @@ dependencies = [
 
 [[package]]
 name = "dv-proto"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "dv-raid"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-core",
  "serde_json",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "dv-report"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-core",
  "dv-detect",
@@ -855,14 +855,14 @@ dependencies = [
 
 [[package]]
 name = "dv-safety"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-proto",
 ]
 
 [[package]]
 name = "dv-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-linux",
  "dv-safety",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "dv-transport"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-proto",
  "dv-safety",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "dv-tray"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-report",
  "dv-win",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "dv-win"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dv-proto",
  "dv-safety",

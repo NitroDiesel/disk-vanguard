@@ -1,5 +1,5 @@
 ; Disk Vanguard Windows installer (Inno Setup 6).
-; Build: iscc /DAppVersion=0.3.0 /DBinDir=..\target\release installer\diskvanguard.iss
+; Build: iscc /DAppVersion=0.4.0 /DBinDir=..\target\release installer\diskvanguard.iss
 ; The release workflow (.github/workflows/release.yml) does this for every v* tag.
 
 #ifndef AppVersion

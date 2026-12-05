@@ -108,6 +108,9 @@ The Overview page:
 
 ## Log
 
+- **2026-12-06, release 0.4.0:** The tray agent and the MIT-only licence, released as v0.4.0. Notes in
+  `docs/releases/v0.4.0.md`, including how to move root history from `/root/.local/share` on Linux.
+
 - **2026-12-05, tray agent:** New program `diskvanguard-tray` (`apps/dv-tray`). It runs as the signed-in user and
   never touches drives. The background monitor (`dvg watch`) is still the only process that reads them.
   - **Status snapshot.** After every cycle `dvg watch` rewrites `status.json` in the data directory (write to
