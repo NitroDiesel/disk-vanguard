@@ -203,5 +203,5 @@ It has not yet been run on physical hardware.
 
 ## License
 
-Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See
+Licensed under the [MIT License](LICENSE). See
 [THIRD_PARTY.md](THIRD_PARTY.md) for the fonts, the icons and the reference implementations.

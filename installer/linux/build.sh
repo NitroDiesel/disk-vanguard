@@ -19,7 +19,7 @@ install -Dm644 installer/linux/diskvanguard.desktop "$stage/share/applications/d
 for s in 16 24 32 48 64 128 256 512; do
   install -Dm644 "assets/icons/png/diskvanguard-$s.png" "$stage/share/icons/hicolor/${s}x$s/apps/diskvanguard.png"
 done
-install -Dm644 -t "$stage/share/doc/diskvanguard" README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY.md
+install -Dm644 -t "$stage/share/doc/diskvanguard" README.md LICENSE THIRD_PARTY.md
 
 summary="Storage health, diagnostics and benchmarking for HDDs, SSDs and NVMe"
 description="Reads S.M.A.R.T. data from ATA, NVMe and SCSI drives and turns it into an explained health score, tracks
@@ -59,7 +59,7 @@ Name: diskvanguard
 Version: $rpmver
 Release: 1
 Summary: $summary
-License: MIT OR Apache-2.0
+License: MIT
 URL: https://github.com/NitroDiesel/disk-vanguard
 Recommends: polkit
 %global debug_package %{nil}

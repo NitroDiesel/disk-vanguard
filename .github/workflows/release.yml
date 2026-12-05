@@ -46,7 +46,7 @@ jobs:
           $setup = "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe"
           $dir = Join-Path $env:RUNNER_TEMP "Disk Vanguard"
           Start-Process $setup -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=addtopath", "/DIR=`"$dir`""
-          foreach ($f in "diskvanguard.exe", "dvg.exe", "unins000.exe", "LICENSE-MIT", "LICENSE-APACHE") {
+          foreach ($f in "diskvanguard.exe", "dvg.exe", "unins000.exe", "LICENSE.txt") {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "missing after install: $f" }
           }
           $out = & (Join-Path $dir "dvg.exe") --version
@@ -63,7 +63,7 @@ jobs:
       - name: Portable zip
         shell: pwsh
         run: |
-          Compress-Archive -Path target\release\diskvanguard.exe, target\release\dvg.exe, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY.md `
+          Compress-Archive -Path target\release\diskvanguard.exe, target\release\dvg.exe, README.md, LICENSE, THIRD_PARTY.md `
             -DestinationPath "target\installer\DiskVanguard-$env:VERSION-portable-x64.zip"
 
       - uses: actions/upload-artifact@v4
@@ -102,7 +102,7 @@ jobs:
         run: |
           sudo apt-get install -y -q "./target/installer/DiskVanguard-$VERSION-amd64.deb"
           for f in /usr/bin/diskvanguard /usr/bin/dvg /usr/share/applications/diskvanguard.desktop \
-                   /usr/share/icons/hicolor/256x256/apps/diskvanguard.png /usr/share/doc/diskvanguard/LICENSE-MIT; do
+                   /usr/share/icons/hicolor/256x256/apps/diskvanguard.png /usr/share/doc/diskvanguard/LICENSE; do
             test -f "$f" || { echo "missing after install: $f"; exit 1; }
           done
           dvg --version | grep -F "$VERSION"

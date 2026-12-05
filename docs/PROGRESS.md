@@ -104,6 +104,10 @@ The Overview page:
 
 ## Log
 
+- **2026-12-05, licence:** The owner chose the MIT License alone. `LICENSE-MIT` became `LICENSE` (the file GitHub
+  detects), `LICENSE-APACHE` was removed, and the crates, the installer (`LICENSE.txt`), the Linux packages and the
+  README say MIT. Dependencies keep their own licences (THIRD_PARTY.md).
+
 - **2026-12-04, logo and Linux packages:** The owner's logo is in `assets/brand/logo.jpg` and heads the README. The
   shield emblem was cut out of it (background keyed to transparent; the interior is protected by mirroring the
   shield's left outline, because its navy matches the background) and rendered to `assets/icons`: a multi-size

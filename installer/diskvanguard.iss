@@ -26,7 +26,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 ChangesEnvironment=yes
-LicenseFile=..\LICENSE-MIT
+LicenseFile=..\LICENSE
 OutputDir=..\target\installer
 OutputBaseFilename=DiskVanguard-{#AppVersion}-setup-x64
 Compression=lzma2/max
@@ -51,8 +51,8 @@ Name: "monitor"; Description: "Check drive health in the background every 10 min
 Source: "{#BinDir}\diskvanguard.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\dvg.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+; Installed as .txt so Windows opens it with a double-click.
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
