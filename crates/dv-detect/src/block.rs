@@ -22,6 +22,9 @@ mod imp {
     pub fn open(index: u32) -> io::Result<Reader> {
         let h = dv_win::DeviceHandle::physical_drive(index, dv_win::Access::Read)?;
         let size = disk_length(&h)?;
+        if size == 0 {
+            return Err(io::Error::other("unknown or empty disk size"));
+        }
         Ok(Reader { raw: RawReader::open_physical(index)?, buf: AlignedBuf::new(MAX_IO)?, size })
     }
 
@@ -49,6 +52,9 @@ mod imp {
     pub fn open(index: u32) -> io::Result<Reader> {
         let devs = dv_linux::enumerate()?;
         let d = devs.get(index as usize).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if d.size_bytes == 0 {
+            return Err(io::Error::other("unknown or empty disk size"));
+        }
         let node = std::path::Path::new("/dev").join(&d.name);
         Ok(Reader { raw: RawReader::open(&node, d.size_bytes)?, buf: AlignedBuf::new(MAX_IO)? })
     }

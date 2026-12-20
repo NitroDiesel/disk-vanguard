@@ -63,30 +63,44 @@ impl Member {
 }
 
 fn find(names: &[&str], dirs: &[&str]) -> Option<PathBuf> {
-    let mut c: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).flat_map(|d| names.iter().map(move |n| d.join(n))).collect()).unwrap_or_default();
+    let mut c: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).flat_map(|d| names.iter().map(move |n| d.join(n))).collect()).unwrap_or_default();
     for d in dirs {
         for n in names {
             c.push(Path::new(d).join(n));
         }
     }
-    c.into_iter().find(|p| p.is_file())
+    c.into_iter().find(|p| p.is_absolute() && p.is_file())
 }
 
 fn run(exe: &Path, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(exe).args(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let start = std::time::Instant::now();
+    let timeout = Duration::from_secs(60);
+    // Drain while the tool runs. A controller inventory can exceed the OS pipe buffer.
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        const LIMIT: u64 = 8 << 20;
+        let mut out = Vec::new();
+        if stdout.take(LIMIT + 1).read_to_end(&mut out).is_ok() && out.len() as u64 <= LIMIT {
+            let _ = tx.send(out);
+        }
+    });
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() > Duration::from_secs(60) => {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => return None,
         }
     }
-    String::from_utf8(child.wait_with_output().ok()?.stdout).ok()
+    String::from_utf8(rx.recv_timeout(timeout.saturating_sub(start.elapsed())).ok()?).ok()
 }
 
 /// Every member any installed tool reports.
@@ -244,6 +258,17 @@ mod tests {
         assert_eq!(m[0].temperature_c, Some(31));
         assert!(!m[0].smart_alert);
         assert!(m[1].smart_alert);
+    }
+
+    #[test]
+    fn inventory_larger_than_the_pipe_is_drained_while_running() {
+        // Re-run this test binary as a hardware-free helper.
+        if std::env::args().any(|s| s == "--nocapture") {
+            print!("{}", "x".repeat(256 * 1024));
+            return;
+        }
+        let out = run(&std::env::current_exe().unwrap(), &["--exact", "tests::inventory_larger_than_the_pipe_is_drained_while_running", "--nocapture"]).unwrap();
+        assert!(out.len() >= 256 * 1024);
     }
 
     #[test]

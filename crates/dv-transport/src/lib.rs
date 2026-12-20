@@ -69,7 +69,20 @@ pub trait AtaTransport: Target {
     /// Authorizes then sends. `buf` must be at least the command's data length. Returns registers and bytes moved.
     fn send_ata(&mut self, cmd: &AtaCommand, buf: &mut [u8], cap: Option<&Capability>) -> Result<(AtaStatus, usize)> {
         authorize(Command::Ata(cmd), self.device_id(), cap)?;
-        self.raw_ata(cmd, buf)
+        let (status, n) = self.raw_ata(cmd, buf)?;
+        // A SAT bridge can return a valid status descriptor for a rejected command.
+        if status.status & 0x21 != 0 {
+            return Err(Error::Device { a: status.status, b: status.error, c: 0 });
+        }
+        if let dv_proto::DataDir::In(len) = cmd.data
+            && (n != len as usize || n > buf.len()) {
+            return Err(Error::BadResponse("incomplete ATA data"));
+        }
+        if (*cmd == AtaCommand::smart_read_data() || *cmd == AtaCommand::smart_read_thresholds())
+            && (buf[..n].iter().all(|&b| b == 0) || buf[..n].iter().copied().fold(0u8, u8::wrapping_add) != 0) {
+            return Err(Error::BadResponse("invalid SMART sector or checksum"));
+        }
+        Ok((status, n))
     }
 }
 
@@ -89,7 +102,19 @@ pub trait NvmeTransport: Target {
 
     fn send_nvme(&mut self, cmd: &AdminCommand, buf: &mut [u8], cap: Option<&Capability>) -> Result<(Completion, usize)> {
         authorize(Command::Nvme(cmd), self.device_id(), cap)?;
-        self.raw_nvme(cmd, buf)
+        let (completion, n) = self.raw_nvme(cmd, buf)?;
+        if completion.status != 0 {
+            return Err(Error::Device { a: 0, b: 0, c: completion.status });
+        }
+        if let dv_proto::DataDir::In(len) = cmd.data {
+            if n != len as usize || n > buf.len() {
+                return Err(Error::BadResponse("incomplete NVMe data"));
+            }
+            if *cmd == AdminCommand::smart_health_log() && buf[..n].iter().all(|&b| b == 0) {
+                return Err(Error::BadResponse("empty NVMe health log"));
+            }
+        }
+        Ok((completion, n))
     }
 }
 
@@ -190,6 +215,36 @@ mod tests {
         let mut b = [0u8; 512];
         b[54..70].copy_from_slice(b"AMPLE SKIDSIRVE "); // byte-swapped model text
         b
+    }
+
+    #[test]
+    fn rejects_corrupt_smart_sectors_before_health_scoring() {
+        let mut data = [0u8; 512];
+        data[0] = 1;
+        let cmd = AtaCommand::smart_read_data();
+        let replies = [Reply::Ata { command: cmd.command, feature: cmd.feature, data: &data, status: AtaStatus::default() }];
+        let mut t = Fixture::new(DeviceId(7), &replies);
+        assert!(matches!(t.send_ata(&cmd, &mut [0; 512], None), Err(Error::BadResponse(_))));
+    }
+
+    #[test]
+    fn device_failures_override_successful_transport() {
+        let id = identify_bytes();
+        for status in [0x51, 0x70] {
+            let reply = [Reply::Ata { command: 0xec, feature: 0, data: &id, status: AtaStatus { status, ..Default::default() } }];
+            let mut t = Fixture::new(DeviceId(1), &reply);
+            assert!(matches!(t.send_ata(&AtaCommand::identify(), &mut [0; 512], None), Err(Error::Device { .. })));
+        }
+        struct Failed;
+        impl Target for Failed {
+            fn device_id(&self) -> DeviceId { DeviceId(1) }
+        }
+        impl NvmeTransport for Failed {
+            fn raw_nvme(&mut self, _: &AdminCommand, b: &mut [u8]) -> Result<(Completion, usize)> {
+                Ok((Completion { status: 1, dw0: 0 }, b.len()))
+            }
+        }
+        assert!(matches!(Failed.send_nvme(&AdminCommand::identify_controller(), &mut [0; 4096], None), Err(Error::Device { .. })));
     }
 
     #[test]

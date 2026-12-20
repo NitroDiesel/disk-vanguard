@@ -49,6 +49,10 @@ impl fmt::Debug for DeviceHandle {
 impl DeviceHandle {
     /// Opens `path` (for example `\\.\PhysicalDrive0`) with shared read/write and `OPEN_EXISTING`.
     pub fn open(path: &str, access: Access) -> io::Result<Self> {
+        Self::open_with_flags(path, access, 0)
+    }
+
+    pub(crate) fn open_with_flags(path: &str, access: Access, flags: u32) -> io::Result<Self> {
         let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
         // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call; the security attributes and
         // template handle are null, which CreateFileW accepts.
@@ -59,7 +63,7 @@ impl DeviceHandle {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 ptr::null(),
                 OPEN_EXISTING,
-                0,
+                flags,
                 ptr::null_mut(),
             )
         };
@@ -82,6 +86,23 @@ impl DeviceHandle {
     /// Opens the same path again, possibly with other access rights.
     pub fn reopen(&self, access: Access) -> io::Result<Self> {
         Self::open(&self.path, access)
+    }
+
+    /// Duplicate the kernel handle without resolving a possibly reassigned disk number.
+    pub(crate) fn duplicate(&self) -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut raw = ptr::null_mut();
+        // SAFETY: the process pseudo-handle is valid as source and destination, self owns
+        // the live source, and raw receives a separately owned handle on success.
+        let ok = unsafe {
+            let process = GetCurrentProcess();
+            DuplicateHandle(process, self.raw, process, &mut raw, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { raw, path: self.path.clone(), access: self.access })
     }
 
     pub fn path(&self) -> &str {

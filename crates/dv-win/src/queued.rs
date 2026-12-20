@@ -18,7 +18,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_SHARE_WRITE, FILE_SHARE_DELETE, OPEN_EXISTING, ReOpenFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
 
@@ -56,6 +56,22 @@ impl QueuedFile {
                 ptr::null_mut(),
             )
         };
+        Self::attach(file)
+    }
+
+    /// A distinct overlapped handle to the file created by the coordinator, even if its path changes.
+    pub fn from_file(original: &std::fs::File, write: bool) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        let access = if write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ };
+        // SAFETY: original is live for the call. On success ReOpenFile returns a new owned handle.
+        let file = unsafe {
+            ReOpenFile(original.as_raw_handle(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)
+        };
+        Self::attach(file)
+    }
+
+    fn attach(file: HANDLE) -> io::Result<Self> {
         if file == INVALID_HANDLE_VALUE || file.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -75,7 +91,7 @@ impl QueuedFile {
     /// number of completed requests and the sum of their latencies. Offsets and `block` must be multiples of the
     /// sector size, and inside the file.
     pub fn run(
-        &self,
+        self,
         depth: usize,
         block: usize,
         mut fill: impl FnMut(usize, &mut [u8]),
@@ -100,7 +116,10 @@ impl QueuedFile {
 
         // Starts request `i` at the next offset. Returns false when submission failed (the error is recorded).
         let mut submit = |i: usize, outstanding: &mut usize, error: &mut Option<io::Error>| -> bool {
-            let (off, write) = next();
+            let Ok((off, write)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut next)) else {
+                error.get_or_insert_with(|| io::Error::other("benchmark offset callback failed"));
+                return false;
+            };
             // SAFETY: `i < depth`, so `base.add(i)` is inside `reqs`, which outlives every request (see `run`'s drain
             // loop). The request is not in flight (it was just created or just completed), so we may reset it.
             let r = unsafe { &mut *base.add(i) };
@@ -147,9 +166,7 @@ impl QueuedFile {
                 // No request completed: a timeout or a port failure. Cancel the rest and keep waiting for them.
                 // SAFETY: reads the calling thread's last-error value; no preconditions.
                 let timeout = unsafe { GetLastError() } == WAIT_TIMEOUT;
-                if !timeout {
-                    error.get_or_insert_with(io::Error::last_os_error);
-                }
+                error.get_or_insert_with(|| if timeout { io::ErrorKind::TimedOut.into() } else { io::Error::last_os_error() });
                 // SAFETY: a null OVERLAPPED cancels every request this process has on the handle.
                 unsafe { CancelIoEx(self.file, ptr::null()) };
                 stalls += 1;
@@ -162,11 +179,16 @@ impl QueuedFile {
                 continue;
             }
             outstanding -= 1;
+            stalls = 0;
             // SAFETY: every OVERLAPPED we submit is the first field of a `Req` inside `reqs` (repr(C)), so the pointer
             // the port returns is that request's address.
             let idx = unsafe { (done as *mut Req).offset_from(base) } as usize;
             if ok == 0 {
                 error.get_or_insert_with(io::Error::last_os_error);
+                continue;
+            }
+            if bytes != len {
+                error.get_or_insert_with(|| io::Error::other("short queued I/O completion"));
                 continue;
             }
             // SAFETY: `idx` identifies a request in `reqs` whose completion was just dequeued.
@@ -180,7 +202,7 @@ impl QueuedFile {
         drop(reqs);
         drop(bufs);
         match error {
-            Some(e) if ops == 0 => Err(e),
+            Some(e) => Err(e),
             _ => Ok((ops, busy)),
         }
     }
@@ -229,7 +251,6 @@ mod tests {
             )
             .unwrap();
         assert!(ops >= 200, "{ops}");
-        drop(f);
         let data = std::fs::read(&path).unwrap();
         assert!(data[..4096].iter().all(|&b| b != 0), "first block was written");
         let f = QueuedFile::open(&path, false).unwrap();
@@ -251,7 +272,6 @@ mod tests {
             )
             .unwrap();
         assert!(ops >= 500);
-        drop(f);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

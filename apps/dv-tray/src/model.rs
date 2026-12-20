@@ -6,7 +6,7 @@ use dv_report::status::{Condition, DriveStatus, Snapshot, TempWord};
 /// The icon colour: the worst state of any drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    /// Grey: no snapshot, an old one (the monitor stopped), or no drives.
+    /// Grey: no snapshot, an old one (the monitor stopped), no drives, or none that could be read.
     NoData,
     /// Green.
     Ok,
@@ -35,6 +35,7 @@ struct Line {
     head: String,
     model: String,
     tail: String,
+    level: Level,
 }
 
 impl Line {
@@ -59,6 +60,8 @@ fn drive_level(d: &DriveStatus) -> Level {
     match (d.condition, d.temp_state) {
         (Condition::Critical, _) | (_, TempWord::Critical) => Level::Problem,
         (Condition::Warning, _) | (_, TempWord::Warning) => Level::Warning,
+        // Nothing is known about it, which is not the same as healthy.
+        (Condition::Unknown, TempWord::Unknown) => Level::NoData,
         _ => Level::Ok,
     }
 }
@@ -75,12 +78,13 @@ fn drive_line(d: &DriveStatus) -> Line {
         parts.push("no health data".into());
     }
     let mut tail = format!(": {}", parts.join(" · "));
-    match drive_level(d) {
+    let level = drive_level(d);
+    match level {
         Level::Problem => tail.push_str(" (problem)"),
         Level::Warning => tail.push_str(" (warning)"),
         _ => {}
     }
-    Line { head: format!("Disk {} ", d.index), model: d.model.trim().to_string(), tail }
+    Line { head: format!("Disk {} ", d.index), model: d.model.trim().to_string(), tail, level }
 }
 
 /// The view of `snapshot` at time `now_s` (Unix seconds).
@@ -103,22 +107,24 @@ pub fn view(snapshot: Option<&Snapshot>, now_s: u64) -> View {
 
 impl View {
     /// The tooltip, at most `max` characters (Windows allows 127). Model names are shortened first; drives that
-    /// still do not fit are summed up as "+N more".
+    /// still do not fit are summed up as "+N more". The worst drives come first, so they are never the ones left out.
     pub fn tooltip(&self, max: usize) -> String {
         if self.drives.is_empty() {
             return shorten(&format!("Disk Vanguard\n{}", self.lines.join("\n")), max);
         }
-        let n = self.drives.len();
+        let mut drives: Vec<&Line> = self.drives.iter().collect();
+        drives.sort_by_key(|l| std::cmp::Reverse(l.level));
+        let n = drives.len();
         for keep in (1..=n).rev() {
             let more = if keep < n { format!("\n+{} more", n - keep) } else { String::new() };
-            let fixed: usize = self.drives[..keep].iter().map(|l| l.head.chars().count() + l.tail.chars().count()).sum::<usize>()
+            let fixed: usize = drives[..keep].iter().map(|l| l.head.chars().count() + l.tail.chars().count()).sum::<usize>()
                 + (keep - 1)
                 + more.chars().count();
-            let longest = self.drives[..keep].iter().map(|l| l.model.chars().count()).max().unwrap_or(0);
+            let longest = drives[..keep].iter().map(|l| l.model.chars().count()).max().unwrap_or(0);
             // The largest model length that fits, but never below 8 characters unless the names are that short.
-            let budget = (0..=longest).rev().find(|&m| fixed + self.drives[..keep].iter().map(|l| l.model.chars().count().min(m)).sum::<usize>() <= max);
+            let budget = (0..=longest).rev().find(|&m| fixed + drives[..keep].iter().map(|l| l.model.chars().count().min(m)).sum::<usize>() <= max);
             if let Some(m) = budget.filter(|&m| m >= 8.min(longest)) {
-                let text: Vec<String> = self.drives[..keep].iter().map(|l| l.text(m)).collect();
+                let text: Vec<String> = drives[..keep].iter().map(|l| l.text(m)).collect();
                 return text.join("\n") + &more;
             }
         }
@@ -140,13 +146,13 @@ pub struct Note {
 #[derive(Debug, Default)]
 pub struct Notifier {
     seen: Option<u64>,
-    hot: std::collections::HashMap<String, String>,
+    /// Per drive (its serial field, or its number when that is empty): 1 warning, 2 critical.
+    hot: std::collections::HashMap<String, u8>,
 }
 
-/// A temperature alert without its figures ("temperature 56°C (Warning)" -> "temperature °C (Warning)"), so the same
-/// state at a slightly different temperature counts as already announced.
-fn temp_key(event: &str) -> Option<String> {
-    event.starts_with("temperature").then(|| event.chars().filter(|c| !c.is_ascii_digit()).collect())
+/// How bad a temperature alert is ("temperature 56°C (Warning)" is 1, "(Critical)" is 2); `None` for other events.
+fn temp_rank(event: &str) -> Option<u8> {
+    event.starts_with("temperature").then(|| if event.contains("(Critical)") { 2 } else { 1 })
 }
 
 impl Notifier {
@@ -160,13 +166,14 @@ impl Notifier {
         let mut hit: Vec<(&DriveStatus, Vec<&str>)> = Vec::new();
         for d in &s.drives {
             let mut new = Vec::new();
+            let key = if d.serial.trim().is_empty() { d.index.to_string() } else { d.serial.clone() };
             for e in &d.events {
-                match temp_key(e) {
-                    Some(k) => {
-                        if self.hot.get(&d.serial) != Some(&k) {
+                match temp_rank(e) {
+                    Some(rank) => {
+                        if rank > self.hot.get(&key).copied().unwrap_or(0) {
                             new.push(e.as_str());
                         }
-                        hot.insert(d.serial.clone(), k);
+                        hot.insert(key.clone(), rank);
                     }
                     None => new.push(e.as_str()),
                 }
@@ -181,6 +188,30 @@ impl Notifier {
         let title = if level == Level::Problem { "Disk Vanguard: drive problem" } else { "Disk Vanguard: drive warning" };
         // Windows shows at most 255 characters.
         Some(Note { title: title.into(), body: shorten(&body.join("\n"), 255), level })
+    }
+}
+
+/// Notes on their way to the desktop. Each snapshot is announced once, so a note that cannot be shown yet (the
+/// notification service is still starting, or restarts) has to wait here.
+#[derive(Debug, Default)]
+pub struct Outbox(std::collections::VecDeque<Note>);
+
+impl Outbox {
+    /// More notes than this are not worth showing at once; the oldest go first.
+    const MAX: usize = 5;
+
+    pub fn extend(&mut self, notes: impl IntoIterator<Item = Note>) {
+        self.0.extend(notes);
+        self.0.drain(..self.0.len().saturating_sub(Self::MAX));
+    }
+
+    /// Shows the waiting notes, oldest first, up to the first that fails.
+    pub fn deliver<E>(&mut self, mut show: impl FnMut(&Note) -> Result<(), E>) -> Result<(), E> {
+        while let Some(n) = self.0.front() {
+            show(n)?;
+            self.0.pop_front();
+        }
+        Ok(())
     }
 }
 
@@ -214,7 +245,7 @@ mod tests {
         assert_eq!(view(Some(&hot), 1000).level, Level::Problem);
         let unknown = snap(vec![drive(0, "X", None, None, Condition::Unknown, TempWord::Unknown)]);
         let v = view(Some(&unknown), 1000);
-        assert_eq!((v.level, v.temp), (Level::Ok, None));
+        assert_eq!((v.level, v.temp), (Level::NoData, None), "an unreadable drive is not shown as healthy");
         assert_eq!(v.lines[0], "Disk 0 X: no health data");
     }
 
@@ -244,6 +275,12 @@ mod tests {
         for l in t.lines().filter(|l| l.starts_with("Disk")) {
             assert!(l.ends_with("99% · 40 °C"), "{l}");
         }
+
+        // The failing drive is the last one, and still shown.
+        let mut failing = many.clone();
+        failing.drives[7].condition = Condition::Critical;
+        let t = view(Some(&failing), 1000).tooltip(127);
+        assert!(t.starts_with("Disk 7") && t.contains("(problem)") && t.chars().count() <= 127, "{t}");
 
         let three = snap((0..3).map(|i| drive(i, long, Some(99), Some(40), Condition::Good, TempWord::Normal)).collect());
         let t = view(Some(&three), 1000).tooltip(127);
@@ -281,10 +318,32 @@ mod tests {
         s.drives[0].events = vec!["temperature 66°C (Critical)".into()];
         assert!(n.check(&s, s.time_s).is_some(), "got worse");
         s.time_s += 600;
+        s.drives[0].events = vec!["temperature 58°C (Warning)".into()];
+        assert_eq!(n.check(&s, s.time_s), None, "cooling down is not worse");
+        s.time_s += 600;
         s.drives[0].events = vec![];
         assert_eq!(n.check(&s, s.time_s), None, "cooled down");
         s.time_s += 600;
         s.drives[0].events = vec!["temperature 66°C (Critical)".into()];
         assert!(n.check(&s, s.time_s).is_some(), "hot again after cooling down");
+    }
+
+    #[test]
+    fn a_note_waits_until_it_can_be_shown() {
+        let note = |n: usize| Note { title: n.to_string(), body: String::new(), level: Level::Problem };
+        let mut o = Outbox::default();
+        o.extend([note(1), note(2)]);
+        assert_eq!(o.deliver(|_| Err("not up yet")), Err("not up yet"));
+        // The first gets through, the second fails and is tried again without repeating the first.
+        let mut seen = Vec::new();
+        assert!(o.deliver(|n| { seen.push(n.title.clone()); if seen.len() < 2 { Ok(()) } else { Err(()) } }).is_err());
+        assert!(o.deliver(|n| { seen.push(n.title.clone()); Ok::<_, ()>(()) }).is_ok());
+        assert_eq!(seen, ["1", "2", "2"]);
+        assert!(o.deliver(|_| Err("nothing left to fail")).is_ok());
+        // Without a notification service at all, the newest ones are kept.
+        (0..20).for_each(|n| o.extend([note(n)]));
+        let mut left = Vec::new();
+        let _ = o.deliver(|n| { left.push(n.title.clone()); Ok::<_, ()>(()) });
+        assert_eq!(left, ["15", "16", "17", "18", "19"]);
     }
 }

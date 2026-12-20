@@ -7,7 +7,7 @@
 //! * [`filebench`]: read and write benchmark on a temporary test file, with queue depths and threads (also for NAS
 //!   shares).
 //!
-//! Nothing here writes to a device. The file benchmark writes only to its own temporary file.
+//! Raw writes are confined to the capability-gated [`repair`] module. The file benchmark writes only its own file.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ pub mod repair;
 pub trait BlockRead {
     /// Total readable size in bytes.
     fn size_bytes(&self) -> u64;
-    /// Reads `len` bytes at `offset` (both multiples of 4096). Returns bytes read.
+    /// Reads `len` bytes at `offset`. The final block can be shorter, aligned to the logical sector size.
     fn read(&mut self, offset: u64, len: usize) -> io::Result<usize>;
 }
 
@@ -73,7 +73,8 @@ pub struct Progress {
 /// return `false` to stop.
 pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: impl FnMut(Progress) -> bool) -> SurfaceReport {
     let bs = opt.block_bytes.max(4096) / 4096 * 4096;
-    let total = r.size_bytes() / bs as u64;
+    let size = r.size_bytes();
+    let total = size.div_ceil(bs as u64);
     let stride = opt.stride.max(1);
     let to_read = total.div_ceil(stride);
     let mut rep = SurfaceReport {
@@ -100,12 +101,13 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
     while i < total {
         let off = i * bs as u64;
         let t0 = Instant::now();
-        let res = r.read(off, bs);
+        let request = (size - off).min(bs as u64) as usize;
+        let res = r.read(off, request);
         let dt = t0.elapsed();
         rep.blocks_read += 1;
         let mut bucket = 5u8;
         match res {
-            Ok(n) if n == bs => {
+            Ok(n) if n == request => {
                 let ms = dt.as_millis() as u64;
                 let b = BUCKETS_MS.iter().position(|&u| ms <= u).unwrap_or(5);
                 bucket = b as u8;
@@ -138,7 +140,7 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
             rep.stopped_early = true;
             break;
         }
-        i += stride;
+        i = i.saturating_add(stride);
     }
     rep.elapsed = start.elapsed();
     // The reads after the last whole percent still count towards min and max.
@@ -167,13 +169,19 @@ pub struct BenchResult {
 /// Sequential reads of `block` bytes for up to `duration` (or the end of the device), CDM "SEQ1M Q1T1" style.
 pub fn bench_sequential<R: BlockRead>(r: &mut R, block: usize, duration: Duration) -> io::Result<BenchResult> {
     let size = r.size_bytes();
+    if block == 0 || block as u64 > size {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid block size for this device"));
+    }
     // Start in the middle third, away from the very beginning which often holds cached metadata.
     let mut off = (size / 3) / block as u64 * block as u64;
     let start = Instant::now();
     let mut ops = 0u64;
     let mut bytes = 0u64;
-    while start.elapsed() < duration && off + block as u64 <= size {
-        bytes += r.read(off, block)? as u64;
+    while start.elapsed() < duration && off <= size - block as u64 {
+        if r.read(off, block)? != block {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes += block as u64;
         off += block as u64;
         ops += 1;
     }
@@ -196,7 +204,10 @@ pub fn bench_random_4k<R: BlockRead>(r: &mut R, duration: Duration, seed: u64) -
         x ^= x << 25;
         x ^= x >> 27;
         let b = x.wrapping_mul(0x2545_F491_4F6C_DD1D) % blocks;
-        bytes += r.read(b * 4096, 4096)? as u64;
+        if r.read(b * 4096, 4096)? != 4096 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes += 4096;
         ops += 1;
     }
     Ok(result(bytes, ops, start.elapsed()))
@@ -233,6 +244,19 @@ mod tests {
             }
             Ok(len.min((self.size - offset) as usize))
         }
+    }
+
+    #[test]
+    fn scan_includes_the_last_partial_block_and_small_devices() {
+        let mut m = Mem { size: (1 << 20) + 512, bad: vec![1 << 20], reads: 0 };
+        let r = surface_scan(&mut m, ScanOptions::default(), |_| true);
+        assert_eq!(r.bad_offsets, [1 << 20]);
+        assert_eq!(r.blocks_read, 2);
+        m.size = 512;
+        let r = surface_scan(&mut m, ScanOptions::default(), |_| true);
+        assert_eq!(r.blocks_read, 1);
+        assert!(r.bad_offsets.is_empty());
+        assert!(bench_sequential(&mut m, 0, Duration::ZERO).is_err());
     }
 
     #[test]

@@ -58,6 +58,11 @@ impl QueuedFile {
     /// in flight.
     pub fn open(path: &Path, write: bool, depth: usize) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(write).custom_flags(libc::O_DIRECT).open(path)?;
+        Self::from_file(file, depth)
+    }
+
+    /// Take ownership of the coordinator's duplicated O_DIRECT file.
+    pub fn from_file(file: File, depth: usize) -> io::Result<Self> {
         let mut ctx: libc::c_ulong = 0;
         // SAFETY: io_setup writes one context id into `ctx`, a local we own; it must be 0 on entry, which it is.
         let r = unsafe { libc::syscall(libc::SYS_io_setup, depth.clamp(1, 1024) as libc::c_long, &mut ctx as *mut libc::c_ulong) };
@@ -71,7 +76,7 @@ impl QueuedFile {
     /// request and whether it is a write; `fill` sets the initial contents of each request's buffer. Returns the number
     /// of completed requests and the sum of their latencies.
     pub fn run(
-        &self,
+        self,
         depth: usize,
         block: usize,
         mut fill: impl FnMut(usize, &mut [u8]),
@@ -95,7 +100,10 @@ impl QueuedFile {
         let (mut ops, mut busy) = (0u64, Duration::ZERO);
 
         let mut submit = |i: usize, outstanding: &mut usize, error: &mut Option<io::Error>, started: &mut [Instant]| {
-            let (off, write) = next();
+            let Ok((off, write)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut next)) else {
+                error.get_or_insert_with(|| io::Error::other("benchmark offset callback failed"));
+                return;
+            };
             let buf = bufs[i].as_mut_slice().as_mut_ptr();
             // SAFETY: `i < depth`, so the pointer is inside `iocbs`. This iocb is not in flight (new or just reaped).
             let cb = unsafe { &mut *base.add(i) };
@@ -152,11 +160,16 @@ impl QueuedFile {
                 }
                 continue;
             }
+            stalls = 0;
             for ev in &events[..n as usize] {
                 outstanding -= 1;
                 let i = ev.data as usize;
                 if ev.res < 0 {
                     error.get_or_insert_with(|| io::Error::from_raw_os_error(-ev.res as i32));
+                    continue;
+                }
+                if ev.res as u64 != block as u64 {
+                    error.get_or_insert_with(|| io::Error::other("short queued I/O completion"));
                     continue;
                 }
                 ops += 1;
@@ -169,7 +182,7 @@ impl QueuedFile {
         drop(iocbs);
         drop(bufs);
         match error {
-            Some(e) if ops == 0 => Err(e),
+            Some(e) => Err(e),
             _ => Ok((ops, busy)),
         }
     }
@@ -222,7 +235,6 @@ mod tests {
             )
             .unwrap();
         assert!(ops >= 500);
-        drop(f);
         let _ = std::fs::remove_file(&path);
     }
 }

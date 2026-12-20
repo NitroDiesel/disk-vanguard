@@ -62,6 +62,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// Set while a [`Tray`] destroys its own window, which must not end the thread's message loop.
+    static DROPPING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -104,6 +106,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             push(Event::Timer);
             0
         }
+        // Dropping a tray destroys its window too. Quitting then would end the next tray of this thread at once, such
+        // as the one made after a failed first try.
+        WM_DESTROY if DROPPING.with(Cell::get) => 0,
         WM_DESTROY => {
             push(Event::Quit);
             // SAFETY: called on the thread that owns the message loop.
@@ -130,6 +135,14 @@ pub struct Tray {
 impl Tray {
     /// Creates the hidden window and adds an icon (`size` × `size` RGBA pixels) with tooltip `tip`.
     pub fn new(tip: &str, rgba: &[u8], size: u32) -> io::Result<Self> {
+        let mut tray = Self::window(tip)?;
+        tray.icon = make_icon(rgba, size)?;
+        tray.add()?;
+        Ok(tray)
+    }
+
+    /// Creates the hidden window, without an icon yet.
+    fn window(tip: &str) -> io::Result<Self> {
         // SAFETY: no arguments besides a predefined context value; failure (already set) is harmless.
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let class = wide("DiskVanguardTray");
@@ -155,10 +168,7 @@ impl Tray {
         let msg = wide("TaskbarCreated");
         // SAFETY: `msg` is NUL-terminated.
         TASKBAR_CREATED.with(|c| c.set(unsafe { RegisterWindowMessageW(msg.as_ptr()) }));
-        let mut tray = Self { hwnd, icon: std::ptr::null_mut(), tip: tip.to_string() };
-        tray.icon = make_icon(rgba, size)?;
-        tray.add()?;
-        Ok(tray)
+        Ok(Self { hwnd, icon: std::ptr::null_mut(), tip: tip.to_string() })
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
@@ -305,12 +315,14 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         let d = self.data();
+        DROPPING.with(|c| c.set(true));
         // SAFETY: removes the icon this object added, then frees the icon and window it created.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &d);
             DestroyIcon(self.icon);
             DestroyWindow(self.hwnd);
         }
+        DROPPING.with(|c| c.set(false));
     }
 }
 
@@ -417,6 +429,20 @@ mod tests {
         let mut b = [0xFFFFu16; 3];
         fill(&mut b, "a😀");
         assert_eq!(b[..2], [97, 0]);
+    }
+
+    /// Uses hidden windows only; no icon is added to the notification area.
+    #[test]
+    fn a_failed_try_does_not_quit_the_next_tray() {
+        // The window exists by the time the bad icon buffer fails, as when the taskbar is not ready.
+        assert!(Tray::new("test", &[0; 15], 2).is_err());
+        let mut tray = Tray::window("test").unwrap();
+        tray.set_timer(10).unwrap();
+        assert_eq!(tray.next_event(), Event::Timer);
+        // Closing the window from outside still quits.
+        // SAFETY: posts a message without pointers to this thread's live window.
+        unsafe { PostMessageW(tray.hwnd, windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE, 0, 0) };
+        assert!((0..100).any(|_| tray.next_event() == Event::Quit));
     }
 
     #[test]

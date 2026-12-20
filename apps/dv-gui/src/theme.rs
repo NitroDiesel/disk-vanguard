@@ -303,6 +303,21 @@ pub fn divider(ui: &mut Ui) {
     ui.painter().rect_filled(rect, CornerRadius::ZERO, p().border);
 }
 
+/// How often [`busy`] moves.
+const BUSY_STEP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Activity mark: three dots, one lit, moving four times a second. egui's own spinner asks for a new frame at once,
+/// which keeps a CPU core busy for as long as a test runs and disturbs the benchmark being measured.
+pub fn busy(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 12.0), Sense::hover());
+    let lit = (ui.input(|i| i.time) / BUSY_STEP.as_secs_f64()) as u64 % 3;
+    for k in 0..3u8 {
+        let c = rect.left_center() + egui::vec2(3.0 + 6.0 * f32::from(k), 0.0);
+        ui.painter().circle_filled(c, 2.0, if u64::from(k) == lit { p().accent } else { p().track });
+    }
+    ui.ctx().request_repaint_after(BUSY_STEP);
+}
+
 /// Small solid tag.
 pub fn tag(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::new().fill(color).corner_radius(CornerRadius::same(3)).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
@@ -444,6 +459,19 @@ pub const BUCKET_COLORS: [Color32; 6] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_mark_does_not_repaint_continuously() {
+        let ctx = egui::Context::default();
+        let mut delay = std::time::Duration::ZERO;
+        // The first frames repaint at once while egui settles.
+        for _ in 0..5 {
+            let mut out = ctx.run_ui(Default::default(), busy);
+            delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            out.textures_delta.clear();
+        }
+        assert!(delay >= BUSY_STEP / 2, "{delay:?}");
+    }
 
     #[test]
     fn fonts_cover_every_character_the_ui_uses() {

@@ -2,12 +2,12 @@
 //!
 //! | Mode | Writes | Data |
 //! |---|---|---|
-//! | [`Mode::Repair`] | only sectors that are already unreadable after retries | kept, except the unreadable sectors themselves, whose data is already lost |
-//! | [`Mode::Refresh`] | every sector: reads it, writes the same data back, reads again and compares | kept, unless power fails between a block's write and its verify |
+//! | [`Mode::Repair`] | only sectors that remain unreadable after retries and a successful nearby read | rewriting can destroy recoverable data |
+//! | [`Mode::Refresh`] | each readable sector: writes the same data back and verifies; skips unreadable sectors | kept, unless power fails between a block's write and its verify |
 //! | [`Mode::Overwrite`] | every sector, with a pattern, then verifies | **destroyed** |
 //!
-//! Writing a sector the drive cannot read makes the firmware either recover it or move it to a spare (reallocation).
-//! The pending-sector count falls and the surface reads clean again. This is how classic disk-repair and refresh tools work.
+//! A write may prompt firmware to reallocate a sector. It can also destroy recoverable data or fail outright.
+//! Successful read-back verifies the replacement bytes only.
 //!
 //! Safety is owned here, not by the caller's UI:
 //! - [`run`] needs a [`Capability`] of class [`Class::Destructive`] for this exact device. Capabilities are only minted
@@ -30,18 +30,21 @@ pub trait SectorIo {
     fn sector_bytes(&self) -> usize;
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()>;
+    /// Allow a transient controller or link problem to clear before the final independent read.
+    fn settle(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     /// Whether `e` means "this sector's media is bad" (worth a repair write), as opposed to a lost device.
     fn is_media_error(&self, e: &io::Error) -> bool {
         media_error(e)
     }
 }
 
-/// OS error codes that mean a media problem: Windows CRC (23), sector not found (27), semaphore timeout (121),
-/// device hardware error (483), I/O device error (1117); Linux EIO (5), ENODATA (61), EILSEQ (84).
+/// Ambiguous I/O failures (including Linux EIO and Windows timeouts) must never trigger pattern writes.
 pub fn media_error(e: &io::Error) -> bool {
     match e.raw_os_error() {
-        Some(c) if cfg!(windows) => matches!(c, 23 | 27 | 121 | 483 | 1117),
-        Some(c) => matches!(c, 5 | 61 | 84),
+        Some(c) if cfg!(windows) => matches!(c, 23 | 27),
+        Some(c) => matches!(c, 61 | 84),
         None => false,
     }
 }
@@ -133,6 +136,8 @@ struct Engine<'a, D: SectorIo> {
     ss: usize,
     opt: &'a Options,
     rep: Report,
+    range: Range<u64>,
+    verify: Vec<u8>,
 }
 
 impl<D: SectorIo> Engine<'_, D> {
@@ -146,23 +151,46 @@ impl<D: SectorIo> Engine<'_, D> {
 
     /// Reads one sector with retries. `Ok(true)` = readable, `Ok(false)` = media error, `Err` = device problem.
     fn read_sector(&mut self, off: u64, buf: &mut [u8]) -> io::Result<bool> {
-        let mut last = None;
         for _ in 0..=self.opt.retries {
             match self.d.read_at(off, buf) {
                 Ok(()) => return Ok(true),
-                Err(e) if self.d.is_media_error(&e) => last = Some(e),
+                Err(e) if self.d.is_media_error(&e) => {},
                 Err(e) => return Err(e),
             }
         }
-        drop(last);
         Ok(false)
     }
 
+    fn stop_if_failing(&mut self) -> bool {
+        let (fixed, failed) = (self.rep.repaired.len(), self.rep.unrepairable.len());
+        if failed >= self.opt.max_unrepairable && fixed < failed {
+            self.rep.aborted = Some(format!("{failed} sectors could not be repaired (only {fixed} were); the drive is failing, stopping"));
+            return true;
+        }
+        false
+    }
+
     /// Five-pass overwrite of one unreadable sector (0xAA, 0x55, 0xAA, 0x55, then a tagged zero sector), then a
-    /// read-back. Its contents were already lost; the writes prompt the drive to recover or reallocate it.
+    /// read-back. This can prompt reallocation at the cost of any data still recoverable from that sector.
     fn repair_sector(&mut self, lba: u64) -> io::Result<()> {
         let off = lba * self.ss as u64;
         let mut s = vec![0u8; self.ss];
+        self.d.settle();
+        if self.read_sector(off, &mut s)? {
+            return Ok(());
+        }
+        // A second unreadable location may mean the whole link failed. Never use a
+        // destructive write to diagnose that. Stay inside the user's selected range.
+        let next = off + self.ss as u64;
+        let have_control = (next < self.range.end && self.read_sector(next, &mut s)?)
+            || (off > self.range.start && self.read_sector(off - self.ss as u64, &mut s)?);
+        if !have_control {
+            self.rep.unrepairable.push(lba);
+            return Ok(());
+        }
+        if self.read_sector(off, &mut s)? {
+            return Ok(());
+        }
         for b in [0xAA, 0x55, 0xAA, 0x55] {
             s.fill(b);
             if let Err(e) = self.write(off, &s) {
@@ -192,17 +220,27 @@ impl<D: SectorIo> Engine<'_, D> {
 
     /// A block that failed as a whole: handle it sector by sector. Readable sectors are left alone in Repair mode,
     /// rewritten with their own data in Refresh mode.
-    fn per_sector(&mut self, off: u64, len: usize) -> io::Result<()> {
+    fn per_sector(&mut self, off: u64, len: usize, progress: &mut impl FnMut(u64, u64) -> bool) -> io::Result<()> {
         let mut s = vec![0u8; self.ss];
         for i in 0..len / self.ss {
             let so = off + (i * self.ss) as u64;
             let lba = so / self.ss as u64;
             if self.read_sector(so, &mut s)? {
                 if self.opt.mode == Mode::Refresh {
-                    self.rewrite_verify(so, &s.clone())?;
+                    self.rewrite_verify(so, &s)?;
                 }
-            } else {
+            } else if self.opt.mode == Mode::Repair {
                 self.repair_sector(lba)?;
+            } else {
+                self.rep.unrepairable.push(lba);
+            }
+            self.rep.bytes_done = so + self.ss as u64 - self.range.start;
+            if self.stop_if_failing() {
+                break;
+            }
+            if i + 1 < len / self.ss && !progress(self.rep.bytes_done, self.range.end - self.range.start) {
+                self.rep.cancelled = true;
+                break;
             }
         }
         Ok(())
@@ -210,6 +248,7 @@ impl<D: SectorIo> Engine<'_, D> {
 
     /// Writes `data` at `off`, reads it back and records differing sectors.
     fn rewrite_verify(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+        let first_failure = self.rep.unrepairable.len();
         if let Err(e) = self.write(off, data) {
             if !self.d.is_media_error(&e) {
                 return Err(e);
@@ -217,13 +256,21 @@ impl<D: SectorIo> Engine<'_, D> {
             // Isolate the failing sectors.
             for i in 0..data.len() / self.ss {
                 let so = off + (i * self.ss) as u64;
-                if self.write(so, &data[i * self.ss..(i + 1) * self.ss]).is_err() {
+                if let Err(err) = self.write(so, &data[i * self.ss..(i + 1) * self.ss]) {
+                    if !self.d.is_media_error(&err) {
+                        return Err(err);
+                    }
                     self.rep.unrepairable.push(so / self.ss as u64);
+                    if self.stop_if_failing() {
+                        return Ok(());
+                    }
                 }
             }
         }
-        let mut back = vec![0u8; data.len()];
-        match self.d.read_at(off, &mut back) {
+        self.verify.resize(data.len(), 0);
+        let failed_writes = self.rep.unrepairable.len();
+        let back = &mut self.verify;
+        match self.d.read_at(off, back) {
             Ok(()) => {
                 for i in 0..data.len() / self.ss {
                     let r = i * self.ss..(i + 1) * self.ss;
@@ -233,11 +280,17 @@ impl<D: SectorIo> Engine<'_, D> {
                 }
             }
             Err(e) if self.d.is_media_error(&e) => {
+                let mut s = vec![0u8; self.ss];
                 for i in 0..data.len() / self.ss {
                     let so = off + (i * self.ss) as u64;
-                    let mut s = vec![0u8; self.ss];
+                    if self.rep.unrepairable[first_failure..failed_writes].binary_search(&(so / self.ss as u64)).is_ok() {
+                        continue;
+                    }
                     if !self.read_sector(so, &mut s)? {
                         self.rep.unrepairable.push(so / self.ss as u64);
+                        if self.stop_if_failing() {
+                            break;
+                        }
                     } else if s[..] != data[i * self.ss..(i + 1) * self.ss] {
                         self.rep.verify_mismatch.push(so / self.ss as u64);
                     }
@@ -248,20 +301,19 @@ impl<D: SectorIo> Engine<'_, D> {
         Ok(())
     }
 
-    fn block(&mut self, off: u64, len: usize) -> io::Result<()> {
-        let mut buf = vec![0u8; len];
+    fn block(&mut self, off: u64, buf: &mut [u8], progress: &mut impl FnMut(u64, u64) -> bool) -> io::Result<()> {
         match self.opt.mode {
-            Mode::Repair | Mode::Refresh => match self.d.read_at(off, &mut buf) {
+            Mode::Repair | Mode::Refresh => match self.d.read_at(off, buf) {
                 Ok(()) if self.opt.mode == Mode::Repair => Ok(()),
-                Ok(()) => self.rewrite_verify(off, &buf),
-                Err(e) if self.d.is_media_error(&e) => self.per_sector(off, len),
+                Ok(()) => self.rewrite_verify(off, buf),
+                Err(e) if self.d.is_media_error(&e) => self.per_sector(off, buf.len(), progress),
                 Err(e) => Err(e),
             },
             Mode::Overwrite(p) => {
                 for (i, s) in buf.chunks_mut(self.ss).enumerate() {
                     fill(p, off / self.ss as u64 + i as u64, s);
                 }
-                self.rewrite_verify(off, &buf)
+                self.rewrite_verify(off, buf)
             }
         }
     }
@@ -275,30 +327,28 @@ pub fn run<D: SectorIo>(d: &mut D, cap: &Capability, opt: &Options, mut progress
     if ss == 0 || !ss.is_power_of_two() {
         return Err(RunError::Io(io::Error::new(io::ErrorKind::InvalidInput, "bad sector size")));
     }
-    let size = d.size_bytes() / ss as u64 * ss as u64;
+    let size = d.size_bytes();
     let range = opt.range.clone().unwrap_or(0..size);
-    let start = range.start / ss as u64 * ss as u64;
-    let end = range.end.min(size) / ss as u64 * ss as u64;
-    if start >= end {
-        return Ok(Report::default());
+    let (start, end) = (range.start, range.end);
+    if start >= end || end > size || !start.is_multiple_of(ss as u64) || !end.is_multiple_of(ss as u64) {
+        return Err(RunError::Io(io::Error::new(io::ErrorKind::InvalidInput, "empty, unaligned or out-of-bounds disk range")));
     }
     let block = (opt.block_bytes / ss).max(1) * ss;
-    let mut e = Engine { d, ss, opt, rep: Report::default() };
+    let mut e = Engine { d, ss, opt, rep: Report::default(), range, verify: Vec::new() };
     let total = end - start;
+    let mut buf = vec![0u8; total.min(block as u64) as usize];
     let mut off = start;
     while off < end {
-        let len = ((end - off) as usize).min(block);
-        if let Err(err) = e.block(off, len) {
+        let len = (end - off).min(block as u64) as usize;
+        if let Err(err) = e.block(off, &mut buf[..len], &mut progress) {
             e.rep.aborted = Some(format!("device error at byte {off}: {err}"));
+            break;
+        }
+        if e.rep.cancelled || e.rep.aborted.is_some() || e.stop_if_failing() {
             break;
         }
         off += len as u64;
         e.rep.bytes_done = off - start;
-        let (fixed, failed) = (e.rep.repaired.len(), e.rep.unrepairable.len());
-        if failed >= opt.max_unrepairable && fixed < failed {
-            e.rep.aborted = Some(format!("{failed} sectors could not be repaired (only {fixed} were); the drive is failing, stopping"));
-            break;
-        }
         if !progress(e.rep.bytes_done, total) {
             e.rep.cancelled = true;
             break;
@@ -341,6 +391,7 @@ mod tests {
         dead: HashSet<u64>,
         written: BTreeSet<u64>,
         lose_device_at: Option<u64>,
+        transient_reads: u32,
     }
 
     impl Fake {
@@ -349,7 +400,7 @@ mod tests {
             for (i, b) in data.iter_mut().enumerate() {
                 *b = (i * 7 % 251) as u8;
             }
-            Self { id: DeviceId(42), data, bad: HashSet::new(), dead: HashSet::new(), written: BTreeSet::new(), lose_device_at: None }
+            Self { id: DeviceId(42), data, bad: HashSet::new(), dead: HashSet::new(), written: BTreeSet::new(), lose_device_at: None, transient_reads: 0 }
         }
         fn media() -> io::Error {
             io::Error::from_raw_os_error(MEDIA)
@@ -357,6 +408,7 @@ mod tests {
     }
 
     impl SectorIo for Fake {
+        fn settle(&self) {}
         fn device_id(&self) -> DeviceId {
             self.id
         }
@@ -367,6 +419,10 @@ mod tests {
             SS
         }
         fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+            if self.transient_reads > 0 {
+                self.transient_reads -= 1;
+                return Err(Self::media());
+            }
             let (a, n) = (off / SS as u64, (buf.len() / SS) as u64);
             if self.lose_device_at.is_some_and(|l| (a..a + n).contains(&l)) {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "device gone"));
@@ -413,6 +469,20 @@ mod tests {
     }
 
     #[test]
+    fn reads_recovering_after_the_initial_retries_keep_the_original_bytes() {
+        for mode in [Mode::Repair, Mode::Refresh] {
+            let mut d = Fake::new(16);
+            d.transient_reads = 4;
+            let before = d.data.clone();
+            let c = c_for(&d);
+            let r = run(&mut d, &c, &opts(mode), |_, _| true).unwrap();
+            assert!(r.repaired.is_empty());
+            assert!(!d.written.contains(&0));
+            assert_eq!(d.data, before);
+        }
+    }
+
+    #[test]
     fn repair_writes_only_unreadable_sectors() {
         let mut d = Fake::new(256);
         d.bad.extend([10, 11, 100]);
@@ -432,19 +502,21 @@ mod tests {
     }
 
     #[test]
-    fn refresh_keeps_data_and_fixes_bad_sectors() {
+    fn refresh_never_replaces_unreadable_data_with_patterns() {
         let mut d = Fake::new(128);
         d.bad.insert(33);
         let before = d.data.clone();
         let c = cap(&d, Class::Destructive);
         let r = run(&mut d, &c, &opts(Mode::Refresh), |_, _| true).unwrap();
-        assert_eq!(r.repaired, [33]);
+        assert_eq!(r.unrepairable, [33]);
+        assert!(r.repaired.is_empty());
+        assert!(!d.written.contains(&33));
         assert!(r.verify_mismatch.is_empty());
         for l in (0..128u64).filter(|l| *l != 33) {
             let s = l as usize * SS..(l as usize + 1) * SS;
             assert_eq!(d.data[s.clone()], before[s]);
         }
-        assert_eq!(d.written.len(), 128);
+        assert_eq!(d.written.len(), 127);
     }
 
     #[test]
@@ -474,7 +546,7 @@ mod tests {
         let c = c_for(&d);
         let r = run(&mut d, &c, &o, |_, _| true).unwrap();
         assert!(r.aborted.as_deref().unwrap().contains("could not be repaired"));
-        assert!(r.unrepairable.len() >= 50 && r.unrepairable.len() < 300);
+        assert_eq!(r.unrepairable.len(), 50);
 
         let mut g = Fake::new(64);
         g.lose_device_at = Some(20);
@@ -482,6 +554,24 @@ mod tests {
         let r = run(&mut g, &cg, &opts(Mode::Refresh), |_, _| true).unwrap();
         assert!(r.aborted.as_deref().unwrap().contains("device error"));
         assert!(r.bytes_done < 64 * SS as u64);
+    }
+
+    #[test]
+    fn uncertain_failures_and_invalid_ranges_never_authorize_repairs() {
+        for code in [5, 121, 483, 1117] {
+            assert!(!media_error(&io::Error::from_raw_os_error(code)));
+        }
+        let mut d = Fake::new(32);
+        let cap = c_for(&d);
+        for range in [1..512, 0..0, 0..513, 0..65536] {
+            let o = Options { range: Some(range), ..opts(Mode::Overwrite(Pattern::Zero)) };
+            assert!(run(&mut d, &cap, &o, |_, _| true).is_err());
+        }
+        d.bad.extend(0..32);
+        let r = run(&mut d, &cap, &opts(Mode::Repair), |_, _| false).unwrap();
+        assert!(r.cancelled);
+        assert_eq!(r.bytes_done, SS as u64);
+        assert!(d.written.is_empty());
     }
 
     #[test]

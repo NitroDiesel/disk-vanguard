@@ -146,7 +146,7 @@ mod platform {
         v
     }
 
-    fn detect_one(info: DriveInfo) -> Detected {
+    pub(super) fn detect_one(info: DriveInfo) -> Detected {
         let mut notes = Vec::new();
         let mut set = probe(info.index, info.device.bus_type);
         let out = |via: &'static str, r: Result<Drive, ReadError>, notes: &mut Vec<String>| match r {
@@ -211,83 +211,86 @@ mod platform {
 
     pub fn detect_all() -> Vec<Detected> {
         let Ok(devs) = enumerate() else { return Vec::new() };
-        devs.into_iter()
-            .enumerate()
-            .map(|(i, dev)| {
-                let tmp = DeviceId(0x5EED_0000_0000_0000 | i as u64);
-                let mut notes = Vec::new();
-                let res = match dev.kind {
-                    DevKind::Nvme => NvmeDevice::open(&dev.command_node, tmp)
-                        .map_err(|e| notes.push(format!("open: {e}")))
-                        .ok()
-                        .and_then(|mut t| read_nvme(&mut t, None).map_err(|e| notes.push(e.to_string())).ok())
-                        .map(|d| ("nvme", d)),
-                    DevKind::Virtual => {
-                        notes.push("virtual disk: the hypervisor does not pass S.M.A.R.T. data through".into());
-                        None
-                    }
-                    DevKind::Scsi | DevKind::Mmc => SgDevice::open(&dev.command_node, tmp)
-                        .map_err(|e| notes.push(format!("open: {e}")))
-                        .ok()
-                        .and_then(|t| {
-                            let mut sat = SatOverScsi(t);
-                            match read_ata(&mut sat, None) {
-                                Ok(d) => Some(("sat", d)),
-                                Err(e) => {
-                                    notes.push(format!("sat: {e}"));
-                                    // NVMe SSD in a USB enclosure: try the bridge vendor commands (read-only).
-                                    let mut inner = sat.0;
-                                    for bridge in [dv_proto::usb::NvmeBridge::ASMedia, dv_proto::usb::NvmeBridge::Realtek, dv_proto::usb::NvmeBridge::JMicron] {
-                                        let mut b = dv_transport::NvmeOverUsb { inner, bridge };
-                                        if let Ok(d) = read_nvme(&mut b, None)
-                                            && !d.identity.model.is_empty() {
-                                                return Some(("usb-nvme", d));
-                                        }
-                                        inner = b.inner;
+        devs.iter().enumerate().map(|(i, dev)| detect_one(i, dev)).collect()
+    }
+
+    pub(super) fn detect_one(i: usize, dev: &dv_linux::BlockDevice) -> Detected {
+        let tmp = DeviceId(0x5EED_0000_0000_0000 | i as u64);
+        let mut notes = Vec::new();
+        let res = match dev.kind {
+            DevKind::Nvme => NvmeDevice::open(&dev.command_node, tmp)
+                .map_err(|e| notes.push(format!("open: {e}")))
+                .ok()
+                .and_then(|mut t| read::read_nvme_namespace(&mut t, None, dev.nsid).map_err(|e| notes.push(e.to_string())).ok())
+                .map(|d| ("nvme", d)),
+            DevKind::Virtual => {
+                notes.push("virtual disk: the hypervisor does not pass S.M.A.R.T. data through".into());
+                None
+            }
+            DevKind::Scsi | DevKind::Mmc => SgDevice::open(&dev.command_node, tmp)
+                .map_err(|e| notes.push(format!("open: {e}")))
+                .ok()
+                .and_then(|t| {
+                    let mut sat = SatOverScsi(t);
+                    match read_ata(&mut sat, None) {
+                        Ok(d) => Some(("sat", d)),
+                        Err(e) => {
+                            notes.push(format!("sat: {e}"));
+                            // NVMe SSD in a USB enclosure: try the bridge vendor commands (read-only).
+                            let mut inner = sat.0;
+                            for bridge in [dv_proto::usb::NvmeBridge::ASMedia, dv_proto::usb::NvmeBridge::Realtek, dv_proto::usb::NvmeBridge::JMicron] {
+                                let mut b = dv_transport::NvmeOverUsb { inner, bridge };
+                                if let Ok(d) = read_nvme(&mut b, None)
+                                    && !d.identity.model.is_empty() {
+                                        return Some(("usb-nvme", d));
+                                }
+                                inner = b.inner;
+                            }
+                            // Legacy USB-to-ATA bridges that predate SAT; only for USB-attached devices.
+                            if dev.usb {
+                                for bridge in dv_proto::usb::AtaBridge::ALL {
+                                    let mut b = dv_transport::AtaOverUsb { inner, bridge };
+                                    if let Ok(d) = read_ata(&mut b, None) {
+                                        return Some((bridge.via(), d));
                                     }
-                                    // Legacy USB-to-ATA bridges that predate SAT; only for USB-attached devices.
-                                    if dev.usb {
-                                        for bridge in dv_proto::usb::AtaBridge::ALL {
-                                            let mut b = dv_transport::AtaOverUsb { inner, bridge };
-                                            if let Ok(d) = read_ata(&mut b, None) {
-                                                return Some((bridge.via(), d));
-                                            }
-                                            inner = b.inner;
-                                        }
-                                    }
-                                    read_scsi(&mut inner).map_err(|e| notes.push(e.to_string())).ok().map(|d| ("scsi", d))
+                                    inner = b.inner;
                                 }
                             }
-                        }),
-                };
-                let res = res.or_else(|| {
-                    if dev.kind == DevKind::Virtual {
-                        return None;
+                            read_scsi(&mut inner).map_err(|e| notes.push(e.to_string())).ok().map(|d| ("scsi", d))
+                        }
                     }
-                    let c = dv_compat::Compat::locate()?;
-                    c.read(&dev.command_node.display().to_string(), None).map_err(|e| notes.push(format!("compat: {e}"))).ok().map(|d| ("compat", d))
-                });
-                let (via, drive) = res.unwrap_or_else(|| {
-                    let identity = Identity {
-                        model: format!("{} {}", dev.vendor, dev.model).trim().to_string(),
-                        serial: dev.serial.clone(),
-                        firmware: String::new(),
-                        capacity_bytes: dev.size_bytes,
-                        bus: dv_core::BusKind::Unknown,
-                        media: match (dev.kind, dev.rotational) {
-                            (DevKind::Nvme, _) => MediaKind::Nvme,
-                            (_, Some(true)) => MediaKind::Hdd,
-                            (_, Some(false)) => MediaKind::Ssd,
-                            _ => MediaKind::Unknown,
-                        },
-                        rpm: None,
-                        trim: None,
-                    };
-                    ("sysfs", Drive::new(identity, SmartSource::None))
-                });
-                Detected { index: i as u32, path: dev.command_node.display().to_string(), via, drive, notes }
-            })
-            .collect()
+                }),
+        };
+        let res = res.or_else(|| {
+            if dev.kind == DevKind::Virtual {
+                return None;
+            }
+            let c = dv_compat::Compat::locate()?;
+            c.read(&dev.command_node.display().to_string(), None).map_err(|e| notes.push(format!("compat: {e}"))).ok().map(|d| ("compat", d))
+        });
+        let (via, drive) = res.unwrap_or_else(|| {
+            let identity = Identity {
+                model: format!("{} {}", dev.vendor, dev.model).trim().to_string(),
+                serial: dev.serial.clone(),
+                firmware: String::new(),
+                capacity_bytes: dev.size_bytes,
+                bus: dv_core::BusKind::Unknown,
+                media: match (dev.kind, dev.rotational) {
+                    (DevKind::Nvme, _) => MediaKind::Nvme,
+                    (_, Some(true)) => MediaKind::Hdd,
+                    (_, Some(false)) => MediaKind::Ssd,
+                    _ => MediaKind::Unknown,
+                },
+                rpm: None,
+                trim: None,
+            };
+            ("sysfs", Drive::new(identity, SmartSource::None))
+        });
+        let mut drive = drive;
+        if dev.kind == DevKind::Nvme {
+            drive.set_namespace(dev.nsid, dev.size_bytes);
+        }
+        Detected { index: i as u32, path: format!("/dev/{}", dev.name), via, drive, notes }
     }
 }
 
@@ -336,8 +339,8 @@ pub fn pcie_link(d: &Detected) -> Option<(String, String)> {
     }
     #[cfg(target_os = "linux")]
     {
-        // NVMe drives are listed by their controller (/dev/nvme0), whose sysfs `device` is the PCI function. Other
-        // disks: /sys/block/<name>/device/device, which only has link files when it is a PCI Express device.
+        // Native namespace paths resolve to the PCI function via /sys/block/<name>/device/device.
+        // Keep controller paths working for older snapshots as well.
         let name = std::path::Path::new(&d.path).file_name()?.to_str()?;
         let pci = if name.strip_prefix("nvme").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
             std::path::Path::new("/sys/class/nvme").join(name).join("device")

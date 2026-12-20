@@ -175,14 +175,6 @@ enum Mode {
     Mix(u8),
 }
 
-/// Deletes the test file however the benchmark ends.
-struct TempFile(PathBuf);
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// A 4 KiB-aligned window into an owned buffer (unbuffered I/O needs aligned memory), in safe code.
 struct Aligned {
     buf: Vec<u8>,
@@ -212,15 +204,16 @@ fn fill_random(b: &mut [u8], seed: u64) {
     }
 }
 
-fn open(path: &Path, write: bool, create: bool) -> io::Result<File> {
+fn create_test_file(path: &Path) -> io::Result<File> {
     let mut o = OpenOptions::new();
-    o.read(true).write(write || create).create(create).truncate(create);
+    o.read(true).write(true).create_new(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
         const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
-        o.custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        o.custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_DELETE_ON_CLOSE);
     }
     #[cfg(target_os = "linux")]
     {
@@ -231,7 +224,10 @@ fn open(path: &Path, write: bool, create: bool) -> io::Result<File> {
         const O_DIRECT: i32 = 0o40000;
         o.custom_flags(O_DIRECT);
     }
-    o.open(path)
+    let file = o.open(path)?;
+    #[cfg(unix)]
+    std::fs::remove_file(path)?;
+    Ok(file)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -262,17 +258,27 @@ fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<usize> {
 pub fn run(o: &Options, mut progress: impl FnMut(Stage) -> bool) -> io::Result<Vec<ProfileResult>> {
     let size = (o.file_bytes & !((1 << 20) - 1)).max(16 << 20);
     let path = o.dir.join(format!("DiskVanguard-bench-{}.tmp", std::process::id()));
-    let _guard = TempFile(path.clone());
+    for p in &o.profiles {
+        if !(4096..=64 << 20).contains(&p.block) || !p.block.is_multiple_of(4096)
+            || !(1..=512).contains(&p.queues) || !(1..=64).contains(&p.threads) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid benchmark profile"));
+        }
+        let threads = if cfg!(any(windows, target_os = "linux")) { p.threads as usize } else { p.workers() };
+        let regions = if p.pattern == Pattern::Sequential { threads } else { 1 };
+        if (p.block as u64) * regions as u64 > size || threads > 512 || p.workers() as u64 * p.block as u64 > 512 << 20 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "profile exceeds file size, 512 workers or 512 MiB buffer budget"));
+        }
+    }
     if !progress(Stage::Preparing) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
+    let f = create_test_file(&path)?;
     {
-        let f = open(&path, true, true)?;
         let mut chunk = Aligned::new(1 << 20, 0xD15C);
         let mut off = 0;
         while off < size {
             let n = write_at(&f, chunk.get(), off)?;
-            if n == 0 {
+            if n != 1 << 20 {
                 return Err(io::Error::new(io::ErrorKind::WriteZero, "disk full while preparing the test file"));
             }
             off += n as u64;
@@ -285,7 +291,7 @@ pub fn run(o: &Options, mut progress: impl FnMut(Stage) -> bool) -> io::Result<V
     let best = |p: Profile, mode: Mode| -> io::Result<BenchResult> {
         let mut b: Option<BenchResult> = None;
         for _ in 0..runs {
-            let r = measure(&path, size, p, o.duration, mode)?;
+            let r = measure(&f, size, p, o.duration, mode)?;
             if b.as_ref().is_none_or(|x| r.mb_s > x.mb_s) {
                 b = Some(r);
             }
@@ -335,7 +341,7 @@ struct Gen {
 impl Gen {
     fn new(p: Profile, w: usize, size: u64, workers: usize, mode: Mode) -> Self {
         let block = p.block as u64;
-        let region = ((size / workers as u64) & !(block - 1)).max(block);
+        let region = (size / workers as u64 / block * block).max(block);
         Self {
             pattern: p.pattern,
             mode,
@@ -380,20 +386,20 @@ impl Gen {
 /// One worker: `depth` requests in flight (Windows completion port, Linux native AIO); elsewhere one synchronous
 /// request.
 #[cfg(windows)]
-fn worker(path: &Path, p: Profile, depth: usize, mut g: Gen, seed: u64, write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
-    let f = dv_win::queued::QueuedFile::open(path, write)?;
+fn worker(file: File, p: Profile, depth: usize, mut g: Gen, seed: u64, _write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
+    let f = dv_win::queued::QueuedFile::from_file(&file, _write)?;
     f.run(depth, p.block, |i, b| fill_random(b, seed ^ i as u64), || g.next(), stop)
 }
 
 #[cfg(target_os = "linux")]
-fn worker(path: &Path, p: Profile, depth: usize, mut g: Gen, seed: u64, write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
-    let f = dv_linux::queued::QueuedFile::open(path, write, depth)?;
+fn worker(file: File, p: Profile, depth: usize, mut g: Gen, seed: u64, _write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
+    let f = dv_linux::queued::QueuedFile::from_file(file, depth)?;
     f.run(depth, p.block, |i, b| fill_random(b, seed ^ i as u64), || g.next(), stop)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn worker(path: &Path, p: Profile, _depth: usize, mut g: Gen, seed: u64, write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
-    let f = open(path, write, false)?;
+fn worker(file: File, p: Profile, _depth: usize, mut g: Gen, seed: u64, _write: bool, stop: &AtomicBool) -> io::Result<(u64, Duration)> {
+    let f = file;
     let mut buf = Aligned::new(p.block, seed);
     let (mut ops, mut busy) = (0u64, Duration::ZERO);
     while !stop.load(Ordering::Relaxed) {
@@ -401,36 +407,52 @@ fn worker(path: &Path, p: Profile, _depth: usize, mut g: Gen, seed: u64, write: 
         let t = Instant::now();
         let n = if this_write { write_at(&f, buf.get(), off)? } else { read_at(&f, buf.get(), off)? };
         busy += t.elapsed();
-        if n == 0 {
-            break;
+        if n != p.block {
+            return Err(io::Error::other("short benchmark I/O"));
         }
         ops += 1;
     }
     Ok((ops, busy))
 }
 
-fn measure(path: &Path, size: u64, p: Profile, duration: Duration, mode: Mode) -> io::Result<BenchResult> {
+fn measure(file: &File, size: u64, p: Profile, duration: Duration, mode: Mode) -> io::Result<BenchResult> {
     let write = mode != Mode::Read;
     // Windows and Linux: T threads with Q requests each (true queue depth). Elsewhere: Q×T threads with one each.
     let (workers, depth) = if cfg!(any(windows, target_os = "linux")) { (p.threads.max(1) as usize, p.queues.max(1) as usize) } else { (p.workers(), 1) };
     let stop = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
-    let handles: Vec<_> = (0..workers)
-        .map(|w| {
-            let stop = Arc::clone(&stop);
-            let path = path.to_path_buf();
-            let g = Gen::new(p, w, size, workers, mode);
-            std::thread::spawn(move || worker(&path, p, depth, g, 0xA5A5 ^ (w as u64) << 16, write, &stop))
-        })
-        .collect();
-    std::thread::sleep(duration);
+    let mut handles = Vec::new();
+    let mut failure = None;
+    for w in 0..workers {
+        let flag = Arc::clone(&stop);
+        let g = Gen::new(p, w, size, workers, mode);
+        match file.try_clone().and_then(|f| std::thread::Builder::new().spawn(move || {
+            worker(f, p, depth, g, 0xA5A5 ^ (w as u64) << 16, write, &flag)
+        })) {
+            Ok(handle) => handles.push(handle),
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    if failure.is_none() {
+        std::thread::sleep(duration);
+    }
     stop.store(true, Ordering::Relaxed);
     let mut ops = 0u64;
     let mut busy = Duration::ZERO;
     for h in handles {
-        let (o, b) = h.join().map_err(|_| io::Error::other("benchmark worker panicked"))??;
-        ops += o;
-        busy += b;
+        match h.join().unwrap_or_else(|_| Err(io::Error::other("benchmark worker panicked"))) {
+            Ok((o, b)) => {
+                ops += o;
+                busy += b;
+            }
+            Err(e) => { failure.get_or_insert(e); }
+        }
+    }
+    if let Some(e) = failure {
+        return Err(e);
     }
     let secs = start.elapsed().as_secs_f64().max(1e-9);
     Ok(BenchResult {
@@ -501,6 +523,25 @@ mod tests {
         assert!(stages.contains(&Stage::Mixing(1)));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "test file removed");
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn existing_files_and_impossible_profiles_are_safe() {
+        let dir = std::env::temp_dir().join(format!("dvbench-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("DiskVanguard-bench-{}.tmp", std::process::id()));
+        std::fs::write(&path, b"existing").unwrap();
+        let mut o = Options::standard(&dir);
+        o.file_bytes = 16 << 20;
+        assert!(run(&o, |_| true).is_err());
+        assert!(run(&o, |_| false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        std::fs::remove_file(path).unwrap();
+        for p in ["RND64M Q1T1", "SEQ16M Q1T2", "RND4M Q512T64"] {
+            o.profiles = vec![Profile::parse(p).unwrap()];
+            assert_eq!(run(&o, |_| true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub const HEADER: usize = 32;
 pub const RECORD: usize = 48;
 /// Default capacity: one sample every 10 minutes for ~2 weeks, or hourly for ~6 months. 4096 × 48 B = 192 KiB.
 pub const DEFAULT_CAPACITY: u32 = 4096;
+const MAX_CAPACITY: u32 = 1 << 20;
 
 /// One history sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,9 +146,20 @@ impl<C: Codec> RingFile<C> {
     /// Opens or creates the ring at `path`. An existing file with a different capacity keeps its own capacity.
     pub fn open(path: &Path, capacity: u32) -> io::Result<Self> {
         let capacity = capacity.max(2);
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        // Keep the sequence scan and all subsequent appends under the same lock.
+        // Never block a monitor cycle waiting for another process.
+        fs4::FileExt::try_lock(&file).map_err(io::Error::from)?;
         let len = file.metadata()?.len();
-        let capacity = if len >= HEADER as u64 {
+        let file_len = |n| HEADER as u64 + u64::from(n) * C::RECORD as u64;
+        let capacity = if len != 0 {
             let mut h = [0u8; HEADER];
             file.read_exact(&mut h)?;
             if &h[0..8] != C::MAGIC {
@@ -157,8 +169,15 @@ impl<C: Codec> RingFile<C> {
             if rs != C::RECORD {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported history record size"));
             }
-            u32::from_le_bytes([h[16], h[17], h[18], h[19]]).max(2)
+            let cap = u32::from_le_bytes([h[16], h[17], h[18], h[19]]);
+            if h[8..12] != VERSION.to_le_bytes() || !(2..=MAX_CAPACITY).contains(&cap) || len != file_len(cap) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid history version, capacity or file size"));
+            }
+            cap
         } else {
+            if capacity > MAX_CAPACITY {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "history capacity too large"));
+            }
             let mut h = [0u8; HEADER];
             h[0..8].copy_from_slice(C::MAGIC);
             h[8..12].copy_from_slice(&VERSION.to_le_bytes());
@@ -166,12 +185,16 @@ impl<C: Codec> RingFile<C> {
             h[16..20].copy_from_slice(&capacity.to_le_bytes());
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&h)?;
-            file.set_len((HEADER + capacity as usize * C::RECORD) as u64)?;
+            file.set_len(file_len(capacity))?;
             file.sync_all()?;
             capacity
         };
         let mut ring = Self { file, path: path.to_path_buf(), capacity, next_seq: 1, buf: vec![0; C::RECORD], _codec: std::marker::PhantomData };
-        ring.next_seq = ring.scan_max_seq()? + 1;
+        if len != 0 {
+            let mut max = 0;
+            ring.scan(|r| max = max.max(C::seq(&r)))?;
+            ring.next_seq = max.checked_add(1).ok_or_else(|| io::Error::other("history sequence exhausted"))?;
+        }
         Ok(ring)
     }
 
@@ -195,25 +218,29 @@ impl<C: Codec> RingFile<C> {
         }
     }
 
-    fn scan_max_seq(&mut self) -> io::Result<u64> {
-        let mut max = 0;
-        for s in 0..u64::from(self.capacity) {
-            if let Some(r) = self.read_slot(s)? {
-                max = max.max(C::seq(&r));
+    fn scan(&mut self, mut visit: impl FnMut(C::Item)) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(HEADER as u64))?;
+        let mut input = io::BufReader::with_capacity(64 * 1024, &self.file);
+        for slot in 0..u64::from(self.capacity) {
+            input.read_exact(&mut self.buf)?;
+            if let Some(r) = C::decode(&self.buf)
+                && C::seq(&r) > 0 && (C::seq(&r) - 1) % u64::from(self.capacity) == slot {
+                visit(r);
             }
         }
-        Ok(max)
+        Ok(())
     }
 
     /// Appends a record (its sequence number is assigned here) with one positioned write. Returns the number.
     pub fn append(&mut self, mut r: C::Item) -> io::Result<u64> {
         let seq = self.next_seq;
+        let next = seq.checked_add(1).ok_or_else(|| io::Error::other("history sequence exhausted"))?;
         C::set_seq(&mut r, seq);
         let off = self.slot_offset(seq);
         C::encode(&r, &mut self.buf);
         self.file.seek(SeekFrom::Start(off))?;
         self.file.write_all(&self.buf)?;
-        self.next_seq += 1;
+        self.next_seq = next;
         Ok(seq)
     }
 
@@ -224,12 +251,8 @@ impl<C: Codec> RingFile<C> {
 
     /// All valid records, oldest first. Corrupt or torn slots are skipped.
     pub fn read_all(&mut self) -> io::Result<Vec<C::Item>> {
-        let mut v = Vec::with_capacity(self.capacity as usize);
-        for s in 0..u64::from(self.capacity) {
-            if let Some(r) = self.read_slot(s)? {
-                v.push(r);
-            }
-        }
+        let mut v = Vec::new();
+        self.scan(|r| v.push(r))?;
         v.sort_by_key(|r| C::seq(r));
         Ok(v)
     }
@@ -319,11 +342,11 @@ impl Codec for Attributes {
     }
     fn decode(b: &[u8]) -> Option<AttrSnapshot> {
         let end = ATTR_RECORD - 4;
-        if b.len() != ATTR_RECORD || crc32(&b[..end]) != u32::from_le_bytes(b[end..].try_into().ok()?) {
+        if b.len() != ATTR_RECORD {
             return None;
         }
         let seq = u64::from_le_bytes(b[0..8].try_into().ok()?);
-        if seq == 0 {
+        if seq == 0 || crc32(&b[..end]) != u32::from_le_bytes(b[end..].try_into().ok()?) {
             return None;
         }
         let kind = match b[16] {
@@ -393,6 +416,22 @@ mod tests {
         assert_eq!(r.capacity(), 4, "existing capacity is kept");
         assert_eq!(r.append(rec(7, 90)).unwrap(), 7);
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn rejects_overlapping_writers_and_damaged_headers() {
+        let p = tmp("bounds");
+        let first = Ring::open(&p, 4).unwrap();
+        assert!(Ring::open(&p, 4).is_err());
+        drop(first);
+        let mut data = std::fs::read(&p).unwrap();
+        data[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&p, &data).unwrap();
+        assert!(Ring::open(&p, 4).is_err());
+        std::fs::write(&p, b"short").unwrap();
+        assert!(Ring::open(&p, 4).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"short");
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]

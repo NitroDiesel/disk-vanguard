@@ -40,6 +40,7 @@ pub mod rstnvme;
 pub mod usbnvme;
 pub mod scsi;
 pub mod smart;
+pub mod snapshot;
 pub mod tray;
 
 pub use ata::AtaPassThrough;
@@ -58,3 +59,15 @@ pub use smart::SmartIoctl;
 
 /// Largest data phase any transport here accepts, in bytes.
 pub const MAX_TRANSFER: usize = 64 * 1024;
+
+/// Resolve privileged system tools without consulting PATH or caller-provided environment variables.
+pub fn system_directory() -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = [0u16; 260];
+    // SAFETY: the API receives a writable array and its exact size in UTF-16 code units.
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(std::io::Error::other("cannot determine Windows system directory"));
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
+}

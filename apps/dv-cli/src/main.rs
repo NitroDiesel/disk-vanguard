@@ -6,9 +6,10 @@
 //! dvg smart [N]       raw health data: ATA attribute table, NVMe health log or SCSI log values
 //! dvg json            everything as JSON (for scripts and the future daemon/UI)
 //! ```
-//! All commands are read-only. SMART data needs Administrator (Windows) or root (Linux); without it, drives are
+//! These inspection commands are read-only. SMART data needs Administrator (Windows) or root (Linux); without it, drives are
 //! listed from their storage descriptor only.
 
+mod monitor;
 mod service;
 
 use std::fmt::Write as _;
@@ -43,7 +44,7 @@ fn main() -> ExitCode {
              | report [--format html|json|md] [--out FILE] [--redact]
              | selftest N status|short|extended|abort [--confirm SERIAL]
              | repair N repair|refresh|overwrite [--pattern P --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]
-             | watch ... [--webhook URL] | service install|uninstall [--interval S] [--webhook URL] | --version]\n\
+             | watch ... [--webhook URL] | service install [--interval S] [--webhook-stdin | --webhook URL | --no-webhook] | service uninstall | --version]\n\
                  history is kept in $DVG_DATA (default: {})",
                 dv_report::data_dir().display()
             );
@@ -320,7 +321,7 @@ fn surface(pick: Option<u32>, quick: bool) -> ExitCode {
     });
     eprintln!();
     let mut o = String::new();
-    let _ = writeln!(o, "blocks read  {} of {} ({} MiB each){}", rep.blocks_read, rep.blocks_total, rep.block_bytes >> 20, if rep.stopped_early { "  [stopped early]" } else { "" });
+    let _ = writeln!(o, "blocks read  {} of {} (up to {} MiB each){}", rep.blocks_read, rep.blocks_total, rep.block_bytes >> 20, if rep.stopped_early { "  [stopped early]" } else { "" });
     let labels = ["<=5 ms", "<=20 ms", "<=50 ms", "<=150 ms", "<=500 ms", "slower/err"];
     for (l, c) in labels.iter().zip(rep.buckets) {
         let _ = writeln!(o, "  {l:>11}  {c}");
@@ -331,7 +332,7 @@ fn surface(pick: Option<u32>, quick: bool) -> ExitCode {
     } else {
         let _ = writeln!(o, "result       {} UNREADABLE block(s):", rep.bad_offsets.len());
         for off in &rep.bad_offsets {
-            let _ = writeln!(o, "  LBA {} (byte offset {off})", off / 512);
+            let _ = writeln!(o, "  block starting at byte offset {off}");
         }
     }
     print(&o);
@@ -476,7 +477,23 @@ fn watch(args: &[String]) -> ExitCode {
     let interval = arg_value(args, "--interval").and_then(|s| s.parse::<u64>().ok()).unwrap_or(600).max(10);
     let once = args.iter().any(|a| a == "--once");
     let exec = arg_value(args, "--exec");
-    let hook = arg_value(args, "--webhook");
+    let secret;
+    let hook = if args.iter().any(|a| a == "--service-webhook") {
+        secret = match service::read_webhook() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot load the service webhook: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        Some(secret.as_str())
+    } else {
+        arg_value(args, "--webhook")
+    };
+    if hook.is_some_and(|url| url.len() > 8192 || !dv_report::notify::valid_webhook(url)) {
+        eprintln!("invalid webhook URL");
+        return ExitCode::from(2);
+    }
     let dir = dv_report::data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("cannot create {}: {e}", dir.display());
@@ -485,12 +502,15 @@ fn watch(args: &[String]) -> ExitCode {
     eprintln!("dvg watch: every {interval} s, history in {}", dir.display());
     let hosts: Vec<&str> = args.windows(2).filter(|w| w[0] == "--remote").map(|w| w[1].as_str()).collect();
     let sudo = args.iter().any(|a| a == "--sudo");
-    // As root (the Linux service) the files go to /var/lib/disk-vanguard; signed-in users' tray agents read them.
-    let share = !cfg!(windows) && dv_detect::elevated();
-    if share {
+    // The tray only needs permission to traverse the system directory and read status.json.
+    // Never widen permissions on an explicit DVG_DATA directory or its private history.
+    if !cfg!(windows) && dv_detect::elevated() && std::env::var_os("DVG_DATA").is_none() {
         dv_report::share_readable(&dir);
     }
+    let mut baseline = monitor::Baseline::default();
     loop {
+        dv_report::reload_adjustments();
+        let mut failed = false;
         let started = now_s();
         let mut drives = Vec::new();
         let mut all = detect_all();
@@ -509,25 +529,29 @@ fn watch(args: &[String]) -> ExitCode {
             let r = health_of(&d);
             let t = dv_report::evaluate_temp(&d);
             let cur = dv_report::history_record(&d, &r, now_s());
-            let path = dir.join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
-            let mut ring = match dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY) {
-                Ok(x) => x,
-                Err(e) => {
-                    eprintln!("history {}: {e}", path.display());
-                    continue;
+            let path = dv_report::history_path(&d);
+            let mut status = dv_report::drive_status(&d, &r, &t, Vec::new());
+            let mut prev = baseline.observe(&status, &d.drive.identity.serial, if d.via == "ssh" { &d.path } else { "" }, cur);
+            let history = (|| -> std::io::Result<()> {
+                let mut ring = dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY)?;
+                if prev.is_none() && !d.drive.identity.serial.trim().is_empty() {
+                    prev = ring.last()?;
                 }
-            };
-            let prev = ring.last().ok().flatten();
-            let _ = ring.append(cur).and_then(|_| ring.sync());
+                ring.append(cur)?;
+                ring.sync()
+            })();
+            if let Err(e) = history {
+                eprintln!("history {}: {e}", path.display());
+                failed = true;
+            }
             if let Err(e) = dv_report::record_attributes(&d, cur.time_s) {
                 eprintln!("attribute history: {e}");
+                failed = true;
             }
-            if share {
-                dv_report::share_readable(&path);
-                dv_report::share_readable(&dv_report::attr_history_path(&d));
-            }
-            let events = prev.map(|p| dv_report::notify::changes(&p, &cur, t.state)).unwrap_or_default();
-            drives.push(dv_report::drive_status(&d, &r, &t, events.clone()));
+            let events = dv_report::notify::monitor_changes(prev.as_ref(), &cur, &t);
+            status.events.clone_from(&events);
+            monitor::deliver(exec, hook, &status, &d.drive.identity.serial);
+            drives.push(status);
             let when = now_s();
             println!(
                 "[{when}] drive {} {}: health {} temp {} {}",
@@ -537,27 +561,20 @@ fn watch(args: &[String]) -> ExitCode {
                 d.drive.temperature_c.map(|c| format!("{c}°C")).unwrap_or_else(|| "-".into()),
                 if events.is_empty() { "ok".to_string() } else { format!("ALERT: {}", events.join("; ")) }
             );
-            if let (Some(cmd), false) = (exec, events.is_empty())
-                && let Err(e) = dv_report::notify::run_command(cmd, d.index, &d.drive.identity.model, &d.drive.identity.serial, &events)
-            {
-                eprintln!("alert command failed: {e}");
-            }
-            if let (Some(url), false) = (hook, events.is_empty()) {
-                let id = &d.drive.identity;
-                let json = dv_report::notify::payload(&id.model, &id.serial, d.index, r.health, d.drive.temperature_c, &events);
-                let plain = format!("Drive {} {}: {}", d.index, id.model, events.join("; "));
-                if let Err(e) = dv_report::notify::webhook(url, &plain, &json) {
-                    eprintln!("webhook failed: {e}");
-                }
-            }
+        }
+        for (status, serial) in baseline.finish_poll() {
+            eprintln!("ALERT: last seen as drive {} {}: {}", status.index, status.model, status.events.join("; "));
+            monitor::deliver(exec, hook, &status, &serial);
+            drives.push(status);
         }
         // The tray agent shows this snapshot; it never reads drives itself.
         let snapshot = dv_report::status::Snapshot { version: dv_report::status::VERSION, time_s: started, interval_s: interval, drives };
         if let Err(e) = dv_report::status::write_status(&dir, &snapshot) {
             eprintln!("status file in {}: {e}", dir.display());
+            failed = true;
         }
         if once {
-            return ExitCode::SUCCESS;
+            return if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
         }
         std::thread::sleep(std::time::Duration::from_secs(interval));
     }
@@ -592,7 +609,7 @@ fn history(pick: Option<u32>, _args: &[String]) -> ExitCode {
         eprintln!("no drive {n}");
         return ExitCode::from(1);
     };
-    let path = dv_report::data_dir().join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial));
+    let path = dv_report::history_path(&d);
     let recs = match dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY).and_then(|mut r| r.read_all()) {
         Ok(v) => v,
         Err(e) => {
@@ -638,9 +655,36 @@ fn history(pick: Option<u32>, _args: &[String]) -> ExitCode {
 /// Installs or removes the background monitor (needs Administrator / root).
 fn service_cmd(args: &[String]) -> ExitCode {
     let action = args.get(1).map(String::as_str).unwrap_or("");
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "dvg".into());
-    let interval = arg_value(args, "--interval").and_then(|s| s.parse().ok()).unwrap_or(600u64);
-    let wargs = service::watch_args(interval, arg_value(args, "--webhook"));
+    let Some(exe) = std::env::current_exe().ok().and_then(|p| p.into_os_string().into_string().ok())
+        .filter(|p| std::path::Path::new(p).is_absolute() && !p.chars().any(char::is_control)) else {
+        eprintln!("cannot determine a safe absolute dvg executable path");
+        return ExitCode::FAILURE;
+    };
+    if !matches!(action, "install" | "uninstall") || (action == "uninstall" && args.len() != 2) {
+        eprintln!("usage: dvg service install [--interval S] [--webhook-stdin | --webhook URL | --no-webhook] | uninstall");
+        return ExitCode::from(2);
+    }
+    let (interval, secret) = match service::options(&args[2..], std::io::stdin().lock()) {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    #[cfg(windows)]
+    match service::windows(action, &exe, &service::watch_args(interval, matches!(secret, service::Webhook::Replace(_))), &secret) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("service {action}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+    #[cfg(not(windows))]
+    service_unix(action, &exe, interval, secret)
+}
+
+#[cfg(not(windows))]
+fn service_unix(action: &str, exe: &str, interval: u64, secret: service::Webhook) -> ExitCode {
     let run = |prog: &str, a: &[String]| match std::process::Command::new(prog).args(a).status() {
         Ok(s) if s.success() => ExitCode::SUCCESS,
         Ok(s) => {
@@ -652,24 +696,65 @@ fn service_cmd(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     };
-    match (action, cfg!(windows)) {
-        // Start it right away too, like `systemctl enable --now`, so the tray agent has data without a reboot.
-        ("install", true) => match run("schtasks", &service::windows_install_args(&exe, &wargs)) {
-            ExitCode::SUCCESS => run("schtasks", &service::windows_run_args()),
-            failed => failed,
-        },
-        ("uninstall", true) => run("schtasks", &service::windows_uninstall_args()),
-        ("install", false) => match std::fs::write(service::UNIT_PATH, service::systemd_unit(&exe, &wargs)) {
-            Ok(()) => run("systemctl", &["enable".into(), "--now".into(), "disk-vanguard.service".into()]),
-            Err(e) => {
+    match action {
+        "install" => {
+            let configured = match secret {
+                service::Webhook::Keep => {
+                    if std::fs::read_to_string(service::UNIT_PATH).is_ok_and(|u| u.contains(" --webhook ")) {
+                        eprintln!("legacy webhook found. Use --webhook-stdin to replace it or --no-webhook to remove it");
+                        return ExitCode::FAILURE;
+                    }
+                    match service::read_webhook() {
+                        Ok(_) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => {
+                            eprintln!("cannot check saved webhook: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                service::Webhook::Replace(ref url) => {
+                    if let Err(e) = service::set_webhook(Some(url)) {
+                        eprintln!("cannot update service webhook: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    true
+                }
+                service::Webhook::Clear => false,
+            };
+            let unit = service::systemd_unit(exe, &service::watch_args(interval, configured));
+            if let Err(e) = std::fs::write(service::UNIT_PATH, unit) {
                 eprintln!("cannot write {}: {e} (run as root)", service::UNIT_PATH);
-                ExitCode::from(1)
+                return ExitCode::FAILURE;
             }
+            if run("systemctl", &["daemon-reload".into()]) != ExitCode::SUCCESS
+                || run("systemctl", &["enable".into(), "disk-vanguard.service".into()]) != ExitCode::SUCCESS {
+                return ExitCode::FAILURE;
+            }
+            let result = run("systemctl", &["restart".into(), "disk-vanguard.service".into()]);
+            if result == ExitCode::SUCCESS && secret == service::Webhook::Clear
+                && let Err(e) = service::set_webhook(None)
+            {
+                eprintln!("cannot remove saved webhook: {e}");
+                return ExitCode::FAILURE;
+            }
+            result
         },
-        ("uninstall", false) => {
+        "uninstall" => {
             let c = run("systemctl", &["disable".into(), "--now".into(), "disk-vanguard.service".into()]);
-            let _ = std::fs::remove_file(service::UNIT_PATH);
-            c
+            if c != ExitCode::SUCCESS {
+                return c;
+            }
+            if let Err(e) = std::fs::remove_file(service::UNIT_PATH) {
+                eprintln!("cannot remove service unit: {e}");
+                return ExitCode::FAILURE;
+            }
+            #[cfg(unix)]
+            if let Err(e) = service::set_webhook(None) {
+                eprintln!("cannot remove service webhook: {e}");
+                return ExitCode::FAILURE;
+            }
+            run("systemctl", &["daemon-reload".into()])
         }
         _ => {
             eprintln!("usage: dvg service install|uninstall [--interval SECONDS] [--webhook URL]");
@@ -678,13 +763,49 @@ fn service_cmd(args: &[String]) -> ExitCode {
     }
 }
 
-/// Device self-test: `status` is read-only; starting or aborting needs the drive serial typed as confirmation.
+/// Validate every option before probing drives. A missing or misspelled range must never mean "whole disk".
+fn repair_range(args: &[String]) -> Result<Option<std::ops::Range<u64>>, &'static str> {
+    let mut options = args.iter().skip(3);
+    let mut seen = std::collections::HashSet::new();
+    let mut range = None;
+    while let Some(flag) = options.next() {
+        if !seen.insert(flag) {
+            return Err("duplicate repair option");
+        }
+        match flag.as_str() {
+            "--erase" if args[2] == "overwrite" => continue,
+            "--pattern" if args[2] == "overwrite" => {}
+            "--confirm" | "--range" => {}
+            _ => return Err("unknown or misplaced repair option"),
+        }
+        let value = options.next().filter(|v| !v.starts_with("--") && !v.trim().is_empty()).ok_or("missing repair option value")?;
+        if flag == "--range" {
+            let err = "--range takes START_MIB:END_MIB with start < end";
+            let bytes = |v: &str| v.parse::<u64>().ok().and_then(|m| m.checked_mul(1 << 20)).ok_or(err);
+            let (a, b) = value.split_once(':').ok_or(err)?;
+            let (start, end) = (bytes(a)?, bytes(b)?);
+            if start >= end {
+                return Err(err);
+            }
+            range = Some(start..end);
+        }
+    }
+    Ok(range)
+}
+
 /// `dvg repair N repair|refresh|overwrite`: the write-capable surface operations (dv_tests::repair). Every mode needs
 /// the drive's serial typed in; `overwrite` also needs `--erase`. The system disk and disks with volumes that cannot
 /// be locked are refused by the platform layer.
 fn repair_cmd(pick: Option<u32>, args: &[String]) -> ExitCode {
     use dv_tests::repair::{self, Mode, Pattern};
     let Some(n) = need_drive(pick, "repair") else { return ExitCode::from(2) };
+    let range = match repair_range(args) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
     let mode = match args.get(2).map(String::as_str) {
         Some("repair") => Mode::Repair,
         Some("refresh") => Mode::Refresh,
@@ -706,7 +827,7 @@ fn repair_cmd(pick: Option<u32>, args: &[String]) -> ExitCode {
             Mode::Overwrite(p)
         }
         _ => {
-            eprintln!("usage: dvg repair N repair|refresh|overwrite [--pattern zero|alt|random|lba --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]\n  repair:    rewrite only unreadable sectors (their data is already lost; nothing else is touched)\n  refresh:   read every sector, write the same data back, verify (data kept; do not power off)\n  overwrite: write a pattern over the whole range and verify (DESTROYS DATA)");
+            eprintln!("usage: dvg repair N repair|refresh|overwrite [--pattern zero|alt|random|lba --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]\n  repair:    rewrite persistently unreadable sectors (may destroy recoverable data)\n  refresh:   rewrite and verify readable sectors, skip unreadable sectors (do not power off)\n  overwrite: write a pattern over the whole range and verify (DESTROYS DATA)");
             return ExitCode::from(2);
         }
     };
@@ -715,9 +836,16 @@ fn repair_cmd(pick: Option<u32>, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
     let id = &d.drive.identity;
+    if let Some(r) = &range {
+        if r.end > id.capacity_bytes {
+            eprintln!("requested range exceeds the detected disk capacity");
+            return ExitCode::from(2);
+        }
+        eprintln!("Selected range: {}..{} MiB (end exclusive)", r.start >> 20, r.end >> 20);
+    }
     let what = match mode {
-        Mode::Repair => "Repair: unreadable sectors are rewritten so the drive can recover or reallocate them. Readable sectors are not touched.",
-        Mode::Refresh => "Refresh: every sector is read, written back with the same data and verified. Do not power off or unplug the drive while it runs.",
+        Mode::Repair => "Repair: rewriting persistently unreadable sectors can destroy recoverable data. Make an image or backup first.",
+        Mode::Refresh => "Refresh: readable sectors are rewritten with their original data and verified. Unreadable sectors are skipped and reported. Do not power off or unplug the drive while it runs.",
         Mode::Overwrite(_) => "OVERWRITE: every sector in the range is replaced with a pattern. ALL DATA IN THE RANGE WILL BE DESTROYED.",
     };
     eprintln!("{what}\nDrive {n}: {} (S/N {}), {}", id.model, id.serial, gb(id.capacity_bytes));
@@ -745,16 +873,8 @@ fn repair_cmd(pick: Option<u32>, args: &[String]) -> ExitCode {
     };
     let cap = dv_safety::Capability::confirmed(conf, dv_safety::Class::Destructive);
     let mut opt = repair::Options::new(mode);
-    if let Some(r) = arg_value(args, "--range") {
-        match r.split_once(':').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
-            Some((a, b)) if a < b => opt.range = Some(a << 20..b << 20),
-            _ => {
-                eprintln!("--range takes START_MIB:END_MIB");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    let mut w = match dv_detect::open_writer(n, d.drive.id) {
+    opt.range = range;
+    let mut w = match dv_detect::open_writer(&d, &cap) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("cannot open drive {n} for writing: {e}");
@@ -938,4 +1058,20 @@ fn json(all: &[Detected]) -> String {
     }
     o.push_str("]\n");
     o
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::repair_range;
+
+    #[test]
+    fn range_cannot_silently_expand_to_whole_disk() {
+        let parse = |args: &str| repair_range(&format!("repair 1 overwrite --erase {args}").split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(parse("").unwrap(), None);
+        assert_eq!(parse("--range 1:3 --confirm FAKE").unwrap(), Some(1 << 20..3 << 20));
+        for bad in ["--range", "--range --confirm FAKE", "--range 3:3", "--range 1:17592186044416",
+            "--range 0:1 --range 1:2", "--rang 1:2", "--range=1:2", "--pattern", "--erase"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 }

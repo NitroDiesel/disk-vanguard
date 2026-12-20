@@ -4,17 +4,11 @@
 /// human-readable line, the rest is structured for automation.
 pub fn payload(model: &str, serial: &str, index: u32, health: Option<u8>, temp: Option<i16>, events: &[String]) -> String {
     let line = format!("Disk Vanguard: drive {index} {model} — {}", events.join("; "));
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
-    let ev: Vec<String> = events.iter().map(|e| format!("\"{}\"", esc(e))).collect();
-    format!(
-        "{{\"text\":\"{t}\",\"content\":\"{t}\",\"source\":\"disk-vanguard\",\"drive\":{{\"index\":{index},\"model\":\"{m}\",\"serial\":\"{s}\",\"health\":{h},\"temperature_c\":{c}}},\"events\":[{e}]}}",
-        t = esc(&line),
-        m = esc(model),
-        s = esc(serial),
-        h = health.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-        c = temp.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-        e = ev.join(",")
-    )
+    serde_json::json!({
+        "text": line, "content": line, "source": "disk-vanguard",
+        "drive": {"index": index, "model": model, "serial": serial, "health": health, "temperature_c": temp},
+        "events": events,
+    }).to_string()
 }
 
 /// The system curl: `%SystemRoot%\System32\curl.exe` on Windows, `curl` from PATH elsewhere.
@@ -34,8 +28,11 @@ pub fn changes(prev: &dv_history::Record, cur: &dv_history::Record, temp: dv_cor
     {
         v.push(format!("health dropped {a}% -> {b}%"));
     }
-    if cur.status != prev.status && cur.status != 3 && cur.status > prev.status {
-        v.push(format!("status became {}", ["good", "WARNING", "CRITICAL", "unknown"][usize::from(cur.status.min(3))]));
+    match (prev.status, cur.status) {
+        (0 | 3, 1) => v.push("status became WARNING".into()),
+        (0 | 1 | 3, 2) => v.push("status became CRITICAL".into()),
+        (0..=2, 3) => v.push("health data became unavailable".into()),
+        _ => {}
     }
     if cur.problems > prev.problems {
         v.push(format!("problem counter rose {} -> {}", prev.problems, cur.problems));
@@ -46,46 +43,81 @@ pub fn changes(prev: &dv_history::Record, cur: &dv_history::Record, temp: dv_cor
     v
 }
 
+/// Evaluate each monitor transition once, including the very first high temperature or critical reading.
+pub fn monitor_changes(prev: Option<&dv_history::Record>, cur: &dv_history::Record, t: &dv_core::TempReport) -> Vec<String> {
+    use dv_core::TempState;
+    let initial = dv_history::Record { status: 3, problems: cur.problems, ..Default::default() };
+    let prev = prev.unwrap_or(&initial);
+    let rising = match t.state {
+        TempState::Warning => prev.temp_c.is_none_or(|v| v < t.limits.warning_c),
+        TempState::Critical => prev.temp_c.is_none_or(|v| v < t.limits.critical_c),
+        _ => false,
+    };
+    changes(prev, cur, if rising { t.state } else { TempState::Unknown })
+}
+
 /// Runs the user's alert command with details in environment variables (no shell, no interpolation of drive data).
 pub fn run_command(cmd: &str, index: u32, model: &str, serial: &str, events: &[String]) -> Result<(), String> {
     let mut parts = cmd.split_whitespace();
     let Some(prog) = parts.next() else { return Err("empty command".into()) };
-    std::process::Command::new(prog)
+    let mut child = std::process::Command::new(prog)
         .args(parts)
         .env("DVG_DRIVE_INDEX", index.to_string())
         .env("DVG_MODEL", model)
         .env("DVG_SERIAL", serial)
         .env("DVG_EVENTS", events.join("; "))
-        .status()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .stdin(std::process::Stdio::null())
+        .spawn().map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("alert command failed ({status})")),
+            Ok(None) if start.elapsed().as_secs() < 30 => std::thread::sleep(std::time::Duration::from_millis(50)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result.err().map_or_else(|| "alert command timed out".into(), |e| e.to_string()));
+            }
+        }
+    }
 }
 
-/// Posts an alert through the operating system's own `curl` (shipped with Windows 10 1803+ and every Linux
-/// distribution), so Disk Vanguard carries no TLS stack of its own. The body goes through stdin and the URL is a
-/// single argument; no shell is involved. ntfy topics get a plain-text body (that is what ntfy displays); everything
-/// else gets JSON.
+/// Validate before persisting a service setting as well as at delivery time.
+pub fn valid_webhook(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
+    !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'))
+}
+
+/// Escape curl's double-quoted config syntax so even multiline drive data stays a single value.
+fn curl_value(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', "\\r").replace('\n', "\\n").replace('\0', "")
+}
+
+/// Pass both the URL (often a credential) and body to curl on stdin. Ignore user curl configuration.
 pub fn webhook(url: &str, plain: &str, json: &str) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(char::is_whitespace) {
+    if !valid_webhook(url) {
         return Err("webhook URL must start with https:// or http:// and contain no spaces".into());
     }
     let curl = curl_path();
     let ntfy = url.contains("ntfy");
     let mut cmd = Command::new(curl);
-    cmd.args(["--silent", "--show-error", "--fail", "--max-time", "10", "--proto", "=https,http", "-X", "POST"]);
+    cmd.args(["--disable", "--globoff", "--silent", "--show-error", "--fail", "--max-time", "10", "--proto", "=https,http", "-X", "POST"]);
     if ntfy {
         cmd.args(["-H", "Title: Disk Vanguard alert", "-H", "Content-Type: text/plain"]);
     } else {
         cmd.args(["-H", "Content-Type: application/json"]);
     }
-    cmd.args(["--data-binary", "@-", "--", url]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("curl is not available: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(if ntfy { plain } else { json }.as_bytes()).map_err(|e| e.to_string())?;
-    }
+    // data-raw also prevents an initial @ in a plain-text message from being treated as a file.
+    let config = format!("url = \"{}\"\ndata-raw = \"{}\"\n", curl_value(url), curl_value(if ntfy { plain } else { json }));
+    let sent = child.stdin.take().expect("piped stdin").write_all(config.as_bytes());
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    sent.map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -96,6 +128,21 @@ pub fn webhook(url: &str, plain: &str, json: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_handles_first_observation_escalation_and_lost_data() {
+        use dv_core::TempState;
+        use dv_history::Record;
+        let mut t = dv_core::TempReport { state: TempState::Warning, current_c: Some(55), recorded_max_c: None, limits: dv_core::temp::DEFAULT_HDD };
+        let a = Record { status: 2, temp_c: Some(55), ..Default::default() };
+        assert_eq!(monitor_changes(None, &a, &t).len(), 2);
+        assert!(monitor_changes(Some(&a), &a, &t).is_empty());
+        let b = Record { status: 3, temp_c: Some(65), ..a };
+        t.state = TempState::Critical;
+        assert_eq!(monitor_changes(Some(&a), &b, &t).len(), 2);
+        t.state = TempState::Warning;
+        assert_eq!(monitor_changes(Some(&b), &a, &t), ["status became CRITICAL"]);
+    }
 
     #[test]
     fn payload_is_valid_json_shape_and_escaped() {
@@ -130,15 +177,11 @@ mod tests {
                     break;
                 }
                 got.extend_from_slice(&buf[..n]);
-                if got.windows(9).any(|w| w == b"\"events\"") && got.ends_with(b"}") {
+                if got.windows(8).any(|w| w == b"\"events\"") && got.ends_with(b"}") {
                     break;
                 }
             }
-            let _ = s.write_all(b"HTTP/1.1 200 OK
-Content-Length: 0
-Connection: close
-
-");
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             String::from_utf8_lossy(&got).to_string()
         });
         let json = payload("M", "S", 1, Some(90), Some(40), &["health dropped 95% -> 90%".into()]);
@@ -151,6 +194,10 @@ Connection: close
 
     #[test]
     fn rejects_non_http_urls() {
+        for s in ["https://", "https:///path", "https://a\nb", "http://a\"b", "https://a\\b"] {
+            assert!(!valid_webhook(s));
+        }
+        assert_eq!(curl_value("a\"\nurl = \"x"), "a\\\"\\nurl = \\\"x");
         assert!(webhook("file:///etc/passwd", "", "").is_err());
         assert!(webhook("https://x.example/a b", "", "").is_err());
     }

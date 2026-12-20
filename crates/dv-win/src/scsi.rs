@@ -81,7 +81,7 @@ impl ScsiTransport for ScsiPassThrough {
         if scsi_status == 0x02 {
             // CHECK CONDITION. With SAT CK_COND the ATA registers come back this way, which is success.
             if dv_proto::scsi::sense::ata_status_from_descriptor(sense).is_some() {
-                return Ok(copy_in(dir, b, out, xfer));
+                return Ok(copy_in(dir, &b[..got], out, xfer));
             }
             let s = dv_proto::scsi::sense::parse(sense).unwrap_or_default();
             return Err(Error::Device { a: s.key, b: s.asc, c: u16::from(s.ascq) });
@@ -89,7 +89,7 @@ impl ScsiTransport for ScsiPassThrough {
         if scsi_status != 0 {
             return Err(Error::Device { a: 0, b: scsi_status, c: 0 });
         }
-        Ok(copy_in(dir, b, out, xfer))
+        Ok(copy_in(dir, &b[..got], out, xfer))
     }
 }
 

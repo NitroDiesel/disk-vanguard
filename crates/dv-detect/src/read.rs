@@ -38,9 +38,13 @@ impl core::fmt::Display for ReadError {
 /// Reads an NVMe drive: Identify Controller, Identify Namespace 1 (capacity fallback), SMART/Health log.
 /// `identify` may hold Identify Controller bytes the probe already read.
 pub fn read_nvme<T: NvmeTransport>(t: &mut T, identify: Option<&[u8]>) -> Result<Drive, ReadError> {
+    read_nvme_namespace(t, identify, Some(1))
+}
+
+pub(crate) fn read_nvme_namespace<T: NvmeTransport>(t: &mut T, identify: Option<&[u8]>, nsid: Option<u32>) -> Result<Drive, ReadError> {
     let mut buf = [0u8; 4096];
     let ctrl_bytes: &[u8] = match identify {
-        Some(b) if b.len() >= IdentifyController::MIN_LEN => b,
+        Some(b) if b.len() >= 4096 => b,
         _ => {
             t.send_nvme(&AdminCommand::identify_controller(), &mut buf, None)?;
             &buf
@@ -48,9 +52,7 @@ pub fn read_nvme<T: NvmeTransport>(t: &mut T, identify: Option<&[u8]>) -> Result
     };
     let ctrl = IdentifyController::parse(ctrl_bytes).map_err(|_| ReadError::Parse("identify controller"))?;
     let mut nsbuf = [0u8; 4096];
-    let ns = t
-        .send_nvme(&AdminCommand::identify_namespace(1), &mut nsbuf, None)
-        .ok()
+    let ns = nsid.and_then(|n| t.send_nvme(&AdminCommand::identify_namespace(n), &mut nsbuf, None).ok())
         .and_then(|_| IdentifyNamespace::parse(&nsbuf).ok());
     let identity = Identity::from_nvme(&ctrl, ns.as_ref());
     let mut log = [0u8; 512];
@@ -172,6 +174,18 @@ mod tests {
         b[5] = 2;
         b[128..144].copy_from_slice(&1234u128.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn incomplete_or_empty_nvme_health_is_unknown() {
+        let id = nvme_identify();
+        let good = nvme_health();
+        for data in [&good[..0], &good[..100], &good[..511], &[0u8; 512][..]] {
+            let replies = [Reply::Nvme { opcode: 0x02, cdw10_low: 0x02, data }];
+            let mut f = Fixture::new(DeviceId(1), &replies);
+            let drive = read_nvme(&mut f, Some(&id)).unwrap();
+            assert_eq!(drive.smart, SmartSource::None);
+        }
     }
 
     #[test]

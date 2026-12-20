@@ -1,7 +1,7 @@
 //! Drive control: device self-tests. Starting a test is a state-changing command, so it needs a
 //! `dv_safety::Capability` that only the typed-serial confirmation flow can mint. Reading the status is read-only.
 
-use dv_core::{Drive, SmartSource};
+use dv_core::Drive;
 use dv_proto::ata::log::SmartSelfTestLog;
 use dv_proto::ata::smart_data::SmartData;
 use dv_proto::ata::AtaCommand;
@@ -35,7 +35,7 @@ impl SelfTest {
             SelfTest::Abort => 0x7F,
         }
     }
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     fn nvme_stc(self) -> u8 {
         match self {
             SelfTest::Short => 1,
@@ -87,7 +87,7 @@ fn nvme_status<T: NvmeTransport>(t: &mut T) -> Result<SelfTestStatus, String> {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use dv_win::{probe, Access, BusType, DeviceHandle, DriveHandleSet, ScsiPassThrough};
+    use dv_win::{probe, DriveHandleSet};
     use dv_proto::scsi::Cdb;
     use dv_transport::ScsiTransport;
 
@@ -95,7 +95,6 @@ mod imp {
     #[derive(Debug)]
     pub struct Control {
         set: DriveHandleSet,
-        index: u32,
         pub drive: Drive,
     }
 
@@ -115,8 +114,7 @@ mod imp {
             return Err("no pass-through transport answered (run as Administrator)".into());
         };
         set.set_device_id(drive.id);
-        let _ = info.device.bus_type == BusType::Nvme;
-        Ok(Control { set, index, drive })
+        Ok(Control { set, drive })
     }
 
     impl Control {
@@ -146,15 +144,10 @@ mod imp {
             if let Some(t) = self.set.sat.as_mut() {
                 return t.send_ata(&AtaCommand::smart_self_test(test.ata_subcommand()), &mut [], Some(cap)).map(|_| ()).map_err(|e| format!("{e:?}"));
             }
-            if self.set.nvme.is_some() {
+            if let Some(t) = &self.set.nvme {
                 // The inbox NVMe driver does not take Device Self-test through the protocol query; its SCSI
                 // translation maps SEND DIAGNOSTIC to it.
-                if let Some(t) = self.set.nvme.as_mut()
-                    && t.send_nvme(&AdminCommand::device_self_test(0xFFFF_FFFF, test.nvme_stc()), &mut [], Some(cap)).is_ok() {
-                        return Ok(());
-                    }
-                let h = DeviceHandle::physical_drive(self.index, Access::ReadWrite).map_err(|e| e.to_string())?;
-                let mut s = ScsiPassThrough::new(h, self.drive.id);
+                let mut s = t.scsi_translation().map_err(|e| e.to_string())?;
                 let mut sense = [0u8; 32];
                 return s.send_scsi(&Cdb::send_diagnostic_self_test(test.scsi_code()), &mut [], &mut sense, Some(cap)).map(|_| ()).map_err(|e| format!("{e:?} (the NVMe driver may not support self-tests)"));
             }
@@ -172,7 +165,7 @@ mod imp {
 
     #[derive(Debug)]
     pub enum Path {
-        Nvme(NvmeDevice),
+        Nvme { device: NvmeDevice, isolated: bool },
         Sat(SatOverScsi<SgDevice>),
     }
 
@@ -189,14 +182,16 @@ mod imp {
         match d.kind {
             DevKind::Nvme => {
                 let mut t = NvmeDevice::open(&d.command_node, tmp).map_err(|e| e.to_string())?;
-                let drive = crate::read_nvme(&mut t, None).map_err(|e| e.to_string())?;
-                let t = NvmeDevice::open(&d.command_node, drive.id).map_err(|e| e.to_string())?;
-                Ok(Control { path: Path::Nvme(t), drive })
+                let isolated = d.nsid.is_some() && devs.iter().filter(|other| other.command_node == d.command_node).count() == 1;
+                let mut drive = crate::read::read_nvme_namespace(&mut t, None, d.nsid).map_err(|e| e.to_string())?;
+                drive.set_namespace(d.nsid, d.size_bytes);
+                t.set_device_id(drive.id);
+                Ok(Control { path: Path::Nvme { device: t, isolated }, drive })
             }
             _ => {
                 let mut t = SatOverScsi(SgDevice::open(&d.command_node, tmp).map_err(|e| e.to_string())?);
                 let drive = crate::read_ata(&mut t, None).map_err(|e| e.to_string())?;
-                let t = SatOverScsi(SgDevice::open(&d.command_node, drive.id).map_err(|e| e.to_string())?);
+                t.0.set_device_id(drive.id);
                 Ok(Control { path: Path::Sat(t), drive })
             }
         }
@@ -205,13 +200,14 @@ mod imp {
     impl Control {
         pub fn status(&mut self) -> Result<SelfTestStatus, String> {
             match &mut self.path {
-                Path::Nvme(t) => nvme_status(t),
+                Path::Nvme { device, .. } => nvme_status(device),
                 Path::Sat(t) => ata_status(t),
             }
         }
         pub fn start(&mut self, test: SelfTest, cap: &Capability) -> Result<(), String> {
             match &mut self.path {
-                Path::Nvme(t) => t.send_nvme(&AdminCommand::device_self_test(0xFFFF_FFFF, test.nvme_stc()), &mut [], Some(cap)).map(|_| ()).map_err(|e| format!("{e:?}")),
+                Path::Nvme { isolated: false, .. } => Err("cannot isolate a controller-wide NVMe self-test to this namespace".into()),
+                Path::Nvme { device, .. } => device.send_nvme(&AdminCommand::device_self_test(0xFFFF_FFFF, test.nvme_stc()), &mut [], Some(cap)).map(|_| ()).map_err(|e| format!("{e:?}")),
                 Path::Sat(t) => t.send_ata(&AtaCommand::smart_self_test(test.ata_subcommand()), &mut [], Some(cap)).map(|_| ()).map_err(|e| format!("{e:?}")),
             }
         }
@@ -244,9 +240,6 @@ pub use imp::Control;
 pub fn open_control(index: u32) -> Result<Control, String> {
     imp::open(index)
 }
-
-#[allow(dead_code)]
-fn _uses(_: &SmartSource) {}
 
 #[cfg(test)]
 mod tests {
@@ -285,6 +278,5 @@ mod tests {
     fn parse_names() {
         assert_eq!(SelfTest::parse("long"), Some(SelfTest::Extended));
         assert_eq!(SelfTest::parse("x"), None);
-        let _ = SmartSource::None;
     }
 }

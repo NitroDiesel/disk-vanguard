@@ -11,16 +11,31 @@ RAID members start at 1000, and remote (SSH) disks at 2000.
 | `dvg json` | Every drive as JSON, for scripts and monitoring systems | read-only |
 | `dvg surface N [--quick]` | Unbuffered read scan. Prints the latency histogram, unreadable LBAs and the transfer-rate curve. `--quick` samples 1 % of the surface evenly | read-only |
 | `dvg bench N` | SEQ1M Q1T1 and RND4K Q1T1 unbuffered reads: MB/s, IOPS, average latency | read-only |
-| `dvg benchfs DIR [--preset standard\|peak\|real] [--profile LIST] [--mix PCT] [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]` | Volume benchmark through the file system, unbuffered (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`). Works on any mounted volume, including SMB/NFS shares. Writes go only to its own temporary file, which is always deleted. Presets: **standard** (SEQ1M Q8T1, SEQ1M Q1T1, RND4K Q32T1, RND4K Q1T1), **peak** (SEQ1M Q8T1, SEQ128K Q32T1, RND4K Q32T16, RND4K Q1T1) and **real** (SEQ1M Q1T1, RND4K Q1T1). `--profile "SEQ1M Q8T1,RND4K Q32T16"` sets custom profiles (block 4K–64M, Q1–512, T1–64). `--mix 70` adds a mixed R70/W30 test. `--runs 3` keeps the best of three | writes a temp file |
+| `dvg benchfs DIR [--preset standard\|peak\|real] [--profile LIST] [--mix PCT] [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]` | Volume benchmark through the file system, unbuffered (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`). Requires direct I/O support on the selected volume or share. Writes are confined to a new temporary file. Presets: **standard** (SEQ1M Q8T1, SEQ1M Q1T1, RND4K Q32T1, RND4K Q1T1), **peak** (SEQ1M Q8T1, SEQ128K Q32T1, RND4K Q32T16, RND4K Q1T1) and **real** (SEQ1M Q1T1, RND4K Q1T1). `--profile "SEQ1M Q8T1,RND4K Q32T16"` sets custom profiles (block 4K–64M, Q1–512, T1–64). `--mix 70` adds a mixed R70/W30 test. `--runs 3` keeps the best of three | writes a temp file |
 | `dvg remote [USER@]HOST[:PORT] [--sudo] [--json]` | Lists every disk of a NAS or Linux server over SSH, read with the host's smartmontools (Synology, QNAP, TrueNAS, Unraid, OpenMediaVault…) | read-only |
 | `dvg selftest N status` | Running test progress and the latest result (outcome, power-on hours, first failing LBA) | read-only |
 | `dvg selftest N short\|extended\|abort --confirm SERIAL` | Starts or aborts the drive's built-in self-test. Without the matching serial, exits with code 3 and sends nothing | state-changing |
-| `dvg repair N repair\|refresh\|overwrite [--pattern zero\|alt\|random\|lba --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]` | **repair** rewrites only unreadable sectors (their data is already lost) so the drive recovers or reallocates them. **refresh** reads every sector, writes it back and verifies. **overwrite** writes a pattern and verifies, destroying the data, and needs `--erase`. Drives that report no serial confirm with `DRIVE<number>-<MiB>MB`. Refuses the system disk; locks and dismounts the target's volumes first. Lists repaired, unrepairable and mismatching LBAs | **destructive** |
+| `dvg repair N repair\|refresh\|overwrite [--pattern zero\|alt\|random\|lba --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]` | **repair** may destroy recoverable data on persistently unreadable sectors. **refresh** rewrites and verifies readable data. **overwrite** destroys the selected range and needs `--erase`. Drives without a serial use `DRIVE<number>-<MiB>MB`. See [writer safeguards](SAFETY.md) | **destructive** |
 | `dvg watch [--interval S] [--once] [--exec CMD] [--webhook URL] [--remote HOST]… [--sudo]` | Polls every drive and appends to history. Alerts on a health drop, a status change, new problem sectors or temperature over the limit. Each `--remote` adds a NAS or server, whose disks get history and alerts like local ones | read-only |
 | `dvg history N` | Recorded samples and the remaining-lifetime estimate | — |
 | `dvg report [--format html\|json\|md] [--out FILE] [--redact]` | A full report. `--redact` replaces serials with a short non-reversible tag | read-only |
-| `dvg service install [--interval S] [--webhook URL]` | Registers `dvg watch` at boot and starts it now: a Windows scheduled task (SYSTEM), or the `disk-vanguard.service` systemd unit | — |
+| `dvg service install [--interval S] [--webhook-stdin\|--webhook URL\|--no-webhook]` | Registers and starts the boot monitor as a Windows SYSTEM task or Linux systemd unit. Default interval 600 seconds, minimum 10. Omitting webhook options preserves a protected destination | — |
 | `dvg service uninstall` | Removes exactly what `install` created | — |
+
+## Changes in v0.5.0
+
+- For raw writes, `--range 1:3` selects bytes from 1 MiB up to but excluding 3 MiB. Omitting the option selects
+  the whole disk. Missing, duplicate, invalid and overflowing ranges are refused. The range must fit the disk.
+  Back up first. Refresh skips persistent media errors and ambiguous I/O errors stop the operation.
+- `benchfs` rejects profiles that exceed the test file or a 512 MiB queue buffer budget. Even `--read-only`
+  prepares a temporary file before measuring reads.
+- `watch --once` exits with an error if history or snapshot persistence fails. Delivery errors are logged separately.
+- Continuous monitoring reports a missing drive once after two consecutive misses, including remote outages.
+  The warning identifies the last known disk number and omits stale health and temperature readings. This state
+  lasts only for the life of the monitor process.
+- Linux shows the namespace device path for native NVMe. Namespace 1 keeps the existing history name.
+  Additional namespaces have separate history and alert keys. The CLI refuses raw writes and controller-wide
+  self-test changes if multiple namespaces share a controller or the namespace ID is unknown.
 
 ## Alerts
 
@@ -29,6 +44,18 @@ RAID members start at 1000, and remote (SSH) disks at 2000.
 - **`--webhook URL`** posts JSON with `text` (Slack, Teams) and `content` (Discord) keys, plus structured `drive` and
   `events` fields. URLs that contain `ntfy` receive a plain-text body with a title.
 - Delivery uses the operating system's `curl`, so Disk Vanguard carries no TLS stack of its own.
+- Commands run with the caller's privileges and have a 30-second timeout. Commands and JSON webhooks can
+  receive real serial numbers. Use a trusted command or HTTPS destination.
+- Prefer piping a single URL from a secret manager to `dvg service install --webhook-stdin` from an elevated
+  shell. A literal `--webhook URL` can appear in shell history or process listings. New tasks and units contain
+  only a flag. The Linux service reads `/etc/disk-vanguard-webhook` (root, mode `0600`). The Windows task reads
+  an encrypted value under `HKLM\SOFTWARE\DiskVanguard\Monitor` restricted to SYSTEM and Administrators.
+  Windows service setup uses the built-in Windows PowerShell and Task Scheduler.
+- Reinstalling keeps the protected URL. Use `dvg service install --no-webhook` to disable it. If a legacy task
+  or unit contains the URL itself, replace it explicitly or disable it before reinstalling. Rotate exposed URLs.
+- GUI webhooks are separate. Enter the URL and click **Activate webhook** each session. Editing the URL
+  disarms it. A delivery batch already in progress can finish. Older saved URLs are ignored and can be
+  removed on the Alerts page. Configure a destination in only one place to avoid duplicate alerts.
 
 ## NAS and remote servers
 
@@ -42,11 +69,15 @@ Use `--sudo` when the host allows only root to run smartctl; it runs `sudo -n`, 
 
 History files (`*.dvh`) live in `$DVG_DATA`. If that is not set, they live in `%ProgramData%\DiskVanguard` on Windows.
 On Linux, root (the monitor service, and the desktop app, which always runs as root) uses `/var/lib/disk-vanguard`;
-other users use `$XDG_DATA_HOME/disk-vanguard` (or `~/.local/share/disk-vanguard`). Files written by root are readable
-by every user.
+other users use `$XDG_DATA_HOME/disk-vanguard` (or `~/.local/share/disk-vanguard`). After v0.4.0, new Unix history
+and adjustment files are created with mode `0600`. The Linux monitor directory uses mode `0711` so the tray can
+open the shared snapshot without listing history filenames. Existing Unix file permissions are unchanged.
+Windows service setup restricts the default data folder to SYSTEM and Administrators with traversal for users.
+The shared snapshot is readable by users. History filenames can contain serials.
 
 `dvg watch` also rewrites `status.json` there after every cycle: the time, the interval, and per drive the health,
-status, temperature, problem count and that cycle's alerts. The tray agent reads it.
+status, temperature, problem count and that cycle's alerts. The tray agent reads this shared file. The v1
+`serial` field now holds an opaque comparison key. Snapshots from older monitors can contain real serials.
 
 ## Tray agent
 

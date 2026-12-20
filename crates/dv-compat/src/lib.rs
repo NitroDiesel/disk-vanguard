@@ -45,7 +45,7 @@ impl Compat {
             // Linux distributions, FreeBSD / macOS ports, and Homebrew on Apple silicon.
             candidates.extend(["/usr/sbin/smartctl", "/usr/local/sbin/smartctl", "/usr/bin/smartctl", "/opt/homebrew/sbin/smartctl", "/opt/local/sbin/smartctl"].map(PathBuf::from));
         }
-        candidates.into_iter().find(|p| p.is_file()).map(|exe| Self { exe })
+        candidates.into_iter().find(|p| p.is_absolute() && p.is_file()).map(|exe| Self { exe })
     }
 
     /// Device name for a drive index: `/dev/pdN` on Windows, the node itself on Linux.
@@ -62,6 +62,9 @@ impl Compat {
 
     /// Reads one device (optionally with a `-d` type such as `megaraid,3`).
     pub fn read(&self, device: &str, dev_type: Option<&str>) -> Result<Drive, String> {
+        if !remote::valid_device(device) || dev_type.is_some_and(|v| !remote::valid_type(v)) {
+            return Err("invalid device name or type".into());
+        }
         let mut args: Vec<&str> = vec!["--json=c", "-i", "-H", "-A", "-n", "standby"];
         if let Some(t) = dev_type {
             args.push("-d");
@@ -90,10 +93,12 @@ fn run_with_timeout(exe: &Path, args: &[&str], timeout: Duration) -> Result<Stri
     // Drain stdout on its own thread so a large answer cannot fill the pipe and stall the child. The answer is
     // untrusted, so it is capped at 8 MiB.
     let stdout = child.stdout.take().ok_or("no stdout")?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.take(8 << 20).read_to_end(&mut buf);
-        buf
+        if stdout.take((8 << 20) + 1).read_to_end(&mut buf).is_ok() && buf.len() <= 8 << 20 {
+            let _ = tx.send(buf);
+        }
     });
     let start = std::time::Instant::now();
     loop {
@@ -105,10 +110,14 @@ fn run_with_timeout(exe: &Path, args: &[&str], timeout: Duration) -> Result<Stri
                 return Err("compatibility backend timed out".into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
         }
     }
-    let out = reader.join().map_err(|_| "output reader failed".to_string())?;
+    let out = rx.recv_timeout(timeout.saturating_sub(start.elapsed())).map_err(|_| "invalid, oversized or incomplete compatibility backend output")?;
     // smartctl uses its exit code as a bit mask (bit 2 = some commands failed etc.); JSON is still valid then.
     String::from_utf8(out).map_err(|_| "compatibility backend output is not UTF-8".into())
 }
@@ -155,17 +164,21 @@ pub fn parse(json: &str) -> Result<Drive, String> {
         rpm: rpm.filter(|r| *r > 1).map(|r| r.min(u64::from(u16::MAX)) as u16),
         trim: v.get("trim").and_then(|t| t.get("supported")).and_then(Value::as_bool),
     };
-    let smart = if let Some(n) = v.get("nvme_smart_health_information_log") {
+    let smart = if let Some(n) = v.get("nvme_smart_health_information_log")
+        && ["critical_warning", "percentage_used", "available_spare", "available_spare_threshold"].iter()
+            .all(|k| n.get(k).and_then(Value::as_u64).is_some_and(|v| v <= 255))
+    {
+        let kelvin = |t: &Value| t.as_i64().filter(|c| (-40..=200).contains(c)).map_or(0, |c| (c + 273) as u16);
         let g = |k: &str| u(n, &[k]).unwrap_or(0);
         let mut sensors = [0u16; 8];
         if let Some(arr) = n.get("temperature_sensors").and_then(Value::as_array) {
             for (i, t) in arr.iter().take(8).enumerate() {
-                sensors[i] = t.as_u64().map(|c| (c + 273) as u16).unwrap_or(0);
+                sensors[i] = kelvin(t);
             }
         }
         SmartSource::Nvme(HealthLog {
             critical_warning: g("critical_warning") as u8,
-            temperature_k: (g("temperature") + 273) as u16,
+            temperature_k: kelvin(&n["temperature"]),
             available_spare: g("available_spare") as u8,
             available_spare_threshold: g("available_spare_threshold") as u8,
             percentage_used: g("percentage_used").min(255) as u8,
@@ -239,6 +252,17 @@ mod tests {
         assert_eq!(d.identity.capacity_bytes, 500107862016);
         assert_eq!(d.power_on_hours, Some(1383));
         assert_eq!(d.temperature_c, Some(37));
+    }
+
+    #[test]
+    fn incomplete_logs_do_not_fabricate_health_or_temperatures() {
+        let empty = parse(r#"{"model_name":"Example","nvme_smart_health_information_log":{}}"#).unwrap();
+        assert_eq!(empty.smart, SmartSource::None);
+        let mut v: Value = serde_json::from_str(NVME).unwrap();
+        let log = &mut v["nvme_smart_health_information_log"];
+        log["temperature"] = Value::from(u64::MAX);
+        log["temperature_sensors"][0] = Value::from(u64::MAX);
+        assert_eq!(parse(&v.to_string()).unwrap().temperature_c, None);
     }
 
     #[test]

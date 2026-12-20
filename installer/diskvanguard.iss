@@ -1,5 +1,5 @@
 ; Disk Vanguard Windows installer (Inno Setup 6).
-; Build: iscc /DAppVersion=0.4.0 /DBinDir=..\target\release installer\diskvanguard.iss
+; Build: iscc /DAppVersion=0.5.0 /DBinDir=..\target\release installer\diskvanguard.iss
 ; The release workflow (.github/workflows/release.yml) does this for every v* tag.
 
 #ifndef AppVersion
@@ -108,6 +108,7 @@ begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Disk Vanguard Tray');
   if CurUninstallStep <> usPostUninstall then
     exit;
+  RegDeleteValue(HKLM64, 'SOFTWARE\DiskVanguard\Monitor', 'Webhook');
   if not RegQueryStringValue(HKLM, EnvKey, 'Path', Path) then
     exit;
   Dir := ExpandConstant('{app}');

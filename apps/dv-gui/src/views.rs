@@ -15,7 +15,7 @@ use dv_detect::Detected;
 use egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense, Stroke, Ui};
 
 use crate::theme::{self as t, icon, p, small};
-use crate::{App, Tab, TestState, MAP_CELLS};
+use crate::{now_s, App, Tab, TestState, MAP_CELLS};
 
 // ------------------------------------------------------------------------------------------------ formatting
 
@@ -123,21 +123,77 @@ fn group_of(d: &Detected) -> &'static str {
 
 // ------------------------------------------------------------------------------------------------ frame
 
-/// Writes a self-contained HTML report to the user's Documents folder (or the temp folder) and opens it.
-fn export_report(drives: &[Detected]) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let html = dv_report::render(drives, dv_report::Format::Html, &dv_report::Options { redact_serials: false, generated_at: now });
-    let dir = std::env::var_os("USERPROFILE")
+/// Opens a file or web address with the desktop's own program. `false` when the app runs as root outside Windows: a
+/// browser started from here would run as root too. On Windows the address goes through Explorer, so the browser gets
+/// the signed-in user's normal rights.
+fn open_outside(target: &str) -> bool {
+    let opener = if cfg!(windows) {
+        std::env::var_os("SystemRoot").map_or_else(|| "explorer.exe".into(), |r| std::path::PathBuf::from(r).join("explorer.exe"))
+    } else if dv_detect::elevated() {
+        return false;
+    } else {
+        "xdg-open".into()
+    };
+    std::process::Command::new(opener).arg(target).spawn().is_ok()
+}
+
+/// The folder for reports: the user's Documents, or the temp folder. As root outside Windows, `reports` in the data
+/// folder, where no other user can plant files or links.
+fn report_dir() -> std::path::PathBuf {
+    if !cfg!(windows) && dv_detect::elevated() {
+        return dv_report::data_dir().join("reports");
+    }
+    std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(|h| std::path::PathBuf::from(h).join("Documents"))
         .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
-    let path = dir.join(format!("DiskVanguard-report-{now}.html"));
-    match std::fs::write(&path, html) {
-        Ok(()) => {
-            let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
-            let _ = std::process::Command::new(opener).arg(&path).spawn();
-            format!("Report saved to {}", path.display())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Creates `dir/stem.html`, or `stem-2.html` and so on when the name is taken: an existing file or link is never
+/// written to. On Unix only the owner can read it, because reports hold serial numbers; started through pkexec or sudo,
+/// the owner is the user who did that.
+fn save_new(dir: &std::path::Path, stem: &str, text: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    for n in 1..1000 {
+        let path = dir.join(if n == 1 { format!("{stem}.html") } else { format!("{stem}-{n}.html") });
+        let mut f = match options.open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            f => f?,
+        };
+        if let Err(e) = f.write_all(text.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        if dv_detect::elevated()
+            && let Some(uid) = ["PKEXEC_UID", "SUDO_UID"].iter().find_map(|k| std::env::var(k).ok()?.parse::<u32>().ok())
+        {
+            // Without this the file stays readable by root only, which is safe.
+            let _ = std::os::unix::fs::fchown(&f, Some(uid), None);
+        }
+        return Ok(path);
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// Writes a self-contained HTML report to [`report_dir`] and opens it where that is safe. `redact` hides serial
+/// numbers, for sharing; `--redact` always does.
+fn export_report(drives: &[Detected], redact: bool) -> String {
+    let redact = redact || REDACT.load(std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let html = dv_report::render(drives, dv_report::Format::Html, &dv_report::Options { redact_serials: redact, generated_at: now });
+    match save_new(&report_dir(), &format!("DiskVanguard-report-{now}"), &html) {
+        Ok(path) => {
+            let path = path.display().to_string();
+            let hint = if open_outside(&path) { "" } else { " (open it in your browser)" };
+            format!("Report saved to {path}{hint}")
         }
         Err(e) => format!("Could not save the report: {e}"),
     }
@@ -146,7 +202,7 @@ fn export_report(drives: &[Detected]) -> String {
 fn set_theme(app: &mut App, ctx: &egui::Context, dark: bool) {
     app.dark = dark;
     t::set_dark(ctx, dark);
-    crate::save_setting("theme", if dark { "dark" } else { "light" });
+    app.save_settings(&[("theme", if dark { "dark" } else { "light" })]);
 }
 
 pub fn menu_bar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
@@ -154,7 +210,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("Export report (HTML)…").clicked() {
-                    app.exported = Some(export_report(&app.drives));
+                    app.exported = Some(export_report(&app.drives, false));
                 }
                 ui.separator();
                 if ui.button("Exit").clicked() {
@@ -188,17 +244,53 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             });
             ui.menu_button("Report", |ui| {
                 if ui.button("Save HTML report…").clicked() {
-                    app.exported = Some(export_report(&app.drives));
+                    app.exported = Some(export_report(&app.drives, false));
+                }
+                if ui.button("Save HTML report without serial numbers…").clicked() {
+                    app.exported = Some(export_report(&app.drives, true));
                 }
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("Documentation").clicked() {
-                    ctx.open_url(egui::OpenUrl::new_tab("https://github.com/NitroDiesel/disk-vanguard#readme"));
+                    const DOCS: &str = "https://github.com/NitroDiesel/disk-vanguard#readme";
+                    if !open_outside(DOCS) {
+                        ctx.copy_text(DOCS.into());
+                        app.exported = Some(format!("Link copied: {DOCS}"));
+                    }
                 }
                 ui.label(small(format!("Disk Vanguard {}", env!("CARGO_PKG_VERSION")), p().muted));
             });
         });
     });
+}
+
+/// The toolbar's summary of every disk, and whether it is all good. "All OK" is said only when every disk was read and
+/// every NAS answered.
+fn fleet_summary(drives: &[Detected], failed_hosts: usize) -> (String, bool) {
+    let (mut bad, mut unread) = (0, 0);
+    for d in drives {
+        let hot = matches!(dv_report::evaluate_temp(d).state, TempState::Warning | TempState::Critical);
+        match health(d).status() {
+            Some(Status::Good) if !hot => {}
+            None if !hot => unread += 1,
+            _ => bad += 1,
+        }
+    }
+    let mut parts = vec![if drives.len() == 1 { "1 disk".to_string() } else { format!("{} disks", drives.len()) }];
+    if bad > 0 {
+        parts.push(format!("{bad} need attention"));
+    }
+    if unread > 0 {
+        parts.push(format!("{unread} without health data"));
+    }
+    if failed_hosts > 0 {
+        parts.push(format!("{failed_hosts} NAS not read"));
+    }
+    let ok = parts.len() == 1;
+    if ok && !drives.is_empty() {
+        parts.push("all OK".into());
+    }
+    (parts.join(" · "), ok)
 }
 
 pub fn toolbar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
@@ -210,7 +302,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                 app.refresh(ctx);
             }
             if t::tool(ui, icon::WRITE, "Export report (HTML)", !app.drives.is_empty()).clicked() {
-                app.exported = Some(export_report(&app.drives));
+                app.exported = Some(export_report(&app.drives, false));
             }
             ui.separator();
             for (tab, ic, tip) in [(Tab::Overview, icon::GAUGE, "Overview"), (Tab::Temperature, icon::THERMO, "Temperature"), (Tab::Smart, icon::LIST, "S.M.A.R.T."), (Tab::Info, icon::INFO, "Information")] {
@@ -240,9 +332,10 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                 set_theme(app, ctx, d);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let n = app.drives.len();
-                let warn = app.drives.iter().filter(|d| health(d).status() != Some(Status::Good) && health(d).health.is_some()).count();
-                ui.label(small(if warn == 0 { format!("{n} disks · all OK") } else { format!("{n} disks · {warn} need attention") }, if warn == 0 { p().text2 } else { p().warn }));
+                if app.last_scan.is_some() {
+                    let (text, ok) = fleet_summary(&app.drives, app.remote_errors.len());
+                    ui.label(small(text, if ok { p().text2 } else { p().warn }));
+                }
                 ui.label(t::icon_text(icon::SHIELD, 13.0, p().accent)).on_hover_text("Every device command passes the default-deny safety classifier");
             });
         });
@@ -259,6 +352,28 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 Some(s) => ui.label(small(format!("Status last updated: {}", app.last_scan_text), p().text2)).on_hover_text(format!("{} s ago", s.elapsed().as_secs())),
                 None => ui.label(small("Detecting disks…", p().text2)),
             };
+            if app.closing.is_some() {
+                ui.separator();
+                ui.label(small("Stopping the running disk task, then closing. Do not power off…", p().warn));
+            }
+            if app.alerts.command_waiting() {
+                ui.separator();
+                ui.label(small("The alert command is off until you allow it on the Alerts page", p().warn));
+            }
+            if app.alerts.webhook_waiting() {
+                ui.separator();
+                ui.label(small("Enter the alert webhook again on the Alerts page", p().warn)).on_hover_text("The URL is never saved, so no alert reaches it until then.");
+            } else if app.alerts.webhook_inactive() {
+                ui.separator();
+                ui.label(small("The alert webhook is off until you activate it on the Alerts page", p().warn));
+            } else if app.alerts.no_destination() {
+                ui.separator();
+                ui.label(small("Alerts are on, but have no destination", p().warn));
+            }
+            if let Some(e) = &app.settings_error {
+                ui.separator();
+                ui.label(small(format!("Settings not saved: {e}"), p().crit));
+            }
             if let Some(e) = &app.exported {
                 ui.separator();
                 ui.label(small(e, p().accent));
@@ -429,6 +544,13 @@ fn volume_card(ui: &mut Ui, v: &dv_detect::Volume, selected: bool, i: usize) -> 
     click
 }
 
+/// On Linux the app always runs as root, so `ssh` uses root's configuration.
+const NAS_NOTE: &str = if cfg!(target_os = "linux") {
+    "Read-only: runs smartctl over SSH. This app runs as root, so it uses root's SSH keys and known hosts (/root/.ssh), not your own. Nothing is installed on the NAS."
+} else {
+    "Read-only: runs smartctl over your SSH keys; nothing is installed on the NAS."
+};
+
 /// NAS hosts over SSH: configured hosts (removable), their last errors, and an add row. Returns true when the list
 /// changed (the caller saves it and rescans).
 fn nas_hosts(ui: &mut Ui, remotes: &mut Vec<crate::RemoteHost>, errors: &[String], new_host: &mut String, new_sudo: &mut bool, busy: bool) -> bool {
@@ -443,7 +565,8 @@ fn nas_hosts(ui: &mut Ui, remotes: &mut Vec<crate::RemoteHost>, errors: &[String
                 ui.label(mono_small("sudo", p().muted));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(egui::Button::new(t::icon_text(icon::CROSS, 12.0, p().muted)).frame(false)).on_hover_text("Remove host").clicked() {
+                // A change during a scan would be missed until the next one, as with "Add".
+                if ui.add_enabled(!busy, egui::Button::new(t::icon_text(icon::CROSS, 12.0, p().muted)).frame(false)).on_hover_text("Remove host").clicked() {
                     remove = Some(i);
                 }
             });
@@ -472,7 +595,7 @@ fn nas_hosts(ui: &mut Ui, remotes: &mut Vec<crate::RemoteHost>, errors: &[String
     if !new_host.trim().is_empty() && !valid {
         ui.label(small("Use [user@]host[:port]", p().warn));
     }
-    ui.label(small("Read-only: runs smartctl over your SSH keys; nothing is installed on the NAS.", p().muted));
+    ui.label(small(NAS_NOTE, p().muted));
     changed
 }
 
@@ -648,19 +771,25 @@ fn explanation(d: &Detected, r: &HealthReport) -> (Vec<String>, String) {
     (lines, advice.into())
 }
 
-/// One-line free-text note about a disk (where it sits, what it holds), saved in the settings file when editing ends.
+/// The note's edit box. It has its own id per drive, so text typed for one drive never ends up on another.
+fn comment_edit(ui: &mut Ui, id: u64, text: &mut String) -> egui::Response {
+    let width = ui.available_width();
+    ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique(("comment", id))).hint_text("Add a note about this disk").desired_width(width))
+}
+
+/// One-line free-text note about a disk (where it sits, what it holds), saved in the settings file as it is typed:
+/// picking another disk or page, or closing the app, removes the edit box before it can report the end of editing.
 fn comment_row(app: &mut App, ui: &mut Ui, id: u64) {
     let key = format!("comment.{id:016x}");
     let text = app.comments.entry(id).or_insert_with(|| crate::load_setting(&key).unwrap_or_default());
-    ui.horizontal(|ui| {
+    let changed = ui.horizontal(|ui| {
         ui.label(RichText::new("Comment:").color(p().text2));
-        let r = ui.add(egui::TextEdit::singleline(text).hint_text("Add a note about this disk").desired_width(ui.available_width()));
-        if r.lost_focus() {
-            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-            *text = clean.trim().to_string();
-            crate::save_setting(&key, text);
-        }
+        comment_edit(ui, id, text).changed()
     });
+    if changed.inner {
+        let text = text.trim().to_string();
+        app.save_settings(&[(&key, &text)]);
+    }
 }
 
 /// For SSDs: total data written by the host (NVMe health log, or the vendor lifetime-writes attribute decoded to bytes).
@@ -1647,37 +1776,83 @@ fn performance_page(app: &mut App, ui: &mut Ui, d: &Detected) {
 /// Past changes for the worse, newest first: (time, events), from consecutive history samples.
 fn alert_log(recs: &[dv_history::Record], d: &Detected) -> Vec<(u64, Vec<String>)> {
     let limits = dv_report::evaluate_temp(d).limits;
-    let state = |c: Option<i16>| match c {
-        Some(c) if c >= limits.critical_c => TempState::Critical,
-        Some(c) if c >= limits.warning_c => TempState::Warning,
-        Some(_) => TempState::Normal,
-        None => TempState::Unknown,
-    };
     let mut out: Vec<(u64, Vec<String>)> = recs.windows(2).filter_map(|w| {
-        let ev = dv_report::notify::changes(&w[0], &w[1], state(w[1].temp_c));
+        let ev = crate::worsened(&w[0], &w[1], limits);
         (!ev.is_empty()).then_some((w[1].time_s, ev))
     }).collect();
     out.reverse();
     out
 }
 
+/// What to know about using the background monitor and the app's own alerts together.
+fn monitor_hint(monitored: bool) -> &'static str {
+    if monitored {
+        "The background monitor is running and also sends alerts to the destination it was installed with, if any. Use each destination in one of the two only: the monitor to be alerted while this app is closed, or this page. Otherwise every alert arrives twice."
+    } else {
+        "Checked on every scan while the app is open (every few minutes). For alerts while it is closed, install the background monitor with dvg service install --webhook-stdin, which reads the URL without showing it to other programs. Then leave that destination out here, or its alerts arrive twice."
+    }
+}
+
 fn alerts_page(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     t::group(ui, "Alert delivery", |ui| {
-        let before = (app.alerts.enabled, app.alerts.webhook.clone(), app.alerts.command.clone());
+        let saved = |a: &crate::AlertConfig| (a.enabled, a.webhook_used, a.command.clone());
+        let before = saved(&app.alerts);
+        let mut save = false;
         ui.checkbox(&mut app.alerts.enabled, "Send an alert when a disk gets worse (health drops, new problems, status change, high temperature)");
         egui::Grid::new("alert-cfg").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.label(RichText::new("Webhook URL").color(p().text2));
-            ui.add(egui::TextEdit::singleline(&mut app.alerts.webhook).hint_text("https://hooks.slack.com/…, Discord, Teams or ntfy").desired_width(460.0));
+            ui.vertical(|ui| {
+                let edit = ui.add(egui::TextEdit::singleline(&mut app.alerts.webhook).id(egui::Id::unique("alert-webhook")).password(true).hint_text("https://hooks.slack.com/…, Discord, Teams or ntfy").desired_width(460.0));
+                if edit.changed() {
+                    // Only the URL as the user activated it gets alerts, not one that is still being typed.
+                    app.alerts.webhook_active = false;
+                }
+                let entered = !app.alerts.webhook.trim().is_empty();
+                ui.horizontal(|ui| {
+                    if t::button(ui, "Activate webhook", None, false, app.alerts.webhook_valid() && !app.alerts.webhook_ready()).clicked() {
+                        app.alerts.activate_webhook();
+                        // Also removes a URL saved by an older version, which this one replaces.
+                        save = true;
+                    }
+                    if (entered || app.alerts.webhook_used) && t::button(ui, "Stop using a webhook", None, false, true).clicked() {
+                        app.alerts.stop_webhook();
+                    }
+                    if app.alerts.webhook_ready() {
+                        ui.label(small("Active until you edit the URL or close the app.", p().text2));
+                    }
+                });
+                ui.label(small("Kept until the app closes and never saved, because anyone who has the URL can post to it.", p().muted));
+                if !app.alerts.webhook.trim().is_empty() && !app.alerts.webhook_valid() {
+                    ui.label(small("Enter a full https:// address without spaces.", p().warn));
+                } else if !app.alerts.webhook.trim().is_empty() && !app.alerts.webhook_ready() {
+                    ui.label(small("Not active. Nothing is sent to this URL, not even a test alert, until you activate it. Every edit turns it off again.", p().warn));
+                }
+                if app.alerts.webhook_waiting() {
+                    ui.label(small("A webhook was in use before. Nothing is sent to it until you enter and activate its URL.", p().warn));
+                }
+            });
             ui.end_row();
             ui.label(RichText::new("Command").color(p().text2));
-            ui.add(egui::TextEdit::singleline(&mut app.alerts.command).hint_text("program and arguments; drive details are passed in DVG_* variables").desired_width(460.0));
+            let edit = ui.add(egui::TextEdit::singleline(&mut app.alerts.command).hint_text("program and arguments; drive details are passed in DVG_* variables").desired_width(460.0));
+            if edit.changed() {
+                // Permission is for the command as it was read, not for one that is still being typed.
+                app.alerts.command_allowed = false;
+            }
             ui.end_row();
         });
-        if before != (app.alerts.enabled, app.alerts.webhook.clone(), app.alerts.command.clone()) {
-            app.alerts.save();
+        if app.alerts.old_webhook {
+            ui.label(small("An older version saved a webhook URL in the settings file as plain text. It is not used any more and is removed the next time a setting is saved. If others could read that file, create a new URL at the service that gave it to you.", p().warn));
+            save |= t::button(ui, "Remove the saved URL now", None, false, true).clicked();
+        }
+        if !app.alerts.command.trim().is_empty() {
+            ui.checkbox(&mut app.alerts.command_allowed, if cfg!(windows) { "Allow this command to run with Administrator rights until the app closes" } else { "Allow this command to run as root until the app closes" });
+            ui.label(small("Asked again each time the app starts, because other programs can change the saved command.", p().muted));
+        }
+        if save || before != saved(&app.alerts) {
+            app.save_alerts();
         }
         ui.horizontal(|ui| {
-            let can = !app.alerts.webhook.trim().is_empty() || !app.alerts.command.trim().is_empty();
+            let can = app.alerts.webhook_ready() || (app.alerts.command_allowed && !app.alerts.command.trim().is_empty());
             if t::button(ui, "Send a test alert", Some(icon::BOLT), false, can).clicked() {
                 let cfg = app.alerts.clone();
                 let msg = app.alert_msg.clone();
@@ -1695,7 +1870,7 @@ fn alerts_page(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                 ui.label(small(m, p().text2));
             }
         });
-        ui.label(small("Checked on every scan while the app is open (every few minutes). For alerts while it is closed, install the background monitor: dvg service install --webhook URL.", p().muted));
+        ui.label(small(monitor_hint(app.monitored), if app.monitored && app.alerts.enabled { p().warn } else { p().muted }));
     });
     ui.add_space(8.0);
     let recs = history_records(app, d);
@@ -1746,10 +1921,6 @@ fn series(recs: &[dv_history::Record], f: impl Fn(&dv_history::Record) -> Option
 fn os_trim() -> Option<bool> {
     static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *V.get_or_init(dv_detect::os_trim_enabled)
-}
-
-fn now_s() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The current local date and time as "YYYY-MM-DD HH:MM:SS".
@@ -1841,11 +2012,14 @@ fn section(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui), body: impl FnO
     ui.add_space(8.0);
 }
 
+/// "Disk 0 · Model", to name the disk a result belongs to.
+fn disk_label(drives: &[Detected], index: u32) -> String {
+    drives.iter().find(|d| d.index == index).map_or_else(|| format!("Disk {index}"), |d| format!("Disk {index} · {}", d.drive.identity.model))
+}
+
 pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &'static str) {
-    {
-        let mut st = app.test.lock().unwrap_or_else(|e| e.into_inner());
-        *st = TestState { running: true, kind, ..Default::default() };
-    }
+    let disk = disk_label(&app.drives, index);
+    *app.test.lock().unwrap_or_else(|e| e.into_inner()) = TestState { running: true, kind, disk, ..Default::default() };
     let state = Arc::clone(&app.test);
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -2018,7 +2192,7 @@ fn volume_bench(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             }
             if running {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0));
+                    t::busy(ui);
                     ui.label(small(format!("{}…", st.stage), p().text2));
                 });
                 ctx.request_repaint_after(Duration::from_millis(250));
@@ -2132,12 +2306,12 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     {
         let st = app.test.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = &st.error {
-            ui.label(RichText::new(e).color(p().crit));
+            ui.label(RichText::new(format!("{}: {e}", st.disk)).color(p().crit));
         }
         if st.kind == "quick" || st.kind == "full" {
             section(
                 ui,
-                if st.kind == "quick" { "Surface map (quick)" } else { "Surface map (full)" },
+                &format!("Surface map ({}) · {}", st.kind, st.disk),
                 |ui| {
                     if st.running {
                         stop = t::button(ui, "Stop", Some(icon::STOP), false, true).clicked();
@@ -2181,7 +2355,7 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
             );
         }
         if let Some((s, r)) = &st.bench {
-            section(ui, "Raw read benchmark (Q1T1)", |_| {}, |ui| {
+            section(ui, &format!("Raw read benchmark (Q1T1) · {}", st.disk), |_| {}, |ui| {
                 ui.columns(2, |c| {
                     let (l, rt) = c.split_at_mut(1);
                     for (ui, name, x) in [(&mut l[0], "SEQ1M sequential", s), (&mut rt[0], "RND4K random", r)] {
@@ -2196,7 +2370,7 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
             });
         } else if st.kind == "bench" && st.running {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(12.0));
+                t::busy(ui);
                 ui.label(small("Measuring sequential and random reads…", p().text2));
             });
         }
@@ -2253,7 +2427,7 @@ fn selftest_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) 
 
 const REPAIR_MODES: [(&str, &str); 3] = [
     ("Repair", "Rewrites only sectors that cannot be read, so the drive recovers or reallocates them. Readable sectors are never written."),
-    ("Refresh", "Reads every sector, writes the same data back and verifies it. Data is kept; do not power off while it runs."),
+    ("Refresh", "Reads every sector, writes the same data back and verifies it. Sectors that cannot be read are skipped, never overwritten. Data is kept; do not power off while it runs."),
     ("Overwrite", "Writes a pattern over the whole drive and verifies it. DESTROYS ALL DATA."),
 ];
 
@@ -2283,20 +2457,25 @@ fn repair_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
             ui.label(small(REPAIR_MODES[app.repair_mode].1, if app.repair_mode == 2 { p().crit } else { p().text2 }));
             ui.label(small("The system disk is refused, and every volume on the disk is locked and dismounted while this runs.", p().muted));
             let st = app.repair.lock().unwrap_or_else(|e| e.into_inner());
+            if running || st.error.is_some() || st.report.is_some() {
+                ui.label(t::medium(format!("{} · {}", st.mode, st.disk), 12.5));
+            }
             if let Some(e) = &st.error {
                 ui.label(RichText::new(e).color(p().crit));
             }
             if running {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0));
+                    t::busy(ui);
                     ui.label(small(format!("{mode_name} in progress…"), p().text2));
                 });
                 ctx.request_repaint_after(Duration::from_millis(300));
             }
             if let Some(r) = &st.report {
                 t::divider(ui);
+                // Refresh and overwrite do not try to repair: these are the sectors they had to leave as they were.
+                let bad = if st.mode == REPAIR_MODES[0].0 { "Unrepairable" } else { "Unreadable or unwritable" };
                 egui::Grid::new("repair-res").num_columns(4).spacing([32.0, 2.0]).show(ui, |ui| {
-                    for k in ["Processed", "Repaired sectors", "Unrepairable", "Verify mismatches"] {
+                    for k in ["Processed", "Repaired sectors", bad, "Verify mismatches"] {
                         ui.label(small(k, p().text2));
                     }
                     ui.end_row();
@@ -2306,12 +2485,15 @@ fn repair_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                     ui.label(t::mono(r.verify_mismatch.len().to_string(), 15.0));
                     ui.end_row();
                 });
+                if r.cancelled {
+                    ui.label(small("Stopped before the end of the disk.", p().warn));
+                }
                 if let Some(a) = &r.aborted {
                     ui.label(small(format!("Stopped: {a}"), p().warn));
                 }
                 if !r.unrepairable.is_empty() {
                     let l: Vec<String> = r.unrepairable.iter().take(20).map(u64::to_string).collect();
-                    ui.label(mono_small(format!("Unrepairable LBAs: {}{}", l.join(" "), if r.unrepairable.len() > 20 { " …" } else { "" }), p().crit));
+                    ui.label(mono_small(format!("{bad} LBAs: {}{}", l.join(" "), if r.unrepairable.len() > 20 { " …" } else { "" }), p().crit));
                 }
             }
         },
@@ -2324,6 +2506,14 @@ fn repair_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     {
         s.cancel = true;
     }
+}
+
+/// Records the progress of a repair. Returns whether it goes on.
+pub(crate) fn repair_progress(state: &Mutex<crate::RepairState>, done: u64, total: u64) -> bool {
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    s.done = done;
+    s.total = total;
+    !s.cancel
 }
 
 fn set_msg(msg: &Mutex<Option<String>>, ctx: &egui::Context, text: String) {
@@ -2349,13 +2539,33 @@ fn selftest_status(app: &App, ctx: &egui::Context, index: u32) {
             }
             Err(e) => format!("status unavailable: {e}"),
         };
-        set_msg(&msg, &ctx, text);
+        set_msg(&msg, &ctx, format!("Disk {index}: {text}"));
     });
+}
+
+/// Confirms a self-test against the drive that was just opened: `typed` must match that drive's own serial, not the one
+/// from the last scan, because disk numbers move when a disk is added or removed.
+fn confirm_opened(index: u32, opened: &dv_core::Drive, typed: &str) -> Option<dv_safety::Confirmation> {
+    dv_safety::Confirmation::check(opened.id, &dv_detect::confirmation_token_for(index, opened), typed)
+}
+
+/// Whether `fresh` is the disk the user confirmed. Serial-less disks have only these to tell them apart.
+fn same_disk(confirmed: &Detected, fresh: &Detected) -> bool {
+    let key = |d: &Detected| (d.index, d.drive.id, d.drive.identity.capacity_bytes);
+    key(confirmed) == key(fresh) && confirmed.path == fresh.path
 }
 
 /// Dialog frame for state-changing and destructive confirmations.
 fn dialog_frame(danger: bool) -> egui::Frame {
     egui::Frame::new().fill(p().panel).stroke(Stroke::new(1.0, if danger { p().crit } else { p().warn })).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin::same(18))
+}
+
+/// Puts the cursor in the dialog's text box unless something else has the focus. Taking it every frame would lock
+/// keyboard users out of the tick box and the buttons.
+fn focus_if_none(ui: &Ui, edit: &egui::Response) {
+    if ui.memory(|m| m.focused().is_none()) {
+        edit.request_focus();
+    }
 }
 
 fn confirm_label(serial: &str, token: &str) -> RichText {
@@ -2385,11 +2595,11 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.label(confirm_label(&serial, &token));
         let edit = ui.add(egui::TextEdit::singleline(&mut typed).font(FontId::new(14.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
-        edit.request_focus();
+        focus_if_none(ui, &edit);
         let ok = dv_safety::Confirmation::check(id, &token, &typed).is_some();
         ui.add_space(10.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if t::button(ui, "Confirm", Some(icon::PLAY), true, ok).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+            if t::button(ui, "Confirm", Some(icon::PLAY), true, ok).clicked() || (ok && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                 go = true;
             }
             if t::button(ui, "Cancel", None, false, true).clicked() {
@@ -2403,10 +2613,10 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     if go {
         let msg = Arc::clone(&app.selftest_msg);
         let ctx = ctx.clone();
-        set_msg(&msg, &ctx, "sending command…".into());
+        set_msg(&msg, &ctx, format!("Disk {index}: sending command…"));
         std::thread::spawn(move || {
             let text = match dv_detect::open_control(index) {
-                Ok(mut c) => match dv_safety::Confirmation::check(c.drive.id, &token, &typed) {
+                Ok(mut c) => match confirm_opened(index, &c.drive, &typed) {
                     Some(conf) => match c.start(test, &dv_safety::Capability::confirmed(conf, dv_safety::Class::StateChanging)) {
                         Ok(()) if test == dv_detect::SelfTest::Abort => "self-test aborted".into(),
                         Ok(()) => format!("{test:?} self-test started · use Read status to follow it"),
@@ -2416,7 +2626,7 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
                 },
                 Err(e) => format!("cannot open the drive: {e}"),
             };
-            set_msg(&msg, &ctx, text);
+            set_msg(&msg, &ctx, format!("Disk {index}: {text}"));
         });
     } else if keep {
         app.confirm = Some((index, test, typed));
@@ -2427,8 +2637,8 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
 /// is minted from the serial and checked again on the worker thread against the freshly detected drive.
 pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
     let Some((index, mode, mut typed, mut understood)) = app.repair_confirm.take() else { return };
-    let Some(d) = app.drives.iter().find(|d| d.index == index) else { return };
-    let (id, model, serial, token) = (d.drive.id, d.drive.identity.model.clone(), d.drive.identity.serial.clone(), dv_detect::confirmation_token(d));
+    let Some(d) = app.drives.iter().find(|d| d.index == index).cloned() else { return };
+    let (id, model, serial, token) = (d.drive.id, d.drive.identity.model.clone(), d.drive.identity.serial.clone(), dv_detect::confirmation_token(&d));
     let (mut keep, mut go) = (true, false);
     let resp = egui::Modal::new(egui::Id::unique("confirm-repair")).frame(dialog_frame(true)).show(ctx, |ui| {
         ui.set_width(460.0);
@@ -2446,7 +2656,7 @@ pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
         }
         ui.label(confirm_label(&serial, &token));
         let edit = ui.add(egui::TextEdit::singleline(&mut typed).font(FontId::new(14.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
-        edit.request_focus();
+        focus_if_none(ui, &edit);
         let ok = dv_safety::Confirmation::check(id, &token, &typed).is_some() && (mode != 2 || understood);
         ui.add_space(10.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2468,7 +2678,7 @@ pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
             1 => Mode::Refresh,
             _ => Mode::Overwrite(Pattern::Zero),
         };
-        *app.repair.lock().unwrap_or_else(|e| e.into_inner()) = crate::RepairState { running: true, mode: REPAIR_MODES[mode].0, ..Default::default() };
+        *app.repair.lock().unwrap_or_else(|e| e.into_inner()) = crate::RepairState { running: true, mode: REPAIR_MODES[mode].0, disk: disk_label(&app.drives, index), ..Default::default() };
         let state = Arc::clone(&app.repair);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -2480,27 +2690,32 @@ pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
             };
             // Re-detect so the capability is bound to the drive that is at this index now.
             let Some(fresh) = dv_detect::detect_all().into_iter().find(|x| x.index == index) else { return fail(format!("disk {index} is gone")) };
+            if !same_disk(&d, &fresh) {
+                return fail(format!("disk {index} is no longer the disk you confirmed; nothing was written"));
+            }
             let Some(conf) = dv_safety::Confirmation::check(fresh.drive.id, &dv_detect::confirmation_token(&fresh), &typed) else {
                 return fail("the confirmation does not match this disk; nothing was written".into());
             };
             let cap = dv_safety::Capability::confirmed(conf, dv_safety::Class::Destructive);
-            let mut w = match dv_detect::open_writer(index, fresh.drive.id) {
+            // Stopped while the disk was being checked: opening it would already dismount its volumes.
+            if state.lock().unwrap_or_else(|e| e.into_inner()).cancel {
+                return fail("stopped before anything was written".into());
+            }
+            let mut w = match dv_detect::open_writer(&fresh, &cap) {
                 Ok(w) => w,
                 Err(e) => return fail(format!("Cannot open the disk for writing: {e}")),
             };
             let mut last = Instant::now();
             let res = repair::run(&mut w, &cap, &repair::Options::new(m), |done, total| {
-                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                s.done = done;
-                s.total = total;
-                let go_on = !s.cancel;
-                drop(s);
+                let go_on = repair_progress(&state, done, total);
                 if last.elapsed().as_millis() > 250 {
                     ctx.request_repaint();
                     last = Instant::now();
                 }
                 go_on
             });
+            // Closes the disk and unlocks its volumes before the task counts as finished, which lets the app exit.
+            drop(w);
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             s.running = false;
             match res {
@@ -2511,5 +2726,202 @@ pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
         });
     } else if keep {
         app.repair_confirm = Some((index, mode, typed, understood));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::disk;
+
+    #[test]
+    fn self_test_confirmation_is_for_the_drive_that_was_opened() {
+        assert!(confirm_opened(1, &disk(1, "FAKE-A").drive, "fake-a").is_some());
+        // Disk 1 was FAKE-A when the user typed its serial, and is another drive now.
+        assert!(confirm_opened(1, &disk(1, "FAKE-B").drive, "FAKE-A").is_none());
+    }
+
+    #[test]
+    fn reports_never_replace_a_file() {
+        let dir = std::env::temp_dir().join(format!("dv-gui-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = save_new(&dir, "report", "one").unwrap();
+        let b = save_new(&dir, "report", "two").unwrap();
+        assert_eq!((a.file_name().unwrap().to_str(), b.file_name().unwrap().to_str()), (Some("report.html"), Some("report-2.html")));
+        assert_eq!((std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()), ("one".into(), "two".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
+            // A planted link is not followed, even when it points nowhere yet.
+            let target = dir.join("target");
+            std::os::unix::fs::symlink(&target, dir.join("link.html")).unwrap();
+            assert!(save_new(&dir, "link", "x").unwrap().ends_with("link-2.html"));
+            assert!(!target.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_refuses_a_disk_that_changed_after_confirmation() {
+        let d = disk(1, "");
+        assert!(same_disk(&d, &disk(1, "")));
+        assert!(!same_disk(&d, &disk(2, "")), "number and path");
+        assert!(!same_disk(&d, &disk(1, "FAKE-B")), "serial");
+        assert!(!same_disk(&d, &Detected { path: "elsewhere".into(), ..disk(1, "") }), "path");
+        let mut other = disk(1, "");
+        other.drive.identity.capacity_bytes += 512;
+        assert!(!same_disk(&d, &other), "capacity within the same MiB");
+    }
+
+    #[test]
+    fn summary_never_calls_unread_disks_ok() {
+        assert_eq!(fleet_summary(&[], 0), ("0 disks".into(), true));
+        assert_eq!(fleet_summary(&[disk(0, "FAKE-A")], 0), ("1 disk · 1 without health data".into(), false));
+        assert_eq!(fleet_summary(&[], 1), ("0 disks · 1 NAS not read".into(), false));
+    }
+
+    #[test]
+    fn a_note_is_reported_while_typing_and_stays_with_its_drive() {
+        let ctx = egui::Context::default();
+        let frame = |id: u64, text: &mut String, events: Vec<egui::Event>, focus: bool| {
+            let mut changed = false;
+            let input = egui::RawInput { events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                let r = comment_edit(ui, id, text);
+                if focus {
+                    r.request_focus();
+                }
+                changed |= r.changed();
+            })
+            .textures_delta
+            .clear();
+            changed
+        };
+        let (mut a, mut b) = (String::new(), String::new());
+        frame(1, &mut a, vec![], true);
+        assert!(frame(1, &mut a, vec![egui::Event::Text("bay 3".into())], false));
+        // Another drive is shown before the first box could lose the focus.
+        assert!(!frame(2, &mut b, vec![egui::Event::Text("x".into())], false));
+        assert_eq!((a.as_str(), b.as_str()), ("bay 3", ""));
+    }
+
+    /// Every text drawn by a frame of `app`, with its place.
+    fn placed_texts(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        fn add(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| add(s, out)),
+                egui::Shape::Text(t) => out.push((t.galley.text().into(), t.visual_bounding_rect())),
+                _ => {}
+            }
+        }
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| crate::soft::AppUi::ui(app, ui));
+        out.textures_delta.clear();
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|c| add(&c.shape, &mut all));
+        all
+    }
+
+    /// Every text drawn by a frame of `app`.
+    fn texts(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> String {
+        placed_texts(ctx, app, events).into_iter().flat_map(|(t, _)| [t, "\n".into()]).collect()
+    }
+
+    /// Clicks the button whose text ends with `label`.
+    fn click(ctx: &egui::Context, app: &mut App, label: &str) {
+        let all = placed_texts(ctx, app, vec![]);
+        let pos = all.iter().find(|(t, _)| t.ends_with(label)).unwrap_or_else(|| panic!("no {label}: {all:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        texts(ctx, app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        texts(ctx, app, vec![button(false)]);
+    }
+
+    /// Types into the webhook field, at its end.
+    fn type_url(ctx: &egui::Context, app: &mut App, event: egui::Event) {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("alert-webhook")));
+        texts(ctx, app, vec![event]);
+    }
+
+    #[test]
+    fn alerts_page_masks_the_webhook_and_warns_about_duplicates() {
+        let ctx = egui::Context::default();
+        let mut app = App::idle(&ctx, Tab::Alerts, 0, false);
+        app.drives = vec![disk(0, "FAKE-A")];
+        app.alerts = crate::AlertConfig { enabled: true, webhook_used: true, old_webhook: true, ..Default::default() };
+        let t = texts(&ctx, &mut app, vec![]);
+        assert!(t.contains("Enter the alert webhook again") && t.contains("Stop using a webhook") && t.contains("Remove the saved URL now"), "{t}");
+        assert!(t.contains(monitor_hint(false)) && !t.contains(monitor_hint(true)), "{t}");
+
+        // A pasted URL is taken, shown as dots, and settles the warnings about it.
+        app.monitored = true;
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("alert-webhook")));
+        texts(&ctx, &mut app, vec![egui::Event::Paste("https://hooks.example/secret".into())]);
+        assert_eq!(app.alerts.webhook, "https://hooks.example/secret");
+        let t = texts(&ctx, &mut app, vec![]);
+        assert!(!t.contains("hooks.example") && !t.contains("Enter the alert webhook again") && !t.contains("without spaces"), "{t}");
+        assert!(t.contains(monitor_hint(true)), "{t}");
+
+        app.alerts.webhook = "hooks.example".into();
+        assert!(texts(&ctx, &mut app, vec![]).contains("without spaces"));
+    }
+
+    #[test]
+    fn a_webhook_gets_nothing_until_activated_and_every_edit_turns_it_off() {
+        use crate::tests::NOWHERE;
+        let saved = || ["alert_webhook", "alert_webhook_used"].map(crate::load_setting);
+        let ctx = egui::Context::default();
+        let mut app = App::idle(&ctx, Tab::Alerts, 0, false);
+        app.drives = vec![disk(0, "FAKE-A")];
+        // As after an update from a version that saved the URL.
+        app.save_settings(&[("alerts", "on")]);
+        assert_eq!(app.settings_error, None);
+        let file = crate::settings_file().unwrap();
+        std::fs::write(&file, "theme=dark\nalerts=on\nalert_webhook=https://hooks.example/T0/secret\n").unwrap();
+        app.alerts = crate::AlertConfig::from_settings(crate::load_setting);
+        assert!(app.alerts.old_webhook && app.alerts.webhook_waiting());
+        let quiet = |app: &App| app.alert_msg.lock().unwrap().is_none();
+
+        // Typed, but not finished: already a valid URL, and nothing can be sent to it.
+        type_url(&ctx, &mut app, egui::Event::Text(NOWHERE.into()));
+        assert!(app.alerts.webhook == NOWHERE && app.alerts.webhook_valid() && !app.alerts.webhook_ready());
+        assert!(texts(&ctx, &mut app, vec![]).contains("off until you activate it"));
+        click(&ctx, &mut app, "Send a test alert");
+        assert!(quiet(&app), "the test button is off");
+        assert!(saved()[0].is_some(), "typing saves nothing");
+
+        // Activating it also removes the URL the older version saved, and saves none.
+        click(&ctx, &mut app, "Activate webhook");
+        assert!(app.alerts.webhook_ready() && !app.alerts.old_webhook);
+        assert_eq!(saved(), [None, Some("on".into())]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("theme=dark") && !text.contains("hooks.example") && !text.contains("127.0.0.1"), "{text}");
+        assert!(!texts(&ctx, &mut app, vec![]).contains("off until you activate it"));
+
+        // One more character, and undoing it, both leave it off.
+        let backspace = egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        type_url(&ctx, &mut app, egui::Event::Text("x".into()));
+        assert!(app.alerts.webhook != NOWHERE && app.alerts.webhook_valid() && !app.alerts.webhook_active);
+        click(&ctx, &mut app, "Activate webhook");
+        assert!(app.alerts.webhook_ready());
+        type_url(&ctx, &mut app, backspace);
+        assert!(!app.alerts.webhook_active);
+        click(&ctx, &mut app, "Send a test alert");
+        assert!(quiet(&app), "the test button is off again");
+
+        // Only a valid URL can be activated.
+        app.alerts.webhook = "hooks.example".into();
+        click(&ctx, &mut app, "Activate webhook");
+        assert!(!app.alerts.webhook_active);
+
+        // Once active, the test goes out.
+        app.alerts.webhook = NOWHERE.into();
+        click(&ctx, &mut app, "Activate webhook");
+        click(&ctx, &mut app, "Send a test alert");
+        assert!(!quiet(&app));
+
+        click(&ctx, &mut app, "Stop using a webhook");
+        assert!(app.alerts.webhook.is_empty() && !app.alerts.webhook_active && app.alerts.no_destination());
+        assert_eq!(saved(), [None, Some("off".into())]);
     }
 }

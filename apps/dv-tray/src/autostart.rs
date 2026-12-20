@@ -10,7 +10,17 @@ use std::path::PathBuf;
 pub const NAME: &str = "Disk Vanguard Tray";
 
 fn exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("diskvanguard-tray"))
+    std::env::current_exe().map_or_else(|_| PathBuf::from("diskvanguard-tray"), |p| if cfg!(target_os = "linux") { installed(p) } else { p })
+}
+
+/// Linux adds " (deleted)" to the path of a running program whose file was replaced, as a package upgrade does. The new
+/// version is at the path without it.
+#[cfg_attr(windows, allow(dead_code))]
+fn installed(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(p) if !exe.exists() => p.into(),
+        _ => exe,
+    }
 }
 
 #[cfg(windows)]
@@ -57,24 +67,42 @@ pub fn set(on: bool) -> io::Result<()> {
 #[cfg(not(windows))]
 fn desktop_file() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        // The specification says to ignore a relative path; that covers an empty one.
+        .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("autostart").join("diskvanguard-tray.desktop"))
 }
 
-/// The autostart entry for `exe` (freedesktop Desktop Entry; the path is quoted as the spec requires).
+/// The autostart entry for `exe` (freedesktop Desktop Entry). In a quoted argument, `"`, `` ` ``, `$` and `\` are escaped
+/// with a backslash. That backslash is doubled, because the file format reads escapes of its own first. `%` starts a
+/// field code unless it is doubled.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn desktop_entry(exe: &std::path::Path) -> String {
-    let quoted = exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$");
+    let mut quoted = String::new();
+    for c in exe.display().to_string().chars() {
+        match c {
+            '"' | '`' | '$' => quoted.extend(["\\\\", c.encode_utf8(&mut [0; 4])]),
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(c),
+        }
+    }
     format!(
         "[Desktop Entry]\nType=Application\nName={NAME}\nComment=Drive status in the notification area\nExec=\"{quoted}\" --autostart\nIcon=diskvanguard\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
 }
 
+/// Whether an autostart entry starts its program. Desktop settings turn one off with either of these keys instead of
+/// deleting it.
+#[cfg_attr(windows, allow(dead_code))]
+fn entry_on(text: &str) -> bool {
+    !text.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| matches!((k.trim(), v.trim()), ("Hidden", "true") | ("X-GNOME-Autostart-enabled", "false")))
+}
+
 #[cfg(not(windows))]
 pub fn enabled() -> bool {
-    desktop_file().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| !t.lines().any(|l| l.trim() == "Hidden=true"))
+    desktop_file().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| entry_on(&t))
 }
 
 #[cfg(not(windows))]
@@ -105,5 +133,26 @@ mod tests {
         let e = super::desktop_entry(std::path::Path::new("/opt/my apps/diskvanguard-tray"));
         assert!(e.contains("Exec=\"/opt/my apps/diskvanguard-tray\" --autostart\n"), "{e}");
         assert!(e.starts_with("[Desktop Entry]\nType=Application\n"));
+    }
+
+    #[test]
+    fn desktop_entry_escapes_special_characters() {
+        let e = super::desktop_entry(std::path::Path::new(r#"/opt/50%/a$b`c"d\e"#));
+        assert!(e.contains(r#"Exec="/opt/50%%/a\\$b\\`c\\"d\\\\e" --autostart"#), "{e}");
+    }
+
+    #[test]
+    fn an_entry_turned_off_by_the_desktop_counts_as_off() {
+        let e = super::desktop_entry(std::path::Path::new("/usr/bin/diskvanguard-tray"));
+        assert!(super::entry_on(&e));
+        assert!(!super::entry_on(&format!("{e}Hidden = true\n")));
+        assert!(!super::entry_on(&e.replace("enabled=true", "enabled=false")));
+    }
+
+    #[test]
+    fn autostart_survives_an_upgrade_while_running() {
+        let p = |s: &str| super::installed(s.into());
+        assert_eq!(p("/no/such/diskvanguard-tray (deleted)"), std::path::Path::new("/no/such/diskvanguard-tray"));
+        assert_eq!(p("/no/such/diskvanguard-tray"), std::path::Path::new("/no/such/diskvanguard-tray"));
     }
 }

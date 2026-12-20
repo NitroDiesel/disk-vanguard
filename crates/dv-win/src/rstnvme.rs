@@ -62,7 +62,7 @@ pub fn enumerate() -> Vec<RstNvme> {
             let Ok(handle) = h.reopen(Access::ReadWrite) else { break };
             let mut t = RstNvme { handle, port, path_id, id: DeviceId(0x5EED_A570_0000_0000 | u64::from(port) << 8 | u64::from(path_id)) };
             let mut id = vec![0u8; 4096];
-            match t.raw_nvme(&AdminCommand::identify_controller(), &mut id) {
+            match t.send_nvme(&AdminCommand::identify_controller(), &mut id, None) {
                 // A plausible Identify Controller: non-zero PCI vendor id and a model string.
                 Ok(_) if id[0..2] != [0, 0] && id[24..64].iter().any(|c| c.is_ascii_alphanumeric()) => out.push(t),
                 Ok(_) | Err(Error::Device { .. }) => {}

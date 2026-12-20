@@ -37,6 +37,7 @@ tar -C "$work" -czf "$out/$tarname.tar.gz" --owner=0 --group=0 "$tarname"
 glibc=$(objdump -T "$bin/diskvanguard" "$bin/dvg" "$bin/diskvanguard-tray" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
 deb=$work/deb
 mkdir -p "$deb/DEBIAN"
+install -m755 installer/linux/remove-monitor.sh "$deb/DEBIAN/prerm"
 cp -a "$work/stage/usr" "$deb/usr"
 cat > "$deb/DEBIAN/control" <<CONTROL
 Package: diskvanguard
@@ -73,6 +74,9 @@ $description
 
 %install
 cp -a "$work/stage/." %{buildroot}/
+
+%preun
+$(tail -n +3 installer/linux/remove-monitor.sh)
 
 %files
 /usr/bin/diskvanguard

@@ -31,6 +31,7 @@ pub struct Snapshot {
 pub struct DriveStatus {
     pub index: u32,
     pub model: String,
+    /// Opaque comparison key. Older v1 monitors wrote the actual serial here.
     pub serial: String,
     #[serde(default)]
     pub health: Option<u8>,
@@ -102,16 +103,53 @@ impl Snapshot {
 /// Writes `s` to `dir/status.json` atomically. On Unix the file is made world-readable (0644).
 pub fn write_status(dir: &Path, s: &Snapshot) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
-    let tmp = dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, json)?;
-    crate::share_readable(&tmp);
-    std::fs::rename(&tmp, dir.join(FILE))
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!("{FILE}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    let shared = dv_detect::elevated() && std::env::var_os("DVG_DATA").is_none() && dir == crate::data_dir();
+    #[cfg(windows)]
+    if shared {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x4000_0000 | 0x0004_0000); // GENERIC_WRITE | WRITE_DAC
+    }
+    let mut file = options.write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        file.write_all(&json)?;
+        #[cfg(windows)]
+        if shared {
+            dv_win::snapshot::share_with_tray(&file)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        drop(file);
+        std::fs::rename(&tmp, dir.join(FILE))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Reads a snapshot written by [`write_status`].
 pub fn read_status(path: &Path) -> io::Result<Snapshot> {
-    let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    use std::io::Read;
+    const LIMIT: u64 = 8 << 20;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized monitor snapshot"));
+    }
+    let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if snapshot.version != VERSION || snapshot.interval_s == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid monitor snapshot"));
+    }
+    Ok(snapshot)
 }
 
 /// Where a reader looks for the snapshot, most likely first. A normal user on Linux reads the system monitor's

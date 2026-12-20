@@ -76,19 +76,36 @@ fn sibling(name: &str) -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(&file))).unwrap_or_else(|| PathBuf::from(file))
 }
 
-/// Starts `cmd` without waiting for it; a thread collects its exit so no zombie is left on Linux.
-fn spawn(mut cmd: std::process::Command) -> Result<(), String> {
-    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
-    std::thread::spawn(move || child.wait());
+/// Why `what` ended the way it did, when the user should know. `code` is its exit code, `None` after a signal.
+/// pkexec exits with 126 when the user dismisses its prompt, which needs no message, and with 127 when it cannot ask or
+/// is not allowed to.
+fn exit_problem(what: &str, code: Option<i32>) -> Option<String> {
+    match code {
+        Some(0 | 126) => None,
+        Some(127) => Some(format!("{what}: no permission from the system. Check that polkit and its password prompt are running.")),
+        Some(c) => Some(format!("{what} failed (exit code {c})")),
+        None => Some(format!("{what} stopped unexpectedly")),
+    }
+}
+
+/// Starts `cmd` without waiting for it. A thread collects its exit, so no zombie is left on Linux, and hands a failure
+/// to `later`.
+fn spawn(what: &'static str, mut cmd: std::process::Command, later: impl FnOnce(String) + Send + 'static) -> Result<(), String> {
+    let mut child = cmd.spawn().map_err(|e| format!("{what}: cannot start {}: {e}", cmd.get_program().to_string_lossy()))?;
+    std::thread::spawn(move || {
+        if let Some(problem) = child.wait().ok().and_then(|s| exit_problem(what, s.code())) {
+            later(problem);
+        }
+    });
     Ok(())
 }
 
-/// Carries out menu choice `id`.
-pub fn act(id: u32) -> Outcome {
+/// Carries out menu choice `id`. `later` gets the reason when a program that did start fails afterwards.
+pub fn act(id: u32, later: impl FnOnce(String) + Send + 'static) -> Outcome {
     let r = match id {
         // The desktop app asks for Administrator (UAC) or root (pkexec) itself every time it starts.
-        OPEN => spawn(std::process::Command::new(sibling("diskvanguard"))),
-        SETUP => setup_monitor(),
+        OPEN => spawn("Disk Vanguard", std::process::Command::new(sibling("diskvanguard")), later),
+        SETUP => setup_monitor(later),
         AUTOSTART => autostart::set(!autostart::enabled()).map_err(|e| format!("Start at login: {e}")),
         EXIT => return Outcome::Exit,
         _ => Ok(()),
@@ -100,18 +117,37 @@ pub fn act(id: u32) -> Outcome {
 }
 
 /// Runs `dvg service install` with full rights: through the UAC prompt on Windows, polkit's `pkexec` on Linux.
-fn setup_monitor() -> Result<(), String> {
+fn setup_monitor(later: impl FnOnce(String) + Send + 'static) -> Result<(), String> {
     let dvg = sibling("dvg");
     #[cfg(windows)]
     {
+        let _ = later;
         if dv_win::elevation::relaunch_elevated(&dvg, "service install") { Ok(()) } else { Err("the background monitor was not set up".into()) }
     }
     #[cfg(not(windows))]
     {
         let mut cmd = std::process::Command::new("pkexec");
         cmd.arg(dvg).args(["service", "install"]);
-        spawn(cmd)
+        spawn("Setting up the background monitor", cmd, later)
     }
+}
+
+/// Runs `f` until it succeeds, at most `tries` times, with `pause` in between. At sign-in the desktop may still be
+/// starting when the tray does.
+fn retry<T, E>(tries: u32, mut f: impl FnMut() -> Result<T, E>, mut pause: impl FnMut()) -> Result<T, E> {
+    for _ in 1..tries {
+        if let Ok(v) = f() {
+            return Ok(v);
+        }
+        pause();
+    }
+    f()
+}
+
+/// [`retry`] for showing the icon: up to a minute at sign-in, once otherwise.
+#[cfg(any(windows, target_os = "linux"))]
+fn retry_at_login<T, E>(at_login: bool, f: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    retry(if at_login { 30 } else { 1 }, f, || std::thread::sleep(std::time::Duration::from_secs(2)))
 }
 
 pub fn now_s() -> u64 {
@@ -170,21 +206,21 @@ fn main() -> ExitCode {
     if has("--autostart") && autostart::opted_out() {
         return ExitCode::SUCCESS;
     }
-    run()
+    run(has("--autostart"))
 }
 
 #[cfg(windows)]
-fn run() -> ExitCode {
-    win::run()
+fn run(at_login: bool) -> ExitCode {
+    win::run(at_login)
 }
 
 #[cfg(target_os = "linux")]
-fn run() -> ExitCode {
-    linux::run()
+fn run(at_login: bool) -> ExitCode {
+    linux::run(at_login)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn run() -> ExitCode {
+fn run(_: bool) -> ExitCode {
     eprintln!("diskvanguard-tray runs on Windows and Linux");
     ExitCode::from(1)
 }
@@ -207,6 +243,39 @@ mod tests {
         let m = menu(&running, true);
         assert!(!m.iter().any(|i| matches!(i, Item::Action(SETUP, _))));
         assert!(m.contains(&Item::Check(AUTOSTART, "Start at login", true)));
+    }
+
+    #[test]
+    fn retries_until_it_works_or_gives_up() {
+        let run = |tries, works_at| {
+            let (mut calls, mut pauses) = (0, 0);
+            let r = retry(tries, || { calls += 1; if calls == works_at { Ok(calls) } else { Err(calls) } }, || pauses += 1);
+            (r, pauses)
+        };
+        assert_eq!(run(30, 1), (Ok(1), 0));
+        assert_eq!(run(30, 4), (Ok(4), 3), "the desktop came up late");
+        assert_eq!(run(3, 9), (Err(3), 2), "the last error, without a pause after it");
+        assert_eq!(run(1, 9), (Err(1), 0), "started by the user: one try");
+    }
+
+    #[test]
+    fn only_real_failures_of_started_programs_are_reported() {
+        assert_eq!(exit_problem("X", Some(0)), None);
+        assert_eq!(exit_problem("X", Some(126)), None, "the user dismissed the prompt");
+        assert!(exit_problem("X", Some(127)).unwrap().contains("polkit"));
+        assert!(exit_problem("X", Some(1)).unwrap().contains("exit code 1"));
+        assert!(exit_problem("X", None).is_some());
+    }
+
+    #[test]
+    fn a_program_that_fails_after_starting_is_reported() {
+        // This test program itself, with an option it does not know.
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--no-such-option").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn("X", cmd, move |e| tx.send(e).unwrap()).unwrap();
+        assert!(rx.recv().unwrap().starts_with("X failed (exit code "));
+        assert!(spawn("X", std::process::Command::new("dv-tray-no-such-program"), |_| {}).unwrap_err().contains("cannot start"));
     }
 
     #[test]

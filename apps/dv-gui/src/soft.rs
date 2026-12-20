@@ -302,6 +302,10 @@ fn blend(dst: &mut u32, src: [f32; 4]) {
 /// What the window shows each frame.
 pub trait AppUi {
     fn ui(&mut self, ui: &mut egui::Ui);
+    /// Asked when the window is about to close. `false` keeps it open; the app closes it later itself.
+    fn may_close(&mut self) -> bool {
+        true
+    }
 }
 
 pub struct Options {
@@ -353,6 +357,32 @@ type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 /// Largest texture side offered to egui. The font atlas starts this wide, so a modest value keeps it small (2048 × 32
 /// texels); it grows in height as more glyphs are used.
 const MAX_TEXTURE_SIDE: usize = 2048;
+
+/// Shortest time between frames of a window that is not visible.
+const HIDDEN_FRAME_GAP: Duration = Duration::from_millis(250);
+
+/// When to run the frame asked for at `t`. A hidden window is slowed down, because nothing it animates can be seen.
+fn frame_time(t: Instant, now: Instant, hidden: bool) -> Instant {
+    if hidden { t.max(now + HIDDEN_FRAME_GAP) } else { t }
+}
+
+/// What the window loop does before it sleeps.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Run a frame now, without a paint event.
+    Frame,
+    /// Ask the system for a paint event.
+    Redraw,
+    Sleep(Option<Instant>),
+}
+
+/// The next step when a frame was asked for at `at`. Windows never paints a hidden window, so its frames are run here.
+fn next_step(at: Option<Instant>, now: Instant, hidden: bool) -> Next {
+    match at {
+        Some(t) if t <= now => if hidden { Next::Frame } else { Next::Redraw },
+        t => Next::Sleep(t),
+    }
+}
 
 struct Win {
     window: Rc<Window>,
@@ -506,16 +536,23 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             win.shown = true;
             win.window.set_visible(true);
         }
-        if delay.is_zero() {
+        if delay.is_zero() && !win.hidden() {
             win.window.request_redraw();
         } else if let Some(t) = Instant::now().checked_add(delay) {
+            let t = frame_time(t, Instant::now(), win.hidden());
             self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
         }
-        !closing
+        !(closing && app.may_close())
     }
 }
 
 impl Win {
+    /// Minimized or not shown. Windows sends such a window no paint events, so its frames are run directly: the app
+    /// keeps reading the drives and sending alerts while minimized.
+    fn hidden(&self) -> bool {
+        self.window.is_minimized() == Some(true) || self.window.is_visible() == Some(false)
+    }
+
     /// Draws a frame of `w` × `h` pixels and shows it. Returns it as an image when `keep` is set (screenshots).
     /// Windows: drawn and copied to the window 32 rows at a time, so only one band is ever held in memory.
     #[cfg(windows)]
@@ -579,7 +616,15 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for
         let Some(win) = self.win.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested => {
-                event_loop.exit();
+                if self.app.as_mut().is_none_or(AppUi::may_close) {
+                    event_loop.exit();
+                } else {
+                    // Closed from the taskbar while minimized: show why the window stays.
+                    if win.hidden() {
+                        win.window.set_minimized(false);
+                    }
+                    win.window.request_redraw();
+                }
                 return;
             }
             WindowEvent::RedrawRequested => {
@@ -600,6 +645,7 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for
         let Some(win) = self.win.as_mut() else { return };
         match event {
             UserEvent::Repaint(t) => {
+                let t = frame_time(t, Instant::now(), win.hidden());
                 if t <= Instant::now() {
                     win.window.request_redraw();
                 } else {
@@ -624,17 +670,25 @@ impl<A: AppUi, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match self.next_repaint {
-            Some(t) if t <= Instant::now() => {
-                self.next_repaint = None;
+        let hidden = self.win.as_ref().is_some_and(Win::hidden);
+        let step = next_step(self.next_repaint, Instant::now(), hidden);
+        if !matches!(step, Next::Sleep(_)) {
+            self.next_repaint = None;
+        }
+        match step {
+            Next::Frame => {
+                if !self.frame() {
+                    event_loop.exit();
+                }
+            }
+            Next::Redraw => {
                 if let Some(win) = &self.win {
                     win.window.request_redraw();
                 }
-                event_loop.set_control_flow(ControlFlow::Wait);
             }
-            Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            Next::Sleep(_) => {}
         }
+        event_loop.set_control_flow(self.next_repaint.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -652,6 +706,27 @@ mod tests {
         let mut m = Mesh::default();
         m.add_colored_rect(rect, color);
         ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(m) }
+    }
+
+    #[test]
+    fn hidden_windows_run_frames_slowly() {
+        let now = Instant::now();
+        assert_eq!(frame_time(now, now, false), now);
+        assert_eq!(frame_time(now, now, true), now + HIDDEN_FRAME_GAP);
+        let later = now + Duration::from_secs(300);
+        assert_eq!(frame_time(later, now, true), later, "the next scan stays on time");
+    }
+
+    #[test]
+    fn minimized_windows_get_frames_without_paint_events() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(next_step(Some(now), now, true), Next::Frame);
+        assert_eq!(next_step(Some(now), now, false), Next::Redraw);
+        for hidden in [false, true] {
+            assert_eq!(next_step(Some(later), now, hidden), Next::Sleep(Some(later)));
+            assert_eq!(next_step(None, now, hidden), Next::Sleep(None));
+        }
     }
 
     #[test]

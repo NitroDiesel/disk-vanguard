@@ -40,6 +40,8 @@ pub struct BlockDevice {
     pub kind: DevKind,
     /// Node to open for commands: `/dev/sdX` (SG_IO works on sd nodes) or the NVMe controller `/dev/nvmeX`.
     pub command_node: PathBuf,
+    /// The kernel device name can use an instance number different from the protocol NSID.
+    pub nsid: Option<u32>,
     pub size_bytes: u64,
     pub removable: bool,
     pub rotational: Option<bool>,
@@ -97,6 +99,9 @@ pub fn enumerate_in(sysfs_block: &Path, dev: &Path) -> io::Result<Vec<BlockDevic
             .unwrap_or_default();
         out.push(BlockDevice {
             command_node,
+            nsid: if kind == DevKind::Nvme {
+                read_trim(&base.join("nsid")).and_then(|s| s.parse().ok()).filter(|n| (1..u32::MAX).contains(n))
+            } else { None },
             kind,
             size_bytes: sectors.saturating_mul(512),
             removable: read_trim(&base.join("removable")).as_deref() == Some("1"),
@@ -128,6 +133,15 @@ fn open_rdwr(p: &Path) -> io::Result<File> {
     // O_NONBLOCK so opening a removable drive without media does not block. Read/write access is required by
     // SG_IO and the NVMe admin ioctl; what may be *sent* is decided by dv-safety, not by the open mode.
     OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(p)
+}
+
+/// Check the actual open device against the selected sysfs node, including major and minor.
+pub fn matches_block_device(file: &File, sys: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = file.metadata()?;
+    let id = meta.rdev();
+    Ok(meta.file_type().is_block_device()
+        && fs::read_to_string(sys.join("dev"))?.trim() == format!("{}:{}", libc::major(id), libc::minor(id)))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -178,6 +192,10 @@ pub struct SgDevice {
 }
 
 impl SgDevice {
+    pub fn set_device_id(&mut self, id: DeviceId) {
+        self.id = id;
+    }
+
     pub fn open(node: &Path, id: DeviceId) -> io::Result<Self> {
         Ok(Self { file: open_rdwr(node)?, id, timeout_ms: 20_000 })
     }
@@ -289,6 +307,10 @@ pub struct NvmeDevice {
 }
 
 impl NvmeDevice {
+    pub fn set_device_id(&mut self, id: DeviceId) {
+        self.id = id;
+    }
+
     pub fn open(controller: &Path, id: DeviceId) -> io::Result<Self> {
         Ok(Self { file: open_rdwr(controller)?, id, timeout_ms: 20_000 })
     }
@@ -358,6 +380,7 @@ mod tests {
         mk("sda", "1953525168\n", "1\n", "WDC WD10EZEX\n");
         mk("nvme0n1", "1000215216\n", "0\n", "Samsung SSD 970 EVO Plus 500GB\n");
         fs::create_dir_all(blk.join("loop0")).unwrap();
+        fs::write(blk.join("nvme0n1/nsid"), "7\n").unwrap();
         // A virtio disk: no model file, the PCI vendor id as vendor, the serial beside the disk, rotational 1.
         mk("vda", "2097152
 ", "1
@@ -379,6 +402,7 @@ mod tests {
         assert_eq!((xvdb.kind, xvdb.model.as_str()), (DevKind::Virtual, "Xen virtual disk"));
         let devs: Vec<_> = devs.into_iter().filter(|d| d.kind != DevKind::Virtual).collect();
         assert_eq!(devs[0].name, "nvme0n1");
+        assert_eq!(devs[0].nsid, Some(7));
         assert_eq!(devs[0].command_node, PathBuf::from("/dev/nvme0"));
         assert_eq!(devs[1].size_bytes, 1953525168 * 512);
         assert_eq!(devs[1].rotational, Some(true));

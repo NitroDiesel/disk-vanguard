@@ -3,7 +3,7 @@
 The running record of what Disk Vanguard can do, what has been verified and how, and what is still open. Agents
 update this file at the end of every work session. Newest entries go first in the log.
 
-Last updated: 2026-12-05 (version 0.3).
+Updated 2026-12-20 for version 0.5.0.
 
 ## Goal
 
@@ -19,7 +19,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 - **`unsafe`** only in `dv-win`, `dv-linux` and `preos/dv-uefi`. `ci/check.sh` enforces this.
 - **No real serial numbers** in the repo: fixtures, screenshots and reports use fake or redacted serials. GUI
   screenshots are captured off-screen with `diskvanguard --redact --screenshot <png>`. Never capture the desktop.
-- **Commit and push only when the owner asks.** The repository is private.
+- **Commit and push only when the owner asks.** The repository is public.
 - **Before you finish:** run `bash ci/check.sh`, then update this file: the status tables, and a new log entry.
 
 ## Layout
@@ -61,13 +61,13 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Surface scan, raw benchmark | ✅ | Windows and Linux VM |
 | Volume benchmark (presets, mix, best-of-N, network shares) | ✅ | True queue depth: an I/O completion port on Windows, native AIO on Linux. On Windows, within about 0–13 % of DiskSpd run with CrystalDiskMark's arguments. Linux engine run on kernel 6.18 in QEMU |
 | Self-tests (ATA, NVMe, SCSI) | ◐ | Encoders tested; started on real hardware only with consent |
-| Surface repair, refresh, overwrite | ✅ | Windows VHD; Linux scsi_debug with a real MEDIUM ERROR; system and mounted disks refused |
-| History, lifetime estimate, alerts, service | ✅ | |
+| Surface repair, refresh, overwrite | ◐ | Revised writer tested on VHDX and Linux virtio with injected EIO. Windows EFI, mounted Linux and shared NVMe checks passed. Real-device hotplug remains open |
+| History, lifetime estimate, alerts, service | ◐ | Locking, disappearance alerts, credential and removal checks passed. Live install, reboot and upgrades still need validation |
 | Reports with redaction | ✅ | |
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
 | Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. The kernel and initramfs, and the ISO itself under BIOS and under UEFI, boot in QEMU and list the NVMe and SATA disks with their health. Not yet run on physical hardware |
-| Tray agent (`diskvanguard-tray`) | ◐ | Windows: unit tests, `--self-test`, and a short real run (icon added, single instance). Linux: type-checked and clippy-clean from Windows only, never run |
+| Tray agent (`diskvanguard-tray`) | ◐ | Windows synthetic snapshots and earlier live icon check. Linux VM passed session D-Bus single-instance, sign-out and unprivileged snapshot checks. Graphical host pending |
 | E-mail alerts | ☐ | |
 
 ## Still to verify on real hardware
@@ -107,6 +107,34 @@ The Overview page:
   only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-12-20, [version 0.5.0](releases/v0.5.0.md).** Includes the December review fixes and
+  follow-up validation below. The release workflow checks Windows and Linux packages before publishing
+  the installers, portable archives and SHA-256 checksums. If an upgrade fails, stop distribution and
+  preserve the user's history. Use the prior version for read-only inspection only until a fix is ready.
+
+- **2026-12-20, [follow-up validation](REVIEW-2026-12-20.md#follow-up-validation), unreleased.**
+  Ran the revised writer on disposable Windows VHDX and Linux QEMU media. Added EFI refusal on Windows.
+  Linux detected two NVMe namespaces with the same capacity before the fix. The retest confirmed 32 and
+  64 MiB, separate histories and shared-controller write refusal. A virtual USB disk was also detected.
+  - Windows monitor setup restricts its data directory and encrypts the webhook. Reinstall preserves a
+    protected destination unless explicitly cleared. Added Linux package removal hooks, two-poll missing
+    drive alerts, session-only desktop webhook activation, tray retries and Linux sign-out handling.
+  - `bash ci/check.sh` passed with 312 tests and three hardware checks ignored. Clippy passed for both targets.
+    Separately, 71 tests ran in the Alpine guest including ext4 queued I/O. D-Bus testing used an unprivileged
+    account without a graphical desktop. No live service registration, real-drive writes or publishing.
+
+- **2026-12-20, [project review](REVIEW-2026-12-20.md), unreleased.** Reviewed the workspace through
+  `f060368`. Hardened raw write confirmation, target selection, range validation and handling of transient
+  errors. Refresh skips unreadable sectors. Rechecked transport replies, benchmark file ownership and
+  completions, history locking, monitor alerts, report privacy, service settings, GUI shutdown, tray behavior
+  and release permissions. Updated the CLI and safety guidance. Earlier VHD and Linux VM results below
+  describe the old writer. Repeat them on disposable disks before release.
+  - `bash ci/check.sh` passed on Windows with 288 tests passing and three hardware checks ignored.
+    Locked all-target Clippy passed on Windows and the Linux target including the GUI. Both lockfile audits
+    found zero known vulnerabilities and the Linux dependency tree has three maintenance warnings.
+  - Windows tray self-test with synthetic status files showed the hottest problem drive first and no data
+    for stale or malformed input. No real-drive writes, package installation, release or publication.
 
 - **2026-12-06, release 0.4.0:** The tray agent and the MIT-only licence, released as v0.4.0. Notes in
   `docs/releases/v0.4.0.md`, including how to move root history from `/root/.local/share` on Linux.

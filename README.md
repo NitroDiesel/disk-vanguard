@@ -26,9 +26,8 @@ evidence behind a verdict:
   bridge families. It needs no driver and no helper service.
 - **Your NAS too.** `dvg remote nas` reads every disk in a Synology, QNAP, TrueNAS, Unraid or OpenMediaVault box over
   SSH, read-only. `dvg watch --remote nas` gives those disks history and alerts like local ones, and the desktop app lists them in the fleet rail.
-- **Safe by construction.** Commands are classified as read-only, state-changing or destructive. Anything that is not
-  read-only needs a capability token, and the only way to mint one is to type the drive's serial number. Surface scans
-  and benchmarks are read-only.
+- **Command safety.** State-changing and destructive device commands require confirmation. Surface scans and raw
+  benchmarks only read the disk. Volume benchmarks create and write their own temporary file.
 - **Light.** The CLI is about 0.65 MB. The background monitor runs in about 4 MB of RAM. History is a fixed-size,
   checksummed ring file per drive, so it never grows.
 
@@ -129,7 +128,17 @@ through GDI on Windows (`softbuffer` elsewhere), so it loads no GPU driver: abou
 
 ## Status
 
-Disk Vanguard is **0.1, early**.
+**[Disk Vanguard 0.5.0](docs/releases/v0.5.0.md)** includes the fixes from the
+[December review](docs/REVIEW-2026-12-20.md). The revised writer passed disposable Windows and Linux disk tests. Avoid repair, refresh
+and overwrite on valuable disks with v0.4.0. Repair can destroy recoverable data.
+
+Desktop commands and webhooks need activation each session. For unattended alerts, use
+`dvg service install --webhook-stdin` with a URL supplied on standard input. Reports exported by the Linux
+desktop app as root go to `/var/lib/disk-vanguard/reports` by default. Read the [alert privacy notes](docs/CLI.md#alerts)
+before configuring webhooks.
+
+The [follow-up validation](docs/REVIEW-2026-12-20.md#follow-up-validation) covers the revised writer,
+multiple NVMe namespaces, USB mass storage and Linux session D-Bus. The earlier checks below predate it.
 
 - **Windows:** verified on real NVMe hardware.
 - **Linux:** verified on a real Linux kernel (Alpine 3.24, kernel 6.18) in a VM with emulated NVMe and AHCI SATA disks.
@@ -162,8 +171,8 @@ thing:
       monitor service writing to `/var/lib/disk-vanguard`.
 
 To help, run `dvg list`, `dvg info N` and `dvg report --format md --redact` on the hardware, then open an issue with
-the output. `--redact` hides serial numbers. Read-only commands are safe on any disk; repair and self-test commands do
-nothing until you type the disk's serial number.
+the redacted report. Review the output before posting. The other two commands can display serial numbers.
+Even read-only tests can stress a failing disk.
 
 ### Pre-OS edition (preview)
 

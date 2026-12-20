@@ -329,14 +329,12 @@ fn data_dir_from(
     home.map(|h| PathBuf::from(h).join(".local/share/disk-vanguard")).unwrap_or_else(|| PathBuf::from(SYSTEM_DATA_DIR))
 }
 
-/// Makes a file (0644) or directory (0755) readable by every user, so a tray agent running as the signed-in user can
-/// read what the root monitor wrote. Errors are ignored: the owner can still read it. Does nothing on Windows, where
-/// `%ProgramData%` already lets users read.
+/// Let the tray traverse the system directory without listing private history filenames.
 pub fn share_readable(path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if path.is_dir() { 0o755 } else { 0o644 };
+        let mode = if path.is_dir() { 0o711 } else { 0o644 };
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
     #[cfg(not(unix))]
@@ -345,7 +343,7 @@ pub fn share_readable(path: &std::path::Path) {
 
 /// The history file of a drive, inside [`data_dir`].
 pub fn history_path(d: &Detected) -> std::path::PathBuf {
-    data_dir().join(dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial))
+    data_dir().join(format!("{}.dvh", drive_key(d)))
 }
 
 /// Owner adjustments per drive (see `dv_core::adjust`), keyed by [`drive_key`].
@@ -353,8 +351,12 @@ pub type Adjustments = std::collections::BTreeMap<String, Vec<dv_core::Adjustmen
 
 /// The key a drive's adjustments are stored under: its model and serial, as in its history file name.
 pub fn drive_key(d: &Detected) -> String {
-    let f = dv_history::file_name(&d.drive.identity.model, &d.drive.identity.serial);
-    f.strip_suffix(".dvh").unwrap_or(&f).to_string()
+    let f = dv_history::file_name(&d.drive.identity.model, &dv_detect::confirmation_token(d));
+    let key = f.strip_suffix(".dvh").unwrap_or(&f);
+    match d.drive.nvme_nsid {
+        Some(n) if n > 1 => format!("{key}.ns{n}"),
+        _ => key.to_owned(),
+    }
 }
 
 /// The adjustments file, `adjustments.txt` in [`data_dir`]: one drive per line, `KEY ID:OFFSET:ENABLED ...`.
@@ -401,7 +403,12 @@ fn adjustment_cache() -> &'static std::sync::Mutex<Option<Adjustments>> {
     C.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// The adjustments of one drive (read from disk once per process).
+/// Start a new monitoring cycle with the latest settings saved by the desktop app.
+pub fn reload_adjustments() {
+    *adjustment_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// The adjustments of one drive, cached between reloads.
 pub fn adjustments_for(d: &Detected) -> Vec<dv_core::Adjustment> {
     let mut c = adjustment_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let map = c.get_or_insert_with(|| parse_adjustments(&std::fs::read_to_string(adjustments_path()).unwrap_or_default()));
@@ -419,12 +426,32 @@ pub fn set_adjustments(d: &Detected, list: Vec<dv_core::Adjustment>) -> std::io:
         map.insert(drive_key(d), list);
     }
     let text = format_adjustments(&map);
-    *c = Some(map);
     let path = adjustments_path();
     std::fs::create_dir_all(data_dir())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    write_adjustments(&path, &text)?;
+    *c = Some(map);
+    Ok(())
+}
+
+fn write_adjustments(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.create_new(true).write(true).open(&tmp)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Health of `d` with the owner's adjustments applied. Every health figure the CLI, the monitor and the desktop app
@@ -456,7 +483,7 @@ fn ata_traffic(d: &Detected) -> (Option<u128>, Option<u128>) {
 
 /// The attribute history file of a drive, inside [`data_dir`].
 pub fn attr_history_path(d: &Detected) -> std::path::PathBuf {
-    data_dir().join(dv_history::attr_file_name(&d.drive.identity.model, &d.drive.identity.serial))
+    data_dir().join(format!("{}.dva", drive_key(d)))
 }
 
 /// NVMe health-log fields as numbered in the attribute history (sensors follow as 17 + sensor number).
@@ -531,7 +558,7 @@ pub fn problems(d: &dv_core::Drive) -> u32 {
     let v: u64 = match &d.smart {
         SmartSource::Ata(s) => [5u8, 197, 198].iter().filter_map(|id| s.get(*id)).map(|a| a.raw48() & 0xFFFF_FFFF).sum(),
         SmartSource::Nvme(h) => u64::try_from(h.media_errors).unwrap_or(u64::MAX),
-        SmartSource::Scsi(s) => [s.uncorrected_read, s.uncorrected_write, s.uncorrected_verify].iter().flatten().sum(),
+        SmartSource::Scsi(s) => [s.uncorrected_read, s.uncorrected_write, s.uncorrected_verify].into_iter().flatten().fold(0, u64::saturating_add),
         SmartSource::None => 0,
     };
     u32::try_from(v).unwrap_or(u32::MAX)
@@ -571,7 +598,12 @@ pub fn drive_status(d: &Detected, r: &HealthReport, t: &dv_core::TempReport, eve
     status::DriveStatus {
         index: d.index,
         model: d.drive.identity.model.clone(),
-        serial: d.drive.identity.serial.clone(),
+        // Keep the v1 field name for older tray agents. Only a stable comparison key is needed.
+        serial: if d.drive.identity.serial.trim().is_empty() {
+            format!("disk-{:016x}-{}", d.drive.id.0, d.index)
+        } else {
+            format!("disk-{:016x}", d.drive.id.0)
+        },
         health: r.health,
         condition: r.status().into(),
         temp_c: d.drive.temperature_c,
@@ -589,6 +621,38 @@ mod tests {
     fn sample() -> Vec<Detected> {
         let id = Identity { model: "Test <SSD>".into(), serial: "SN\"1".into(), firmware: "1.0".into(), capacity_bytes: 500_000_000_000, bus: BusKind::Nvme, media: MediaKind::Nvme, rpm: None, trim: None };
         vec![Detected { index: 0, path: "test".into(), via: "fixture", drive: Drive::new(id, SmartSource::None), notes: vec![] }]
+    }
+
+    #[test]
+    fn another_namespace_cannot_share_history_or_alert_identity() {
+        let mut a = sample().remove(0);
+        let legacy = history_path(&a);
+        a.drive.set_namespace(Some(1), 32 << 20);
+        let mut b = a.clone();
+        b.drive.set_namespace(Some(2), 64 << 20);
+        assert_eq!(history_path(&a), legacy);
+        assert_ne!(history_path(&a), history_path(&b));
+        assert_ne!(a.drive.id, b.drive.id);
+        assert_eq!(b.drive.identity.capacity_bytes, 64 << 20);
+    }
+
+    #[test]
+    fn identical_models_without_serials_have_separate_history() {
+        let mut disks = sample();
+        let a = &mut disks[0];
+        a.drive.identity.serial.clear();
+        let mut b = a.clone();
+        b.index += 1;
+        assert_ne!(history_path(a), history_path(&b));
+        assert_ne!(attr_history_path(a), attr_history_path(&b));
+    }
+
+    #[test]
+    fn public_snapshot_omits_hardware_serial() {
+        let d = &sample()[0];
+        let status = drive_status(d, &assess_adjusted(d), &evaluate_temp(d), vec![]);
+        assert!(!status.serial.contains(&d.drive.identity.serial));
+        assert!(status.serial.starts_with("disk-"));
     }
 
     #[test]

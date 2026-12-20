@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
@@ -22,10 +22,13 @@ jobs:
         shell: pwsh
         run: |
           $crate = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}".TrimStart("v") -ne $crate) {
-            throw "tag ${{ github.ref_name }} does not match Cargo.toml version $crate"
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -cne "v$crate") {
+            throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $crate"
           }
           "VERSION=$crate" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run Windows regression tests
+        run: cargo test --workspace --locked
 
       - name: Build
         run: cargo build --release --locked -p dv-cli -p dv-gui -p dv-tray
@@ -39,13 +42,18 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$env:VERSION" installer\diskvanguard.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
 
-      # Install silently, check the files, the version and PATH, then uninstall and check everything is gone.
-      - name: Test install and uninstall
+      - name: Test Windows upgrade, desktop startup, monitor and uninstall
         shell: pwsh
         run: |
           $setup = "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe"
           $dir = Join-Path $env:RUNNER_TEMP "Disk Vanguard"
-          Start-Process $setup -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=addtopath", "/DIR=`"$dir`""
+          $old = Join-Path $env:RUNNER_TEMP "previous.exe"
+          Invoke-WebRequest "https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.4.0/DiskVanguard-0.4.0-setup-x64.exe" -OutFile $old
+          if ((Get-FileHash $old).Hash -ne '5117c125e4fcf7f83bcae806764d2b27b4ccf687e242ebad8795038992a39faa') { throw "previous installer checksum mismatch" }
+          foreach ($installer in $old, $setup) {
+            $process = Start-Process $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=addtopath", "/DIR=`"$dir`""
+            if ($process.ExitCode -ne 0) { throw "installation failed ($($process.ExitCode))" }
+          }
           foreach ($f in "diskvanguard.exe", "dvg.exe", "diskvanguard-tray.exe", "unins000.exe", "LICENSE.txt") {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "missing after install: $f" }
           }
@@ -53,11 +61,22 @@ jobs:
           if ($out -notmatch [regex]::Escape($env:VERSION)) { throw "dvg --version printed '$out'" }
           $envKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
           if ((Get-ItemProperty $envKey).Path -notlike "*$dir*") { throw "install folder not added to PATH" }
-          Start-Process (Join-Path $dir "unins000.exe") -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          $png = Join-Path $env:RUNNER_TEMP "desktop.png"
+          $env:DVG_DATA = Join-Path $env:RUNNER_TEMP "gui-data"
+          $app = Start-Process (Join-Path $dir "diskvanguard.exe") -WindowStyle Hidden -PassThru -ArgumentList "--redact", "--screenshot", "`"$png`"", "--delay", "2"
+          if (-not $app.WaitForExit(60000) -or $app.ExitCode -ne 0 -or (Get-Item $png).Length -lt 1024) { throw "desktop smoke test failed" }
+          Remove-Item Env:DVG_DATA
+          & (Join-Path $dir "dvg.exe") service install
+          if ($LASTEXITCODE -ne 0) { throw "monitor install failed" }
+          $status = Join-Path $env:ProgramData "DiskVanguard\status.json"
+          for ($i = 0; $i -lt 45 -and -not (Test-Path $status); $i++) { Start-Sleep 1 }
+          if (-not (Test-Path $status)) { throw "no monitor snapshot" }
+          Start-Process (Join-Path $dir "unins000.exe") -WindowStyle Hidden -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
           # The uninstaller finishes from a temporary copy of itself; give it a moment.
           for ($i = 0; $i -lt 30 -and (Test-Path (Join-Path $dir "dvg.exe")); $i++) { Start-Sleep 1 }
           if (Test-Path (Join-Path $dir "dvg.exe")) { throw "files left after uninstall" }
           if ((Get-ItemProperty $envKey).Path -like "*$dir*") { throw "install folder left in PATH" }
+          if (Get-ScheduledTask -TaskName 'Disk Vanguard Monitor' -ErrorAction SilentlyContinue) { throw "monitor left after uninstall" }
           "install and uninstall OK"
 
       - name: Portable zip
@@ -82,10 +101,13 @@ jobs:
       - name: Version
         run: |
           crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "${{ github.ref_type }}" = tag ] && [ "${{ github.ref_name }}" != "v$crate" ]; then
-            echo "tag ${{ github.ref_name }} does not match Cargo.toml version $crate"; exit 1
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$crate" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"; exit 1
           fi
           echo "VERSION=$crate" >> "$GITHUB_ENV"
+
+      - name: Run Linux regression tests
+        run: DVG_AIO_TEST_DIR="$RUNNER_TEMP" cargo test --workspace --locked
 
       - name: Build
         run: cargo build --release --locked -p dv-cli -p dv-gui -p dv-tray
@@ -93,13 +115,16 @@ jobs:
       - name: Build the packages
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q rpm desktop-file-utils
+          sudo apt-get install -y -q rpm desktop-file-utils xvfb xauth libxkbcommon-x11-0
           desktop-file-validate installer/linux/diskvanguard.desktop
           installer/linux/build.sh "$VERSION"
 
       # Install, check the files and the version, then remove and check everything is gone.
-      - name: Test the .deb (Ubuntu)
+      - name: Test Debian upgrade, desktop startup, monitor and removal
         run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous.deb" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.4.0/DiskVanguard-0.4.0-amd64.deb
+          echo "7166b883a60727c084fd040cbf906786c366300a5d640ed906196f73c92ef75f  $RUNNER_TEMP/previous.deb" | sha256sum -c -
+          sudo apt-get install -y -q "$RUNNER_TEMP/previous.deb"
           sudo apt-get install -y -q "./target/installer/DiskVanguard-$VERSION-amd64.deb"
           for f in /usr/bin/diskvanguard /usr/bin/dvg /usr/bin/diskvanguard-tray /usr/share/applications/diskvanguard.desktop \
                    /usr/share/icons/hicolor/256x256/apps/diskvanguard.png /usr/share/doc/diskvanguard/LICENSE; do
@@ -107,7 +132,16 @@ jobs:
           done
           dvg --version | grep -F "$VERSION"
           diskvanguard-tray --version | grep -F "$VERSION"
+          timeout 60 xvfb-run -a diskvanguard --redact --screenshot "$RUNNER_TEMP/desktop.png" --delay 2
+          test -s "$RUNNER_TEMP/desktop.png"
+          sudo /usr/bin/dvg service install
+          for i in {1..45}; do test ! -s /var/lib/disk-vanguard/status.json || break; sleep 1; done
+          test -s /var/lib/disk-vanguard/status.json
+          systemctl is-active disk-vanguard.service
+          sudo touch /etc/disk-vanguard-webhook
           sudo apt-get remove -y -q diskvanguard
+          test ! -e /etc/systemd/system/disk-vanguard.service
+          test ! -e /etc/disk-vanguard-webhook
           test ! -e /usr/bin/dvg || { echo "files left after removal"; exit 1; }
           test ! -e /usr/bin/diskvanguard-tray || { echo "tray left after removal"; exit 1; }
           echo "deb install and removal OK"
@@ -120,7 +154,12 @@ jobs:
             test -x /usr/bin/diskvanguard-tray
             dvg --version | grep -F '$VERSION'
             diskvanguard-tray --version | grep -F '$VERSION'
+            mkdir -p /etc/systemd/system
+            printf '%s\n' '[Unit]' 'Description=Disk Vanguard storage monitor' '[Service]' 'ExecStart=\"/usr/bin/dvg\" watch --interval 600' > /etc/systemd/system/disk-vanguard.service
+            touch /etc/disk-vanguard-webhook
             dnf remove -y -q diskvanguard
+            test ! -e /etc/systemd/system/disk-vanguard.service
+            test ! -e /etc/disk-vanguard-webhook
             test ! -e /usr/bin/dvg
             test ! -e /usr/bin/diskvanguard-tray
             echo 'rpm install and removal OK'"
@@ -140,12 +179,13 @@ jobs:
             target/installer/*.tar.gz
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: write
     needs: [windows, linux]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -155,11 +195,17 @@ jobs:
           merge-multiple: true
 
       - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=${TAG#v}
+          for suffix in setup-x64.exe portable-x64.zip amd64.deb x86_64.rpm linux-x86_64.tar.gz; do
+            test -s "dist/DiskVanguard-$version-$suffix"
+          done
+          test "$(find dist -type f | wc -l)" -eq 5
           (cd dist && sha256sum * > ../SHA256SUMS.txt) && mv SHA256SUMS.txt dist/ && cat dist/SHA256SUMS.txt
           flags=(--title "Disk Vanguard $version")
           if [ -f "docs/releases/$TAG.md" ]; then flags+=(--notes-file "docs/releases/$TAG.md"); else flags+=(--generate-notes); fi
           # A tag with a suffix (v0.2.0-rc1) is a pre-release; a plain version is a full release.
           case $version in *-*) flags+=(--prerelease) ;; esac
-          gh release create "$TAG" "${flags[@]}" dist/*
+          gh release create "$TAG" --verify-tag "${flags[@]}" dist/*

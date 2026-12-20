@@ -196,9 +196,11 @@ pub struct Drive {
     pub db: Option<alloc::boxed::Box<DbInfo>>,
     /// NVMe Identify data, for the information page; boxed for the same reason.
     pub nvme: Option<alloc::boxed::Box<NvmeIdentify>>,
+    /// Native namespace reported by the OS, when available.
+    pub nvme_nsid: Option<u32>,
 }
 
-/// The NVMe Identify Controller and Identify Namespace 1 data a drive returned.
+/// The NVMe Identify Controller and selected namespace data a drive returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NvmeIdentify {
     pub controller: IdentifyController,
@@ -244,6 +246,7 @@ impl Drive {
             power_on_unit,
             db: None,
             nvme: None,
+            nvme_nsid: None,
         };
         d.refresh();
         d
@@ -254,6 +257,18 @@ impl Drive {
         self.nvme_wctemp_k = wctemp_k;
         self.nvme_cctemp_k = cctemp_k;
         self
+    }
+
+    /// Keep the original key for the default namespace and distinguish others on the same controller.
+    pub fn set_namespace(&mut self, nsid: Option<u32>, size_bytes: u64) {
+        self.nvme_nsid = nsid;
+        self.identity.capacity_bytes = size_bytes;
+        self.id = self.identity.id();
+        if let Some(n) = nsid.filter(|n| *n > 1) {
+            for b in n.to_le_bytes() {
+                self.id.0 = (self.id.0 ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+            }
+        }
     }
 
     /// Overrides the unit of the ATA power-on-time attribute (see [`crate::power::PowerOnOverride`]).

@@ -1,51 +1,134 @@
 //! Installs `dvg watch` as an always-on background monitor: a Windows scheduled task that starts at boot as
 //! SYSTEM, or a systemd service on Linux. Uninstall removes exactly what install created.
 
-pub const TASK_NAME: &str = "Disk Vanguard Monitor";
+#[cfg(not(windows))]
 pub const UNIT_PATH: &str = "/etc/systemd/system/disk-vanguard.service";
+#[cfg(not(windows))]
+pub const WEBHOOK_PATH: &str = "/etc/disk-vanguard-webhook";
 
-/// The `watch` arguments the service runs with.
-pub fn watch_args(interval: u64, webhook: Option<&str>) -> Vec<String> {
-    let mut v = vec!["watch".to_string(), "--interval".to_string(), interval.to_string()];
-    if let Some(w) = webhook {
-        v.push("--webhook".into());
-        v.push(w.into());
+pub fn stdin_webhook(input: impl std::io::Read) -> Result<String, &'static str> {
+    use std::io::BufRead;
+    let mut value = String::new();
+    std::io::BufReader::new(input.take(8195)).read_line(&mut value).map_err(|_| "cannot read webhook")?;
+    let url = value.trim_end_matches(['\r', '\n']);
+    if url.len() > 8192 || !dv_report::notify::valid_webhook(url) {
+        return Err("expected a valid webhook on standard input");
     }
-    v
+    Ok(url.to_owned())
 }
 
-/// `schtasks` arguments to create the boot-time task.
-pub fn windows_install_args(exe: &str, args: &[String]) -> Vec<String> {
-    let quoted: Vec<String> = args.iter().map(|a| if a.contains(' ') { format!("\\\"{a}\\\"") } else { a.clone() }).collect();
-    vec![
-        "/Create".into(),
-        "/TN".into(),
-        TASK_NAME.into(),
-        "/SC".into(),
-        "ONSTART".into(),
-        "/RU".into(),
-        "SYSTEM".into(),
-        "/RL".into(),
-        "HIGHEST".into(),
-        "/TR".into(),
-        format!("\"{exe}\" {}", quoted.join(" ")),
-        "/F".into(),
-    ]
+#[derive(PartialEq, Eq)]
+pub enum Webhook {
+    Keep,
+    Replace(String),
+    Clear,
 }
 
-/// `schtasks` arguments to start the task now, so the monitor runs without waiting for the next boot.
-pub fn windows_run_args() -> Vec<String> {
-    vec!["/Run".into(), "/TN".into(), TASK_NAME.into()]
+/// Validate every option before replacing an existing service or its credentials.
+pub fn options(args: &[String], input: impl std::io::Read) -> Result<(u64, Webhook), &'static str> {
+    let mut interval = None;
+    let mut hook = Webhook::Keep;
+    let mut stdin = false;
+    let mut options = args.iter().map(String::as_str);
+    while let Some(arg) = options.next() {
+        match arg {
+            "--interval" if interval.is_none() => {
+                let s = options.next().ok_or("missing interval")?;
+                interval = Some(s.parse::<u64>().ok().filter(|v| *v >= 10).ok_or("interval must be at least 10 seconds")?);
+            }
+            "--webhook" if hook == Webhook::Keep && !stdin => {
+                let s = options.next().filter(|s| s.len() <= 8192 && dv_report::notify::valid_webhook(s))
+                    .ok_or("invalid or missing webhook URL")?;
+                hook = Webhook::Replace(s.to_owned());
+            }
+            "--webhook-stdin" if hook == Webhook::Keep && !stdin => stdin = true,
+            "--no-webhook" if hook == Webhook::Keep && !stdin => hook = Webhook::Clear,
+            _ => return Err("unknown or duplicate service option"),
+        }
+    }
+    if stdin {
+        hook = Webhook::Replace(stdin_webhook(input)?);
+    }
+    Ok((interval.unwrap_or(600), hook))
 }
 
-pub fn windows_uninstall_args() -> Vec<String> {
-    vec!["/Delete".into(), "/TN".into(), TASK_NAME.into(), "/F".into()]
+/// The systemd unit is public. Keep the optional credential in a separate root-only file.
+#[cfg(unix)]
+pub fn set_webhook(url: Option<&str>) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(url) = url else {
+        return match std::fs::remove_file(WEBHOOK_PATH) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
+    };
+    let tmp = format!("{WEBHOOK_PATH}.{}.tmp", std::process::id());
+    let mut file = std::fs::OpenOptions::new().mode(0o600).create_new(true).write(true).open(&tmp)?;
+    let res = file.write_all(url.as_bytes()).and_then(|_| file.sync_all()).and_then(|_| std::fs::rename(&tmp, WEBHOOK_PATH));
+    if res.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    res
 }
 
+/// A secret never belongs in either the task command line or the public unit.
+pub fn watch_args(interval: u64, has_webhook: bool) -> Vec<String> {
+    let mut args = vec!["watch".into(), "--interval".into(), interval.to_string()];
+    if has_webhook {
+        args.push("--service-webhook".into());
+    }
+    args
+}
+
+#[cfg(windows)]
+pub fn windows(operation: &str, exe: &str, args: &[String], hook: &Webhook) -> std::io::Result<Vec<u8>> {
+    use std::io::{self, Write};
+    use std::process::{Command, Stdio};
+    let system = dv_win::system_directory()?;
+    let mut child = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .current_dir(&system)
+        .args(["-NoLogo", "-NonInteractive", "-NoProfile", "-Command", include_str!("monitor.ps1")])
+        .env("DVG_MONITOR_OPERATION", operation)
+        .env("DVG_MONITOR_EXE", exe)
+        .env("DVG_MONITOR_ARGS", args.join(" "))
+        .env("DVG_MONITOR_KEEP", if *hook == Webhook::Keep { "1" } else { "0" })
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+    let bytes = match hook { Webhook::Replace(s) => s.as_bytes(), _ => &[] };
+    let sent = child.stdin.take().ok_or_else(|| io::Error::other("missing monitor pipe"))?.write_all(bytes);
+    let out = child.wait_with_output()?;
+    sent?;
+    if !out.status.success() {
+        return Err(io::Error::other("Windows monitor operation failed (requires Administrator rights)"));
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(windows)]
+pub fn read_webhook() -> std::io::Result<String> {
+    String::from_utf8(windows("read", "", &[], &Webhook::Keep)?).map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
+pub fn read_webhook() -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::io::Read;
+    let file = std::fs::File::open(WEBHOOK_PATH)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::other("expected a root-only webhook file"));
+    }
+    let mut url = String::new();
+    file.take(8193).read_to_string(&mut url)?;
+    Ok(url)
+}
+
+#[cfg(any(not(windows), test))]
 /// systemd unit text.
 pub fn systemd_unit(exe: &str, args: &[String]) -> String {
+    let exe = format!("\"{}\"", exe.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$"));
     format!(
-        "[Unit]\nDescription=Disk Vanguard storage monitor\nAfter=local-fs.target\n\n[Service]\nType=simple\nExecStart={exe} {}\nRestart=on-failure\nNice=10\nIOSchedulingClass=idle\nProtectHome=yes\nNoNewPrivileges=yes\nStateDirectory=disk-vanguard\nStateDirectoryMode=0755\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=Disk Vanguard storage monitor\nAfter=local-fs.target\n\n[Service]\nType=simple\nExecStart={exe} {}\nRestart=on-failure\nNice=10\nIOSchedulingClass=idle\nProtectHome=yes\nNoNewPrivileges=yes\nStateDirectory=disk-vanguard\nStateDirectoryMode=0711\n\n[Install]\nWantedBy=multi-user.target\n",
         args.join(" ")
     )
 }
@@ -55,16 +138,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_input_is_bounded_and_never_becomes_a_service_argument() {
+        let parse = |s: &str| options(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>(), &b"https://example.invalid/test\r\n"[..]);
+        assert!(parse("--webhook-stdin --interval 10").unwrap() == (10, Webhook::Replace("https://example.invalid/test".to_owned())));
+        assert!(parse("").unwrap().1 == Webhook::Keep);
+        assert!(parse("--no-webhook").unwrap().1 == Webhook::Clear);
+        for bad in ["--webhook", "--webhook-stdin --webhook https://example.invalid", "--interval wrong", "--interval 9", "--webhok", "--no-webhook --webhook-stdin"] {
+            assert!(parse(bad).is_err());
+        }
+        assert!(stdin_webhook(format!("https://example.invalid/{}", "x".repeat(8192)).as_bytes()).is_err());
+        assert!(stdin_webhook(&b"\n"[..]).is_err());
+    }
+
+    #[test]
     fn task_and_unit_contents() {
-        let a = watch_args(300, Some("https://ntfy.sh/x"));
-        let w = windows_install_args(r"C:\Program Files\Disk Vanguard\dvg.exe", &a);
-        assert!(w.contains(&"ONSTART".to_string()) && w.contains(&"SYSTEM".to_string()));
-        assert!(w.iter().any(|x| x.starts_with("\"C:\\Program Files\\Disk Vanguard\\dvg.exe\" watch --interval 300")));
-        let u = systemd_unit("/usr/bin/dvg", &a);
-        assert!(u.contains("ExecStart=/usr/bin/dvg watch --interval 300 --webhook https://ntfy.sh/x"));
+        let a = watch_args(300, true);
+        assert_eq!(a, ["watch", "--interval", "300", "--service-webhook"]);
+        assert_eq!(watch_args(300, false), ["watch", "--interval", "300"]);
+        let u = systemd_unit("/opt/Disk Vanguard/dvg", &a);
+        assert!(u.contains("ExecStart=\"/opt/Disk Vanguard/dvg\" watch --interval 300 --service-webhook"));
+        assert!(!u.contains("https://"));
         assert!(u.contains("NoNewPrivileges=yes"));
-        // The root service keeps its files in /var/lib/disk-vanguard (ProtectHome hides /root), readable by users.
-        assert!(u.contains("StateDirectory=disk-vanguard\nStateDirectoryMode=0755\n"));
-        assert_eq!(windows_run_args(), ["/Run", "/TN", TASK_NAME]);
+        assert!(u.contains("StateDirectory=disk-vanguard\nStateDirectoryMode=0711\n"));
     }
 }

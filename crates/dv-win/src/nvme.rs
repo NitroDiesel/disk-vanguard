@@ -48,6 +48,9 @@ impl NvmeProtocolSpecific {
     pub fn set_device_id(&mut self, id: DeviceId) {
         self.id = id;
     }
+    pub fn scsi_translation(&self) -> std::io::Result<crate::ScsiPassThrough> {
+        Ok(crate::ScsiPassThrough::new(self.handle.duplicate()?, self.id))
+    }
 }
 
 impl Target for NvmeProtocolSpecific {
@@ -93,8 +96,11 @@ impl NvmeTransport for NvmeProtocolSpecific {
         let data_off = get_u32(b, ps + offset_of!(STORAGE_PROTOCOL_SPECIFIC_DATA, ProtocolDataOffset)) as usize;
         let data_len = get_u32(b, ps + offset_of!(STORAGE_PROTOCOL_SPECIFIC_DATA, ProtocolDataLength)) as usize;
         let start = ps.checked_add(data_off).ok_or(Error::BadResponse("data offset overflow"))?;
-        let n = data_len.min(len);
-        let src = crate::wire::slice_at(b, start, n).ok_or(Error::BadResponse("protocol data outside the buffer"))?;
+        if data_off < SPEC_LEN || data_len > len {
+            return Err(Error::BadResponse("invalid NVMe response offset or length"));
+        }
+        let n = data_len;
+        let src = crate::wire::slice_at(&b[..got], start, n).ok_or(Error::BadResponse("protocol data outside the response"))?;
         out[..n].copy_from_slice(src);
         Ok((Completion { dw0: get_u32(b, ps + offset_of!(STORAGE_PROTOCOL_SPECIFIC_DATA, FixedProtocolReturnData)), status: 0 }, n))
     }
