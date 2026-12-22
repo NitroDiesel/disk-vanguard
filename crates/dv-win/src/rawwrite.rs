@@ -12,7 +12,8 @@
 
 use std::io;
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{FILE_DEVICE_CD_ROM, FILE_DEVICE_DISK, FILE_DEVICE_DVD};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::Storage::FileSystem::{
     FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, ReadFile, WriteFile, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
@@ -27,6 +28,7 @@ use crate::handle::{Access, DeviceHandle};
 use crate::raw::AlignedBuf;
 
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 
@@ -92,6 +94,35 @@ fn parse_extents(out: &[u8]) -> io::Result<Vec<u32>> {
         .collect())
 }
 
+/// Disks behind a volume that reported no extents, from its device type and number. Only two answers are certain: a CD
+/// or DVD is on no disk, and a card reader without a card (`no_media`) is the one disk it names. A volume that spans
+/// disks has no device number, so it never gets here.
+fn disks_without_extents(device_number: &[u8], no_media: bool) -> Option<Vec<u32>> {
+    // STORAGE_DEVICE_NUMBER: device type, device number, partition number.
+    let word = |i: usize| device_number.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (kind, number, _) = (word(0)?, word(1)?, word(2)?);
+    match kind {
+        FILE_DEVICE_CD_ROM | FILE_DEVICE_DVD => Some(Vec::new()),
+        FILE_DEVICE_DISK if no_media && number != u32::MAX => Some(vec![number]),
+        _ => None,
+    }
+}
+
+/// Every physical disk a volume touches, for deciding whether it must be locked. Unlike [`volume_disks`] this also
+/// answers for CD/DVD volumes and empty card readers. Anything that cannot be identified for certain is an error.
+fn locked_disks(volume_path: &str) -> io::Result<Vec<u32>> {
+    let e = match volume_disks(volume_path) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    let mut out = [0u8; 12];
+    let known = DeviceHandle::open(volume_path, Access::Query)
+        .and_then(|h| h.ioctl(IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut out))
+        .ok()
+        .and_then(|n| disks_without_extents(&out[..n.min(out.len())], matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE))));
+    known.ok_or_else(|| io::Error::new(e.kind(), format!("cannot identify disks for {volume_path}: {e}")))
+}
+
 /// Every volume (`\\?\Volume{GUID}`, no trailing backslash), lettered or not, including EFI and recovery partitions.
 pub fn all_volumes() -> io::Result<Vec<String>> {
     let mut out = Vec::new();
@@ -149,8 +180,7 @@ impl RawWriter {
         // Finish discovery before locking anything, and acquire every lock before dismounting.
         let mut targets = Vec::new();
         for v in all_volumes()? {
-            let disks = volume_disks(&v).map_err(|e| io::Error::new(e.kind(), format!("cannot identify disks for {v}: {e}")))?;
-            if !disks.contains(&index) {
+            if !locked_disks(&v)?.contains(&index) {
                 continue;
             }
             targets.push(v);
@@ -257,6 +287,23 @@ mod tests {
         wide[0] = 17;
         wide[8 + 16 * 24] = 42;
         assert_eq!(parse_extents(&wide).unwrap().last(), Some(&42));
+    }
+
+    #[test]
+    fn volumes_without_extents_are_skipped_only_when_identified() {
+        let id = |kind: u32, number: u32| [kind, number, u32::MAX].map(u32::to_le_bytes).concat();
+        // A disc is on no disk, whatever its number: CD-ROM 0 is not disk 0.
+        for kind in [FILE_DEVICE_CD_ROM, FILE_DEVICE_DVD] {
+            assert_eq!(disks_without_extents(&id(kind, 0), false), Some(vec![]));
+        }
+        // An empty card reader still counts as its own disk; a disk that failed to answer for another reason does not.
+        assert_eq!(disks_without_extents(&id(FILE_DEVICE_DISK, 3), true), Some(vec![3]));
+        assert_eq!(disks_without_extents(&id(FILE_DEVICE_DISK, 3), false), None);
+        assert_eq!(disks_without_extents(&id(FILE_DEVICE_DISK, u32::MAX), true), None);
+        assert_eq!(disks_without_extents(&id(0x14, 0), true), None, "a network volume");
+        for n in 0..12 {
+            assert_eq!(disks_without_extents(&id(FILE_DEVICE_CD_ROM, 0)[..n], false), None);
+        }
     }
 
     /// The system disk is always refused, whatever else is true. Opening fails before any handle is written to.

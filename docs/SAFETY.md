@@ -64,6 +64,8 @@ No pass-through feature sends a Destructive command. The only raw writes are in 
   capacity and sector geometry. An invalid CLI range never defaults to the whole disk.
 - **Windows.** The writer resolves the running Windows directory through the OS and refuses disks backing its
   volume. A failed volume lookup or incomplete list of extents aborts the operation, even for an unrelated volume.
+  Two kinds of volume have no extents and are identified by their device type instead: CD/DVD volumes, including
+  mounted ISO images, are on no disk, and an empty card reader counts as the one disk it names.
   It checks the descriptor and size on the open handle and obtains all target locks before dismounting volumes.
   The target handle's partition layout is also checked for EFI system partitions, including those on
   another disk. Unknown or incomplete layouts are refused.
