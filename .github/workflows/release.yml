@@ -53,7 +53,20 @@ jobs:
           foreach ($installer in $old, $setup) {
             $process = Start-Process $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=addtopath", "/DIR=`"$dir`""
             if ($process.ExitCode -ne 0) { throw "installation failed ($($process.ExitCode))" }
+            # A monitor the old version set up is running during the upgrade.
+            if ($installer -eq $old) {
+              & (Join-Path $dir "dvg.exe") service install --interval 700
+              if ($LASTEXITCODE -ne 0) { throw "previous monitor install failed" }
+              Start-Sleep 3
+              $before = Get-Process dvg | Where-Object Path -eq (Join-Path $dir "dvg.exe")
+              if (-not $before) { throw "previous monitor is not running" }
+            }
           }
+          $task = Get-ScheduledTask -TaskName 'Disk Vanguard Monitor'
+          if ($task.Actions[0].Arguments -notmatch '--interval 700') { throw "the upgrade changed the monitor's settings" }
+          Start-Sleep 3
+          $after = Get-Process dvg | Where-Object Path -eq (Join-Path $dir "dvg.exe")
+          if (-not $after -or $after.Id -contains $before.Id) { throw "the upgrade did not restart the monitor" }
           foreach ($f in "diskvanguard.exe", "dvg.exe", "diskvanguard-tray.exe", "unins000.exe", "LICENSE.txt") {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "missing after install: $f" }
           }

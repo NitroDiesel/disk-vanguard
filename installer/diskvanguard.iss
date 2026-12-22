@@ -86,6 +86,80 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""{#MonitorTask}"" /F";
 const
   EnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
 
+var
+  MonitorStopped, TrayStopped: Boolean;
+
+function RunHidden(FileName, Params: string): Integer;
+begin
+  if not Exec(ExpandConstant('{sys}\') + FileName, Params, '', SW_HIDE, ewWaitUntilTerminated, Result) then
+    Result := -1;
+end;
+
+{ Waits until nothing runs the program any more, so it can be replaced. A running program cannot be opened for writing. }
+procedure WaitUntilUnused(FileName: string);
+var
+  Attempt: Integer;
+  Stream: TFileStream;
+begin
+  for Attempt := 1 to 50 do begin
+    if not FileExists(FileName) then
+      exit;
+    try
+      Stream := TFileStream.Create(FileName, fmOpenReadWrite or fmShareExclusive);
+      Stream.Free;
+      exit;
+    except
+      Sleep(200);
+    end;
+  end;
+end;
+
+{ An upgrade over a running monitor or tray would fail on the locked program files, or go on running the old version.
+  Neither has a window Windows could ask to close. Stop them here and start them again afterwards; the scheduled task
+  itself, with the interval and options the user chose, is not changed. }
+function PrepareToInstall(var NeedsRestart: Boolean): string;
+begin
+  Result := '';
+  if RunHidden('schtasks.exe', '/Query /TN "{#MonitorTask}"') = 0 then begin
+    MonitorStopped := RunHidden('schtasks.exe', '/End /TN "{#MonitorTask}"') = 0;
+    WaitUntilUnused(ExpandConstant('{app}\dvg.exe'));
+  end;
+  { taskkill returns 0 only when it ended a running tray. }
+  TrayStopped := RunHidden('taskkill.exe', '/F /IM diskvanguard-tray.exe') = 0;
+  if TrayStopped then
+    WaitUntilUnused(ExpandConstant('{app}\diskvanguard-tray.exe'));
+end;
+
+procedure StartAgain;
+var
+  Code: Integer;
+begin
+  { Does nothing when "service install" has already started the monitor: the task allows one instance. }
+  if MonitorStopped then
+    RunHidden('schtasks.exe', '/Run /TN "{#MonitorTask}"');
+  MonitorStopped := False;
+  if TrayStopped then
+    ExecAsOriginalUser(ExpandConstant('{app}\diskvanguard-tray.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
+  TrayStopped := False;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  { With the tray task selected, [Run] has started it. }
+  if WizardIsTaskSelected('tray') then
+    TrayStopped := False;
+  StartAgain;
+end;
+
+{ Also runs when the user cancels after the programs were stopped. }
+procedure DeinitializeSetup;
+begin
+  if MonitorStopped or TrayStopped then
+    StartAgain;
+end;
+
 function NotOnPath(Dir: string): Boolean;
 var
   Path: string;
