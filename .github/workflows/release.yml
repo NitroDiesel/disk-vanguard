@@ -125,7 +125,13 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous.deb" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.4.0/DiskVanguard-0.4.0-amd64.deb
           echo "7166b883a60727c084fd040cbf906786c366300a5d640ed906196f73c92ef75f  $RUNNER_TEMP/previous.deb" | sha256sum -c -
           sudo apt-get install -y -q "$RUNNER_TEMP/previous.deb"
+          # A monitor set up by the old version must run the new program after the upgrade.
+          sudo /usr/bin/dvg service install
+          systemctl is-active disk-vanguard.service
           sudo apt-get install -y -q "./target/installer/DiskVanguard-$VERSION-amd64.deb"
+          systemctl is-active disk-vanguard.service
+          pid=$(systemctl show --property MainPID --value disk-vanguard.service)
+          test "$(sudo readlink "/proc/$pid/exe")" = /usr/bin/dvg
           for f in /usr/bin/diskvanguard /usr/bin/dvg /usr/bin/diskvanguard-tray /usr/share/applications/diskvanguard.desktop \
                    /usr/share/icons/hicolor/256x256/apps/diskvanguard.png /usr/share/doc/diskvanguard/LICENSE; do
             test -f "$f" || { echo "missing after install: $f"; exit 1; }

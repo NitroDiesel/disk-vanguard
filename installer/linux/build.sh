@@ -38,6 +38,7 @@ glibc=$(objdump -T "$bin/diskvanguard" "$bin/dvg" "$bin/diskvanguard-tray" | gre
 deb=$work/deb
 mkdir -p "$deb/DEBIAN"
 install -m755 installer/linux/remove-monitor.sh "$deb/DEBIAN/prerm"
+install -m755 installer/linux/restart-monitor.sh "$deb/DEBIAN/postinst"
 cp -a "$work/stage/usr" "$deb/usr"
 cat > "$deb/DEBIAN/control" <<CONTROL
 Package: diskvanguard
@@ -74,6 +75,9 @@ $description
 
 %install
 cp -a "$work/stage/." %{buildroot}/
+
+%post
+$(tail -n +3 installer/linux/restart-monitor.sh)
 
 %preun
 $(tail -n +3 installer/linux/remove-monitor.sh)
