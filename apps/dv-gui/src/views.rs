@@ -1242,7 +1242,16 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
             }
         }
         SmartSource::Scsi(sc) => {
-            ui.label(RichText::new(format!("{sc:#?}")).font(FontId::new(12.0, FontFamily::Monospace)).color(p().text2));
+            egui::Grid::new("scsi").num_columns(2).striped(true).spacing([32.0, 5.0]).min_col_width(240.0).show(ui, |ui| {
+                ui.label(t::medium("SCSI health field", 12.0).color(p().text2));
+                ui.label(t::medium("Value", 12.0).color(p().text2));
+                ui.end_row();
+                for (k, v) in dv_report::scsi_rows(sc) {
+                    ui.label(k);
+                    ui.label(t::mono(v, 12.5));
+                    ui.end_row();
+                }
+            });
         }
         SmartSource::None => {
             ui.label(RichText::new("No S.M.A.R.T. data. Run Disk Vanguard as Administrator or root.").color(p().warn_text));
@@ -2892,6 +2901,20 @@ mod tests {
         let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         let saved = [vec![enter], vec![], vec![]].into_iter().find_map(frame);
         assert_eq!(saved, Some(Some((48, 60))));
+    }
+
+    #[test]
+    fn a_sas_drive_has_a_readable_smart_page() {
+        let ctx = egui::Context::default();
+        let mut app = App::idle(&ctx, Tab::Smart, 0, false);
+        let mut d = disk(0, "FAKE-A");
+        d.drive.smart = SmartSource::Scsi(dv_core::ScsiHealth { ie_asc: Some(0x5D), uncorrected_read: Some(3), percent_used: Some(12), ..Default::default() });
+        app.drives = vec![d];
+        let page = texts(&ctx, &mut app, vec![]);
+        for part in ["Informational exception\nfailure predicted", "Uncorrected read errors\n3", "Endurance used\n12 %", "Temperature\n-"] {
+            assert!(page.contains(part), "{part}: {page}");
+        }
+        assert!(!page.contains("ScsiHealth"), "{page}");
     }
 
     #[test]
