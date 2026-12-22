@@ -2084,6 +2084,36 @@ pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &
     });
 }
 
+/// The tag above a finished surface scan. Only a scan that reached the end can say that nothing is unreadable.
+fn scan_verdict(r: &dv_tests::SurfaceReport) -> (&'static str, Color32) {
+    if !r.bad_offsets.is_empty() {
+        ("unreadable blocks found", p().crit)
+    } else if r.stopped_early {
+        ("not complete", p().warn)
+    } else {
+        ("no unreadable blocks", p().good)
+    }
+}
+
+/// Why a scan ended before the last of its `total` blocks. A drive that went away has its own error line.
+fn scan_stopped(r: &dv_tests::SurfaceReport, total: u64) -> Option<String> {
+    if !r.stopped_early || r.lost.is_some() {
+        return None;
+    }
+    let read = format!("after {} of {} blocks", grouped(r.blocks_read), grouped(total));
+    Some(if r.bad_offsets.len() >= dv_tests::ScanOptions::default().max_errors {
+        format!("Stopped {read}: too many are unreadable, and reading on could harm a failing drive.")
+    } else {
+        format!("Stopped {read}. The rest was not checked.")
+    })
+}
+
+/// Where the unreadable blocks are, in MiB from the start of the disk (the unit `dvg repair --range` takes).
+fn bad_blocks(r: &dv_tests::SurfaceReport) -> String {
+    let at: Vec<String> = r.bad_offsets.iter().map(|o| (o >> 20).to_string()).collect();
+    format!("Unreadable 1 MiB blocks, by position in MiB: {}", at.join(" "))
+}
+
 /// Default benchmark folder. Shown as a token rather than the expanded path, which contains the user name.
 pub(crate) const TEMP_TOKEN: &str = if cfg!(windows) { "%TEMP%" } else { "$TMPDIR" };
 
@@ -2304,7 +2334,7 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
             start = Some("quick");
         }
         t::divider(ui);
-        if test_row(ui, icon::GRID, "Full surface scan", "Reads every block, maps latency and lists unreadable LBAs.", false, !running) {
+        if test_row(ui, icon::GRID, "Full surface scan", "Reads every block, maps latency and lists unreadable blocks.", false, !running) {
             start = Some("full");
         }
         t::divider(ui);
@@ -2330,10 +2360,8 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                         stop = t::button(ui, "Stop", Some(icon::STOP), false, true).clicked();
                         ui.label(t::mono(format!("{:.1} %", st.done as f64 * 100.0 / st.total.max(1) as f64), 13.0).color(p().accent));
                     } else if let Some(r) = &st.report {
-                        let ok = r.bad_offsets.is_empty();
-                        if !ok || r.lost.is_none() {
-                            t::tag(ui, if ok { "no unreadable blocks" } else { "unreadable blocks found" }, if ok { p().good } else { p().crit });
-                        }
+                        let (text, color) = scan_verdict(r);
+                        t::tag(ui, text, color);
                     }
                 },
                 |ui| {
@@ -2359,6 +2387,12 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                             ui.label(t::mono(r.bad_offsets.len().to_string(), 15.0));
                             ui.end_row();
                         });
+                        if let Some(note) = scan_stopped(r, st.total) {
+                            ui.label(small(note, p().warn_text));
+                        }
+                        if !r.bad_offsets.is_empty() {
+                            ui.label(mono_small(bad_blocks(r), p().crit_text));
+                        }
                         ui.label(small("Transfer rate across the surface", p().text2));
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 110.0), Sense::hover());
                         let pt = ui.painter();
@@ -2787,6 +2821,36 @@ mod tests {
         let mut other = disk(1, "");
         other.drive.identity.capacity_bytes += 512;
         assert!(!same_disk(&d, &other), "capacity within the same MiB");
+    }
+
+    /// 200 blocks of 1 MiB; those listed cannot be read.
+    struct Surface(Vec<u64>);
+
+    impl dv_tests::BlockRead for Surface {
+        fn size_bytes(&self) -> u64 {
+            200 << 20
+        }
+        fn read(&mut self, offset: u64, len: usize) -> std::io::Result<usize> {
+            if self.0.contains(&(offset >> 20)) { Err(std::io::Error::other("unreadable")) } else { Ok(len) }
+        }
+    }
+
+    #[test]
+    fn a_scan_that_stopped_early_is_not_called_clean() {
+        let scan = |bad: Vec<u64>, stop: u64| {
+            let r = dv_tests::surface_scan(&mut Surface(bad), dv_tests::ScanOptions::default(), |pr| pr.done < stop);
+            (scan_verdict(&r).0, scan_stopped(&r, 200), r)
+        };
+        let (verdict, note, _) = scan(vec![], u64::MAX);
+        assert_eq!((verdict, note), ("no unreadable blocks", None));
+        let (verdict, note, _) = scan(vec![], 50);
+        assert_eq!((verdict, note.as_deref()), ("not complete", Some("Stopped after 50 of 200 blocks. The rest was not checked.")));
+        let (verdict, note, r) = scan(vec![7, 150], u64::MAX);
+        assert_eq!((verdict, note), ("unreadable blocks found", None));
+        assert!(bad_blocks(&r).ends_with(": 7 150"), "{}", bad_blocks(&r));
+        let (verdict, note, _) = scan((0..200).collect(), u64::MAX);
+        assert_eq!(verdict, "unreadable blocks found");
+        assert!(note.is_some_and(|n| n.starts_with("Stopped after 64 of 200 blocks: too many")));
     }
 
     #[test]
