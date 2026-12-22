@@ -33,9 +33,14 @@ pub struct Palette {
     pub sel_border: Color32,
     /// Empty part of a bar.
     pub track: Color32,
+    /// Status colours of bars and tags.
     pub good: Color32,
     pub warn: Color32,
     pub crit: Color32,
+    /// The same status colours for text and icons, which need more contrast with the background than a bar.
+    pub good_text: Color32,
+    pub warn_text: Color32,
+    pub crit_text: Color32,
     /// Explanation box on the Overview page: yellow (warning or unknown), green (good) and red (critical).
     pub note: Color32,
     pub note_border: Color32,
@@ -43,8 +48,6 @@ pub struct Palette {
     pub note_good_border: Color32,
     pub note_crit: Color32,
     pub note_crit_border: Color32,
-    /// Text drawn on top of a status bar fill.
-    pub on_bar: Color32,
 }
 
 pub const LIGHT: Palette = Palette {
@@ -54,7 +57,7 @@ pub const LIGHT: Palette = Palette {
     border: Color32::from_rgb(0xC8, 0xCC, 0xD1),
     text: Color32::from_rgb(0x1A, 0x1A, 0x1A),
     text2: Color32::from_rgb(0x3F, 0x45, 0x4D),
-    muted: Color32::from_rgb(0x80, 0x86, 0x8E),
+    muted: Color32::from_rgb(0x5F, 0x65, 0x6D),
     accent: Color32::from_rgb(0x00, 0x67, 0xC0),
     sel: Color32::from_rgb(0xCC, 0xE4, 0xF7),
     sel_border: Color32::from_rgb(0x7E, 0xB4, 0xEA),
@@ -62,13 +65,15 @@ pub const LIGHT: Palette = Palette {
     good: Color32::from_rgb(0x4C, 0xB8, 0x4C),
     warn: Color32::from_rgb(0xE8, 0xC2, 0x2A),
     crit: Color32::from_rgb(0xE0, 0x4F, 0x4F),
+    good_text: Color32::from_rgb(0x1F, 0x7A, 0x2E),
+    warn_text: Color32::from_rgb(0x8A, 0x5A, 0x00),
+    crit_text: Color32::from_rgb(0xB3, 0x26, 0x1E),
     note: Color32::from_rgb(0xFF, 0xFD, 0xE7),
     note_border: Color32::from_rgb(0xE3, 0xDB, 0x9A),
     note_good: Color32::from_rgb(0xE9, 0xF7, 0xE6),
     note_good_border: Color32::from_rgb(0xA9, 0xD8, 0xA2),
     note_crit: Color32::from_rgb(0xFC, 0xE8, 0xE8),
     note_crit_border: Color32::from_rgb(0xE8, 0xA5, 0xA5),
-    on_bar: Color32::from_rgb(0x10, 0x10, 0x10),
 };
 
 pub const DARK: Palette = Palette {
@@ -78,7 +83,7 @@ pub const DARK: Palette = Palette {
     border: Color32::from_rgb(0x44, 0x44, 0x44),
     text: Color32::from_rgb(0xE8, 0xE8, 0xE8),
     text2: Color32::from_rgb(0xBF, 0xBF, 0xBF),
-    muted: Color32::from_rgb(0x8C, 0x8C, 0x8C),
+    muted: Color32::from_rgb(0xA3, 0xA3, 0xA3),
     accent: Color32::from_rgb(0x4C, 0xA6, 0xF2),
     sel: Color32::from_rgb(0x26, 0x4F, 0x78),
     sel_border: Color32::from_rgb(0x3D, 0x7B, 0xB8),
@@ -86,13 +91,15 @@ pub const DARK: Palette = Palette {
     good: Color32::from_rgb(0x4C, 0xAF, 0x50),
     warn: Color32::from_rgb(0xD9, 0xAE, 0x2E),
     crit: Color32::from_rgb(0xD9, 0x53, 0x4F),
+    good_text: Color32::from_rgb(0x6C, 0xC8, 0x70),
+    warn_text: Color32::from_rgb(0xE3, 0xBD, 0x4A),
+    crit_text: Color32::from_rgb(0xF2, 0x8B, 0x87),
     note: Color32::from_rgb(0x36, 0x33, 0x22),
     note_border: Color32::from_rgb(0x5E, 0x57, 0x33),
     note_good: Color32::from_rgb(0x1F, 0x33, 0x22),
     note_good_border: Color32::from_rgb(0x34, 0x5E, 0x3A),
     note_crit: Color32::from_rgb(0x3A, 0x22, 0x22),
     note_crit_border: Color32::from_rgb(0x6E, 0x34, 0x34),
-    on_bar: Color32::from_rgb(0x10, 0x10, 0x10),
 };
 
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
@@ -274,6 +281,28 @@ pub fn health_color(h: Option<u8>) -> Color32 {
     }
 }
 
+/// The text and icon variant of a status colour; any other colour is returned as it is.
+pub fn text_of(status: Color32) -> Color32 {
+    let c = p();
+    [(c.good, c.good_text), (c.warn, c.warn_text), (c.crit, c.crit_text)].iter().find(|(fill, _)| *fill == status).map_or(status, |(_, text)| *text)
+}
+
+/// Contrast ratio of two opaque colours as WCAG 2 defines it (1 to 21).
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let luminance = |c: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(c).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Dark or white text for a coloured fill, whichever is easier to read on it.
+pub fn on_fill(fill: Color32) -> Color32 {
+    let dark = Color32::from_rgb(0x10, 0x10, 0x10);
+    if contrast(dark, fill) >= contrast(Color32::WHITE, fill) { dark } else { Color32::WHITE }
+}
+
 // ------------------------------------------------------------------------------------------------ surfaces
 
 /// Bordered panel filling its slot (white in light mode).
@@ -321,7 +350,7 @@ pub fn busy(ui: &mut Ui) {
 /// Small solid tag.
 pub fn tag(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::new().fill(color).corner_radius(CornerRadius::same(3)).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
-        ui.label(RichText::new(text).font(FontId::new(11.0, fam(MEDIUM))).color(p().on_bar));
+        ui.label(RichText::new(text).font(FontId::new(11.0, fam(MEDIUM))).color(on_fill(color)));
     });
 }
 
@@ -331,7 +360,7 @@ pub fn button(ui: &mut Ui, label: &str, icon: Option<&str>, primary: bool, enabl
         Some(i) => format!("{i}  {label}"),
         None => label.to_owned(),
     };
-    let mut b = egui::Button::new(RichText::new(text).color(if primary { Color32::WHITE } else { p().text })).min_size(egui::vec2(0.0, 24.0));
+    let mut b = egui::Button::new(RichText::new(text).color(if primary { on_fill(p().accent) } else { p().text })).min_size(egui::vec2(0.0, 24.0));
     if primary {
         b = b.fill(p().accent);
     }
@@ -361,11 +390,11 @@ pub fn paint_value_bar(pt: &egui::Painter, rect: Rect, frac: f32, color: Color32
         pt.rect_filled(f, CornerRadius::same(2), color);
     }
     pt.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
-    // The label is drawn twice, clipped: dark over the filled part, normal text colour over the track, so it stays
+    // The label is drawn twice, clipped: dark or white over the filled part, normal text colour over the track, so it stays
     // readable wherever the fill edge crosses it.
     let font = FontId::new(size, fam(MONO_MEDIUM));
     let (on, off) = (f.intersect(rect), Rect::from_min_max(egui::pos2(f.right(), rect.top()), rect.max));
-    pt.with_clip_rect(on).text(rect.center(), egui::Align2::CENTER_CENTER, text, font.clone(), p().on_bar);
+    pt.with_clip_rect(on).text(rect.center(), egui::Align2::CENTER_CENTER, text, font.clone(), on_fill(color));
     pt.with_clip_rect(off).text(rect.center(), egui::Align2::CENTER_CENTER, text, font, p().text);
 }
 
@@ -471,6 +500,25 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!(delay >= BUSY_STEP / 2, "{delay:?}");
+    }
+
+    #[test]
+    fn text_can_be_read_in_both_themes() {
+        for (name, c) in [("light", LIGHT), ("dark", DARK)] {
+            let pages = [c.window, c.panel, c.panel_alt, c.note, c.note_good, c.note_crit];
+            for (what, text) in [("text", c.text), ("text2", c.text2), ("muted", c.muted), ("accent", c.accent), ("warn", c.warn_text), ("crit", c.crit_text), ("good", c.good_text)] {
+                for bg in pages {
+                    assert!(contrast(text, bg) >= 4.5, "{name}: {what} on {bg:?} is {:.1}", contrast(text, bg));
+                }
+            }
+            // On a selected card: text, and the status icon, which is large.
+            for (text, least) in [(c.text, 4.5), (c.text2, 4.5), (c.good_text, 3.0), (c.warn_text, 3.0), (c.crit_text, 3.0), (c.muted, 3.0)] {
+                assert!(contrast(text, c.sel) >= least, "{name}: {text:?} on a selected card is {:.1}", contrast(text, c.sel));
+            }
+            for fill in [c.good, c.warn, c.crit, c.accent, c.muted] {
+                assert!(contrast(on_fill(fill), fill) >= 4.5, "{name}: text on {fill:?} is {:.1}", contrast(on_fill(fill), fill));
+            }
+        }
     }
 
     #[test]

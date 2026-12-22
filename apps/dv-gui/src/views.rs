@@ -54,9 +54,9 @@ fn verdict(v: Option<u8>) -> &'static str {
 
 fn status_icon(r: &HealthReport) -> (&'static str, Color32) {
     match r.status() {
-        Some(Status::Good) => (icon::CHECK, p().good),
-        Some(Status::Warning) => (icon::WARNING, p().warn),
-        Some(Status::Critical) => (icon::CROSS, p().crit),
+        Some(Status::Good) => (icon::CHECK, p().good_text),
+        Some(Status::Warning) => (icon::WARNING, p().warn_text),
+        Some(Status::Critical) => (icon::CROSS, p().crit_text),
         None => (icon::INFO, p().muted),
     }
 }
@@ -334,7 +334,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if app.last_scan.is_some() {
                     let (text, ok) = fleet_summary(&app.drives, app.remote_errors.len());
-                    ui.label(small(text, if ok { p().text2 } else { p().warn }));
+                    ui.label(small(text, if ok { p().text2 } else { p().warn_text }));
                 }
                 ui.label(t::icon_text(icon::SHIELD, 13.0, p().accent)).on_hover_text("Every device command passes the default-deny safety classifier");
             });
@@ -354,25 +354,25 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
             };
             if app.closing.is_some() {
                 ui.separator();
-                ui.label(small("Stopping the running disk task, then closing. Do not power off…", p().warn));
+                ui.label(small("Stopping the running disk task, then closing. Do not power off…", p().warn_text));
             }
             if app.alerts.command_waiting() {
                 ui.separator();
-                ui.label(small("The alert command is off until you allow it on the Alerts page", p().warn));
+                ui.label(small("The alert command is off until you allow it on the Alerts page", p().warn_text));
             }
             if app.alerts.webhook_waiting() {
                 ui.separator();
-                ui.label(small("Enter the alert webhook again on the Alerts page", p().warn)).on_hover_text("The URL is never saved, so no alert reaches it until then.");
+                ui.label(small("Enter the alert webhook again on the Alerts page", p().warn_text)).on_hover_text("The URL is never saved, so no alert reaches it until then.");
             } else if app.alerts.webhook_inactive() {
                 ui.separator();
-                ui.label(small("The alert webhook is off until you activate it on the Alerts page", p().warn));
+                ui.label(small("The alert webhook is off until you activate it on the Alerts page", p().warn_text));
             } else if app.alerts.no_destination() {
                 ui.separator();
-                ui.label(small("Alerts are on, but have no destination", p().warn));
+                ui.label(small("Alerts are on, but have no destination", p().warn_text));
             }
             if let Some(e) = &app.settings_error {
                 ui.separator();
-                ui.label(small(format!("Settings not saved: {e}"), p().crit));
+                ui.label(small(format!("Settings not saved: {e}"), p().crit_text));
             }
             if let Some(e) = &app.exported {
                 ui.separator();
@@ -380,7 +380,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
             }
             if !app.drives.is_empty() && app.drives.iter().all(|d| d.via == "descriptor") {
                 ui.separator();
-                ui.label(small("Run as Administrator for S.M.A.R.T. data", p().warn));
+                ui.label(small("Run as Administrator for S.M.A.R.T. data", p().warn_text));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(small("Pre-OS edition: UEFI app and bootable Linux image (preview)", p().muted));
@@ -490,7 +490,7 @@ fn disk_card(ui: &mut Ui, app: &App, d: &Detected, selected: bool, i: usize) -> 
                     ui.spacing_mut().item_spacing.y = 3.0;
                     let right = |ui: &mut Ui, s: String| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(small(s, p().muted));
+                            ui.label(small(s, p().text2));
                         });
                     };
                     ui.horizontal(|ui| {
@@ -533,7 +533,7 @@ fn volume_card(ui: &mut Ui, v: &dv_detect::Volume, selected: bool, i: usize) -> 
             let col = if frac < 0.05 { p().crit } else if frac < 0.15 { p().warn } else { p().accent };
             t::value_bar(ui, 108.0, 16.0, frac, col, &size(v.free));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(small(v.disks.iter().map(|d| format!("Disk: {d}")).collect::<Vec<_>>().join(" "), p().muted));
+                ui.label(small(v.disks.iter().map(|d| format!("Disk: {d}")).collect::<Vec<_>>().join(" "), p().text2));
             });
         });
     });
@@ -577,7 +577,7 @@ fn nas_hosts(ui: &mut Ui, remotes: &mut Vec<crate::RemoteHost>, errors: &[String
         changed = true;
     }
     for e in errors {
-        ui.label(small(e, p().warn));
+        ui.label(small(e, p().warn_text));
     }
     let valid = dv_compat::remote::Remote::new(new_host.trim(), *new_sudo).is_ok();
     let edit = ui.add(egui::TextEdit::singleline(new_host).hint_text("user@nas.local").font(FontId::new(12.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
@@ -593,7 +593,7 @@ fn nas_hosts(ui: &mut Ui, remotes: &mut Vec<crate::RemoteHost>, errors: &[String
         });
     });
     if !new_host.trim().is_empty() && !valid {
-        ui.label(small("Use [user@]host[:port]", p().warn));
+        ui.label(small("Use [user@]host[:port]", p().warn_text));
     }
     ui.label(small(NAS_NOTE, p().muted));
     changed
@@ -814,7 +814,7 @@ fn score_row(ui: &mut Ui, label: &str, v: Option<u8>, tip: &str) {
             Some(_) => icon::WARNING,
             None => icon::INFO,
         };
-        ui.label(t::icon_text(ic, 18.0, col));
+        ui.label(t::icon_text(ic, 18.0, t::text_of(col)));
         fixed_label(ui, 96.0, RichText::new(label).color(p().text));
         let w = (ui.available_width() - 150.0).clamp(160.0, 360.0);
         t::value_bar(ui, w, 22.0, f32::from(v.unwrap_or(0)) / 100.0, col, &v.map(|h| format!("{h} %")).unwrap_or_else(|| "unknown".into()));
@@ -998,7 +998,7 @@ fn temperature(app: &mut App, ui: &mut Ui, d: &Detected) {
                 TempState::Warning | TempState::Critical => icon::WARNING,
                 TempState::Unknown => icon::INFO,
             };
-            ui.add_sized([20.0, 22.0], egui::Label::new(t::icon_text(ic, 16.0, if mark { temp_color(s) } else { Color32::TRANSPARENT })));
+            ui.add_sized([20.0, 22.0], egui::Label::new(t::icon_text(ic, 16.0, if mark { t::text_of(temp_color(s)) } else { Color32::TRANSPARENT })));
             fixed_label(ui, 250.0, RichText::new(label).color(p().text));
             let text = v.map(|c| if c.fract() == 0.0 { format!("{c:.0} °C") } else { format!("{c:.1} °C") }).unwrap_or_else(|| "—".into());
             t::value_bar(ui, 200.0, 20.0, v.map_or(0.0, |c| c / scale), temp_color(s), &text);
@@ -1127,7 +1127,7 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                         let g = pt.layout_job(j);
                         pt.galley(egui::pos2(r.left(), r.center().y - g.size().y / 2.0), g, col);
                     };
-                    let (sic, scol) = if bad { (icon::CROSS, p().crit) } else { (icon::CHECK, p().good) };
+                    let (sic, scol) = if bad { (icon::CROSS, p().crit_text) } else { (icon::CHECK, p().good_text) };
                     pt.text(c[0].left_center(), egui::Align2::LEFT_CENTER, sic, FontId::new(13.0, FontFamily::Proportional), scol);
                     pt.text(c[0].left_center() + egui::vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, a.id.to_string(), mf.clone(), p().text);
                     txt(pt, c[1], name, &font, p().text);
@@ -1143,7 +1143,7 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                         None => "OK (advisory)".to_string(),
                     };
                     let status = status.as_str();
-                    txt(pt, c[5], status, &font, if bad { p().crit } else { p().text });
+                    txt(pt, c[5], status, &font, if bad { p().crit_text } else { p().text });
                     let hex: String = a.raw[..6].iter().rev().map(|b| format!("{b:02X}")).collect();
                     txt(pt, c[6], &hex, &FontId::new(12.0, t::fam(t::MONO_MEDIUM)), p().text);
                     txt(pt, c[7], &decoded, &font, p().text2);
@@ -1258,7 +1258,7 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
             ui.label(RichText::new(format!("{sc:#?}")).font(FontId::new(12.0, FontFamily::Monospace)).color(p().text2));
         }
         SmartSource::None => {
-            ui.label(RichText::new("No S.M.A.R.T. data. Run Disk Vanguard as Administrator or root.").color(p().warn));
+            ui.label(RichText::new("No S.M.A.R.T. data. Run Disk Vanguard as Administrator or root.").color(p().warn_text));
         }
     }
 }
@@ -1823,12 +1823,12 @@ fn alerts_page(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                 });
                 ui.label(small("Kept until the app closes and never saved, because anyone who has the URL can post to it.", p().muted));
                 if !app.alerts.webhook.trim().is_empty() && !app.alerts.webhook_valid() {
-                    ui.label(small("Enter a full https:// address without spaces.", p().warn));
+                    ui.label(small("Enter a full https:// address without spaces.", p().warn_text));
                 } else if !app.alerts.webhook.trim().is_empty() && !app.alerts.webhook_ready() {
-                    ui.label(small("Not active. Nothing is sent to this URL, not even a test alert, until you activate it. Every edit turns it off again.", p().warn));
+                    ui.label(small("Not active. Nothing is sent to this URL, not even a test alert, until you activate it. Every edit turns it off again.", p().warn_text));
                 }
                 if app.alerts.webhook_waiting() {
-                    ui.label(small("A webhook was in use before. Nothing is sent to it until you enter and activate its URL.", p().warn));
+                    ui.label(small("A webhook was in use before. Nothing is sent to it until you enter and activate its URL.", p().warn_text));
                 }
             });
             ui.end_row();
@@ -1841,7 +1841,7 @@ fn alerts_page(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
             ui.end_row();
         });
         if app.alerts.old_webhook {
-            ui.label(small("An older version saved a webhook URL in the settings file as plain text. It is not used any more and is removed the next time a setting is saved. If others could read that file, create a new URL at the service that gave it to you.", p().warn));
+            ui.label(small("An older version saved a webhook URL in the settings file as plain text. It is not used any more and is removed the next time a setting is saved. If others could read that file, create a new URL at the service that gave it to you.", p().warn_text));
             save |= t::button(ui, "Remove the saved URL now", None, false, true).clicked();
         }
         if !app.alerts.command.trim().is_empty() {
@@ -1870,7 +1870,7 @@ fn alerts_page(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                 ui.label(small(m, p().text2));
             }
         });
-        ui.label(small(monitor_hint(app.monitored), if app.monitored && app.alerts.enabled { p().warn } else { p().muted }));
+        ui.label(small(monitor_hint(app.monitored), if app.monitored && app.alerts.enabled { p().warn_text } else { p().muted }));
     });
     ui.add_space(8.0);
     let recs = history_records(app, d);
@@ -2208,7 +2208,7 @@ fn volume_bench(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             }
             let st = app.fsb.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = &st.error {
-                ui.label(RichText::new(e).color(p().crit));
+                ui.label(RichText::new(e).color(p().crit_text));
             }
             if running {
                 ui.horizontal(|ui| {
@@ -2326,7 +2326,7 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     {
         let st = app.test.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = &st.error {
-            ui.label(RichText::new(format!("{}: {e}", st.disk)).color(p().crit));
+            ui.label(RichText::new(format!("{}: {e}", st.disk)).color(p().crit_text));
         }
         if st.kind == "quick" || st.kind == "full" {
             section(
@@ -2476,14 +2476,14 @@ fn repair_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                     }
                 });
             });
-            ui.label(small(REPAIR_MODES[app.repair_mode].1, if app.repair_mode == 2 { p().crit } else { p().text2 }));
+            ui.label(small(REPAIR_MODES[app.repair_mode].1, if app.repair_mode == 2 { p().crit_text } else { p().text2 }));
             ui.label(small("The system disk is refused, and every volume on the disk is locked and dismounted while this runs.", p().muted));
             let st = app.repair.lock().unwrap_or_else(|e| e.into_inner());
             if running || st.error.is_some() || st.report.is_some() {
                 ui.label(t::medium(format!("{} · {}", st.mode, st.disk), 12.5));
             }
             if let Some(e) = &st.error {
-                ui.label(RichText::new(e).color(p().crit));
+                ui.label(RichText::new(e).color(p().crit_text));
             }
             if running {
                 ui.horizontal(|ui| {
@@ -2508,14 +2508,14 @@ fn repair_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                     ui.end_row();
                 });
                 if r.cancelled {
-                    ui.label(small("Stopped before the end of the disk.", p().warn));
+                    ui.label(small("Stopped before the end of the disk.", p().warn_text));
                 }
                 if let Some(a) = &r.aborted {
-                    ui.label(small(format!("Stopped: {a}"), p().warn));
+                    ui.label(small(format!("Stopped: {a}"), p().warn_text));
                 }
                 if !r.unrepairable.is_empty() {
                     let l: Vec<String> = r.unrepairable.iter().take(20).map(u64::to_string).collect();
-                    ui.label(mono_small(format!("{bad} LBAs: {}{}", l.join(" "), if r.unrepairable.len() > 20 { " …" } else { "" }), p().crit));
+                    ui.label(mono_small(format!("{bad} LBAs: {}{}", l.join(" "), if r.unrepairable.len() > 20 { " …" } else { "" }), p().crit_text));
                 }
             }
         },
@@ -2604,8 +2604,8 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     let resp = egui::Modal::new(egui::Id::unique("confirm-selftest")).frame(dialog_frame(false)).show(ctx, |ui| {
         ui.set_width(440.0);
         ui.horizontal(|ui| {
-            ui.label(t::icon_text(icon::WARNING, 16.0, p().warn));
-            ui.label(t::medium("State-changing command", 12.5).color(p().warn));
+            ui.label(t::icon_text(icon::WARNING, 16.0, p().warn_text));
+            ui.label(t::medium("State-changing command", 12.5).color(p().warn_text));
         });
         let title = match test {
             dv_detect::SelfTest::Short => "Start short self-test",
@@ -2665,16 +2665,16 @@ pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
     let resp = egui::Modal::new(egui::Id::unique("confirm-repair")).frame(dialog_frame(true)).show(ctx, |ui| {
         ui.set_width(460.0);
         ui.horizontal(|ui| {
-            ui.label(t::icon_text(icon::WARNING, 16.0, p().crit));
-            ui.label(t::medium("Destructive command: writes to the disk", 12.5).color(p().crit));
+            ui.label(t::icon_text(icon::WARNING, 16.0, p().crit_text));
+            ui.label(t::medium("Destructive command: writes to the disk", 12.5).color(p().crit_text));
         });
         ui.label(t::bold(format!("{} the surface", REPAIR_MODES[mode].0), 17.0));
         ui.label(mono_small(format!("{model}  ·  S/N {}", sn(&serial)), p().text2));
         ui.add_space(6.0);
-        ui.label(small(REPAIR_MODES[mode].1, if mode == 2 { p().crit } else { p().text2 }));
+        ui.label(small(REPAIR_MODES[mode].1, if mode == 2 { p().crit_text } else { p().text2 }));
         ui.add_space(8.0);
         if mode == 2 {
-            ui.checkbox(&mut understood, RichText::new("I understand that all data on this disk will be destroyed").color(p().crit));
+            ui.checkbox(&mut understood, RichText::new("I understand that all data on this disk will be destroyed").color(p().crit_text));
         }
         ui.label(confirm_label(&serial, &token));
         let edit = ui.add(egui::TextEdit::singleline(&mut typed).font(FontId::new(14.0, FontFamily::Monospace)).desired_width(f32::INFINITY));
