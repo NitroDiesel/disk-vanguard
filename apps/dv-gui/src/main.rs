@@ -4,6 +4,7 @@
 
 mod capture;
 mod soft;
+mod tabs;
 mod theme;
 mod views;
 
@@ -796,11 +797,12 @@ fn main() -> Result<(), String> {
     let confirm = args.iter().position(|a| a == "--confirm").and_then(|i| args.get(i + 1)).and_then(|s| dv_detect::SelfTest::parse(s));
     views::REDACT.store(args.iter().any(|a| a == "--redact"), std::sync::atomic::Ordering::Relaxed);
     let capture = capture::Capture::from_args(&args);
-    // `--height H` makes documentation captures taller than the default window.
-    let height = args.iter().position(|a| a == "--height").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<f32>().ok()).unwrap_or(800.0).clamp(560.0, 2000.0);
+    // `--width W` and `--height H` set the size of documentation captures.
+    let size = |name: &str, default: f32, max: f32, min: f32| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<f32>().ok()).unwrap_or(default).clamp(min, max);
+    let (width, height) = (size("--width", 1280.0, 3840.0, 900.0), size("--height", 800.0, 2000.0, 560.0));
     let options = soft::Options {
         title: "Disk Vanguard".into(),
-        size: [1280.0, height],
+        size: [width, height],
         min_size: [900.0, 560.0],
         // Documentation captures render off-screen and without focus, so they never disturb the desktop.
         offscreen: capture.is_some(),

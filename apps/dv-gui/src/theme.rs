@@ -102,20 +102,33 @@ pub const DARK: Palette = Palette {
     note_crit_border: Color32::from_rgb(0x6E, 0x34, 0x34),
 };
 
+#[cfg(not(test))]
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
+// Tests run side by side in one process, so each thread has its own theme.
+#[cfg(test)]
+thread_local!(static DARK_MODE: AtomicBool = const { AtomicBool::new(false) });
 
 /// The active palette.
 pub fn p() -> &'static Palette {
-    if DARK_MODE.load(Ordering::Relaxed) { &DARK } else { &LIGHT }
+    if is_dark() { &DARK } else { &LIGHT }
 }
 
+#[cfg(not(test))]
 pub fn is_dark() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub fn is_dark() -> bool {
+    DARK_MODE.with(|d| d.load(Ordering::Relaxed))
+}
+
 /// Switches palettes and rebuilds the widget visuals.
 pub fn set_dark(ctx: &egui::Context, dark: bool) {
+    #[cfg(not(test))]
     DARK_MODE.store(dark, Ordering::Relaxed);
+    #[cfg(test)]
+    DARK_MODE.with(|d| d.store(dark, Ordering::Relaxed));
     visuals(ctx);
 }
 

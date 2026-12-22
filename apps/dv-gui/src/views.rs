@@ -15,7 +15,7 @@ use dv_detect::Detected;
 use egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense, Stroke, Ui};
 
 use crate::theme::{self as t, icon, p, small};
-use crate::{now_s, App, Tab, TestState, MAP_CELLS};
+use crate::{now_s, tabs, App, Tab, TestState, MAP_CELLS};
 
 // ------------------------------------------------------------------------------------------------ formatting
 
@@ -627,14 +627,8 @@ fn tab_icon(tab: Tab) -> &'static str {
 
 pub fn main(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     if let Some(v) = app.volume_sel.and_then(|i| app.volumes.get(i)).cloned() {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let _ = ui.selectable_label(true, t::medium(format!("Volume {}", v.name), 13.0));
-        });
-        let page = egui::Frame::new().fill(p().panel).stroke(Stroke::new(1.0, p().border)).inner_margin(egui::Margin::same(10));
-        page.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(ui.available_height());
+        let name = format!("Volume {}", v.name);
+        tabs::show(ui, &[(icon::DRIVE, &name)], 0, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| volume_page(app, ui, &v));
         });
         return;
@@ -645,11 +639,9 @@ pub fn main(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
         });
         return;
     };
-    tab_strip(app, ui);
-    let page = egui::Frame::new().fill(p().panel).stroke(Stroke::new(1.0, p().border)).inner_margin(egui::Margin::same(10));
-    page.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.set_min_height(ui.available_height());
+    let pages = TABS.map(|(tab, name)| (tab_icon(tab), name));
+    let selected = TABS.iter().position(|(tab, _)| *tab == app.tab).unwrap_or(0);
+    let clicked = tabs::show(ui, &pages, selected, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             match app.tab {
@@ -664,32 +656,9 @@ pub fn main(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             }
         });
     });
-}
-
-/// Classic tabs: the selected tab joins the page below it.
-fn tab_strip(app: &mut App, ui: &mut Ui) {
-    let font = FontId::new(13.0, FontFamily::Proportional);
-    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
-    let pt = ui.painter().clone();
-    let mut x = row.left();
-    for (i, (tab, label)) in TABS.iter().enumerate() {
-        let g = pt.layout_no_wrap((*label).to_string(), font.clone(), p().text);
-        let w = g.size().x + 40.0;
-        let on = app.tab == *tab;
-        let r = egui::Rect::from_min_size(egui::pos2(x, row.top() + if on { 0.0 } else { 3.0 }), egui::vec2(w, row.height() - if on { 0.0 } else { 3.0 }));
-        let resp = ui.interact(r, ui.scope_id().with(("tab", i)), Sense::click());
-        let fill = if on { p().panel } else if resp.hovered() { p().sel } else { p().window };
-        pt.rect(r, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill, Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
-        if on {
-            pt.hline(r.x_range().shrink(1.0), r.bottom() + 0.5, Stroke::new(2.0, p().panel));
-        }
-        pt.text(egui::pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, tab_icon(*tab), FontId::new(14.0, FontFamily::Proportional), if on { p().accent } else { p().text2 });
-        pt.galley(egui::pos2(r.left() + 30.0, r.center().y - g.size().y / 2.0), g, if on { p().text } else { p().text2 });
-        if resp.clicked() && !on {
-            app.tab = *tab;
-            app.anim_start = Instant::now();
-        }
-        x += w - 1.0;
+    if let Some(i) = clicked {
+        app.tab = TABS[i].0;
+        app.anim_start = Instant::now();
     }
 }
 
