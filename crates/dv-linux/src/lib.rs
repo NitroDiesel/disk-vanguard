@@ -133,10 +133,12 @@ pub fn enumerate() -> io::Result<Vec<BlockDevice>> {
     enumerate_in(Path::new("/sys/block"), Path::new("/dev"))
 }
 
-fn open_rdwr(p: &Path) -> io::Result<File> {
-    // O_NONBLOCK so opening a removable drive without media does not block. Read/write access is required by
-    // SG_IO and the NVMe admin ioctl; what may be *sent* is decided by dv-safety, not by the open mode.
-    OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(p)
+/// Opens a drive to send it commands. Read-only on purpose: for root, SG_IO and the NVMe admin ioctl do not depend on
+/// the open mode, while closing a node that was open for writing makes udev probe the drive again, which can wake a
+/// sleeping disk on every monitor check. What may be sent is decided by dv-safety. O_NONBLOCK so opening a removable
+/// drive without media does not block.
+fn open_node(p: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p)
 }
 
 /// Check the actual open device against the selected sysfs node, including major and minor.
@@ -201,7 +203,7 @@ impl SgDevice {
     }
 
     pub fn open(node: &Path, id: DeviceId) -> io::Result<Self> {
-        Ok(Self { file: open_rdwr(node)?, id, timeout_ms: 20_000 })
+        Ok(Self { file: open_node(node)?, id, timeout_ms: 20_000 })
     }
 }
 
@@ -316,7 +318,7 @@ impl NvmeDevice {
     }
 
     pub fn open(controller: &Path, id: DeviceId) -> io::Result<Self> {
-        Ok(Self { file: open_rdwr(controller)?, id, timeout_ms: 20_000 })
+        Ok(Self { file: open_node(controller)?, id, timeout_ms: 20_000 })
     }
 }
 
