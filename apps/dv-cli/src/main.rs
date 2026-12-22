@@ -22,6 +22,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("list");
     let pick = args.get(1).and_then(|s| s.parse::<u32>().ok());
+    if args.iter().any(|a| a == "--help" || a == "-h") || cmd == "help" {
+        print(&usage());
+        return ExitCode::SUCCESS;
+    }
     match cmd {
         "list" | "ls" => print(&list(&detect_all())),
         "info" => print(&each(pick, info)),
@@ -39,19 +43,23 @@ fn main() -> ExitCode {
         "service" => return service_cmd(&args),
         "-V" | "--version" | "version" => print(&format!("dvg {}\n", env!("CARGO_PKG_VERSION"))),
         _ => {
-            eprintln!(
-                "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | benchfs DIR [--preset P] [--profile LIST] [--mix PCT] [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]\n             | remote [USER@]HOST[:PORT] [--sudo] [--json]\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] [--remote HOST]... [--sudo] | history N
-             | report [--format html|json|md] [--out FILE] [--redact]
-             | selftest N status|short|extended|abort [--confirm SERIAL]
-             | repair N repair|refresh|overwrite [--pattern P --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]
-             | watch ... [--webhook URL] | service install [--interval S] [--webhook-stdin | --webhook URL | --no-webhook] | service uninstall | --version]\n\
-                 history is kept in $DVG_DATA (default: {})",
-                dv_report::data_dir().display()
-            );
+            eprint!("{}", usage());
             return ExitCode::from(2);
         }
     }
     ExitCode::SUCCESS
+}
+
+fn usage() -> String {
+    format!(
+        "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | benchfs DIR [--preset P] [--profile LIST] [--mix PCT] [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]\n             | remote [USER@]HOST[:PORT] [--sudo] [--json]\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] [--remote HOST]... [--sudo] | history N
+             | report [--format html|json|md] [--out FILE] [--redact]
+             | selftest N status|short|extended|abort [--confirm SERIAL]
+             | repair N repair|refresh|overwrite [--pattern P --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]
+             | watch ... [--webhook URL] | service install [--interval S] [--webhook-stdin | --webhook URL | --no-webhook] | service uninstall | --version]\n\
+                 history is kept in $DVG_DATA (default: {})\n",
+        dv_report::data_dir().display()
+    )
 }
 
 fn print(s: &str) {
@@ -372,6 +380,23 @@ fn bench(pick: Option<u32>) -> ExitCode {
     }
 }
 
+/// `--runs`, `--size` and `--seconds` of `dvg benchfs`.
+fn benchfs_numbers(args: &[String], o: &mut dv_tests::filebench::Options) -> Result<(), String> {
+    if let Some(n) = number::<u32>(args, "--runs")? {
+        o.runs = n.clamp(1, 9);
+    }
+    if let Some(m) = number::<u64>(args, "--size")? {
+        o.file_bytes = m.checked_mul(1 << 20).ok_or("--size is too large")?;
+    }
+    if let Some(s) = number::<f64>(args, "--seconds")? {
+        if s.is_nan() {
+            return Err("--seconds needs a number".into());
+        }
+        o.duration = std::time::Duration::from_secs_f64(s.clamp(0.5, 60.0));
+    }
+    Ok(())
+}
+
 /// Read/write benchmark on a temporary file in DIR (a volume, USB disk or NAS share), standard four profiles.
 fn benchfs(args: &[String]) -> ExitCode {
     use dv_tests::filebench::{Preset, Profile};
@@ -407,14 +432,9 @@ fn benchfs(args: &[String]) -> ExitCode {
             }
         }
     }
-    if let Some(n) = arg_value(args, "--runs").and_then(|v| v.parse::<u32>().ok()) {
-        o.runs = n.clamp(1, 9);
-    }
-    if let Some(m) = arg_value(args, "--size").and_then(|v| v.parse::<u64>().ok()) {
-        o.file_bytes = m << 20;
-    }
-    if let Some(s) = arg_value(args, "--seconds").and_then(|v| v.parse::<f64>().ok()) {
-        o.duration = std::time::Duration::from_secs_f64(s.clamp(0.5, 60.0));
+    if let Err(e) = benchfs_numbers(args, &mut o) {
+        eprintln!("{e}");
+        return ExitCode::from(2);
     }
     o.write = !args.iter().any(|a| a == "--read-only");
     let as_json = args.iter().any(|a| a == "--json");
@@ -475,13 +495,30 @@ fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
+/// The number after `name`, `None` when the option is absent. A missing or malformed value is an error: falling back to
+/// the default would run something other than what was asked for.
+fn number<T: std::str::FromStr>(args: &[String], name: &str) -> Result<Option<T>, String> {
+    let Some(i) = args.iter().position(|a| a == name) else { return Ok(None) };
+    match args.get(i + 1).map(|v| (v, v.parse())) {
+        Some((_, Ok(n))) => Ok(Some(n)),
+        Some((v, Err(_))) => Err(format!("{name}: \"{v}\" is not a valid number")),
+        None => Err(format!("{name} needs a number")),
+    }
+}
+
 fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Polls every drive, appends one sample per drive to its ring file and prints/executes alerts on changes.
 fn watch(args: &[String]) -> ExitCode {
-    let interval = arg_value(args, "--interval").and_then(|s| s.parse::<u64>().ok()).unwrap_or(600).max(10);
+    let interval = match number::<u64>(args, "--interval") {
+        Ok(n) => n.unwrap_or(600).max(10),
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
     let once = args.iter().any(|a| a == "--once");
     let exec = arg_value(args, "--exec");
     let secret;
@@ -1090,6 +1127,37 @@ mod repair_tests {
         for bad in ["--range", "--range --confirm FAKE", "--range 3:3", "--range 1:17592186044416",
             "--range 0:1 --range 1:2", "--rang 1:2", "--range=1:2", "--pattern", "--erase"] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::{benchfs_numbers, number};
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_malformed_number_is_refused_instead_of_replaced_by_the_default() {
+        assert_eq!(number::<u64>(&args("watch --once"), "--interval"), Ok(None));
+        assert_eq!(number::<u64>(&args("watch --interval 60"), "--interval"), Ok(Some(60)));
+        for bad in ["watch --interval abc", "watch --interval --once", "watch --interval -5", "watch --interval"] {
+            assert!(number::<u64>(&args(bad), "--interval").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn benchfs_numbers_are_checked() {
+        let parse = |s: &str| {
+            let mut o = dv_tests::filebench::Options::standard(".");
+            benchfs_numbers(&args(s), &mut o).map(|()| (o.runs, o.file_bytes >> 20, o.duration.as_secs()))
+        };
+        assert_eq!(parse("benchfs . --runs 3 --size 64 --seconds 2"), Ok((3, 64, 2)));
+        assert_eq!(parse("benchfs . --seconds inf --runs 3 --size 64"), Ok((3, 64, 60)));
+        for bad in ["--seconds nan", "--size 1GB", "--size 17592186044416", "--runs x"] {
+            assert!(parse(&format!("benchfs . {bad}")).is_err(), "{bad}");
         }
     }
 }
