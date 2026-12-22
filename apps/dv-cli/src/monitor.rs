@@ -97,8 +97,8 @@ struct Alert {
 impl Outbox {
     /// The oldest alerts make room beyond this many.
     const MAX: usize = 50;
-    /// An alert is dropped after this many attempts that got as far as the server: it may have arrived each time, or the
-    /// server does not want it. Attempts without a connection do not count.
+    /// An alert is dropped after this many attempts that sent the request: it may have arrived each time, or the server
+    /// does not want it. Attempts that sent nothing do not count.
     const ATTEMPTS: u32 = 5;
 
     pub fn is_empty(&self) -> bool {

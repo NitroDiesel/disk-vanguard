@@ -46,8 +46,8 @@ RAID members start at 1000, and remote (SSH) disks at 2000.
 - Delivery uses the operating system's `curl`, so Disk Vanguard carries no TLS stack of its own.
 - When a webhook cannot be reached, for example at boot before the network is up, `dvg watch` keeps the alert and
   tries again at every check. The late message says when the change was found. An alert is dropped after five
-  attempts that did reach the server, or when 50 newer ones are waiting. Waiting alerts are lost if the monitor
-  restarts. With `--once`, an undelivered webhook makes the command exit with an error.
+  attempts in which the request was sent, or when 50 newer ones are waiting. A timeout while connecting or a failed
+  TLS handshake does not count. Waiting alerts are lost if the monitor restarts. With `--once`, an undelivered webhook makes the command exit with an error.
 - Commands run with the caller's privileges and have a 30-second timeout. Commands and JSON webhooks can
   receive real serial numbers. Use a trusted command or HTTPS destination.
 - Prefer piping a single URL from a secret manager to `dvg service install --webhook-stdin` from an elevated
