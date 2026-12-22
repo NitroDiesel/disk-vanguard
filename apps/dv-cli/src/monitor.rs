@@ -1,14 +1,16 @@
 //! Short-lived state for the continuous monitor. A single missed poll can be a transient probe failure.
 use std::collections::{HashMap, VecDeque};
 use dv_history::Record;
+use dv_detect::Detected;
 use dv_report::notify::{self, Reached, WebhookError};
-use dv_report::status::{Condition, DriveStatus, TempWord};
+use dv_report::status::{Condition, DriveStatus};
 
 struct Seen {
-    last: Record,
-    index: u32,
-    model: String,
+    /// The history sample of the last check that read it; unknown if only an earlier run of the monitor did.
+    last: Option<Record>,
+    status: DriveStatus,
     serial: String,
+    ssd: bool,
     missed: bool,
 }
 
@@ -21,13 +23,41 @@ pub struct Baseline {
 }
 
 impl Baseline {
-    pub fn observe(&mut self, status: &DriveStatus, serial: &str, remote_path: &str, last: Record) -> Option<Record> {
+    pub fn observe(&mut self, status: &DriveStatus, serial: &str, remote_path: &str, ssd: bool, last: Record) -> Option<Record> {
         let key = (status.serial.clone(), remote_path.to_owned());
         let prev = self.previous.remove(&key);
-        self.current.insert(key, Seen {
-            last, index: status.index, model: status.model.clone(), serial: serial.to_owned(), missed: false,
-        });
-        prev.map(|p| p.last)
+        self.current.insert(key, Seen { last: Some(last), status: status.clone(), serial: serial.to_owned(), ssd, missed: false });
+        prev.and_then(|p| p.last)
+    }
+
+    /// A disk that is asleep: it is still there, and its last-known values stand. `saved` is the snapshot from before
+    /// this run of the monitor, for a disk that has been asleep since. `None` for a disk nothing is known about, not
+    /// even its model.
+    pub fn asleep(&mut self, d: &Detected, saved: &[DriveStatus]) -> Option<DriveStatus> {
+        // The key of a disk that was never read. It changes once the disk is read, so nothing is remembered under it.
+        let unread = format!("disk-{:016x}", d.slot);
+        let known = self.previous.iter().find(|(_, s)| s.status.slot == d.slot).map(|(k, _)| k.clone());
+        let status = if let Some(key) = known {
+            let mut seen = self.previous.remove(&key)?;
+            seen.missed = false;
+            let status = seen.status.clone();
+            self.current.insert(key, seen);
+            status
+        } else if let Some(s) = saved.iter().find(|s| s.slot == d.slot && s.serial != unread) {
+            let remote_path = if d.via == "ssh" { d.path.clone() } else { String::new() };
+            self.current.insert((s.serial.clone(), remote_path), Seen { last: None, status: s.clone(), serial: String::new(), ssd: false, missed: false });
+            s.clone()
+        } else if !d.drive.identity.model.is_empty() {
+            DriveStatus { model: d.drive.identity.model.clone(), serial: unread, slot: d.slot, ..Default::default() }
+        } else {
+            return None;
+        };
+        Some(DriveStatus { index: d.index, asleep: true, events: Vec::new(), ..status })
+    }
+
+    /// Whether the last check that read the drive in this slot found an SSD, which need not be spared.
+    pub fn is_ssd(&self, slot: u64) -> bool {
+        self.previous.values().any(|s| s.status.slot == slot && s.ssd)
     }
 
     /// Emit a single warning after two misses. No stale temperature, health or history sample is invented.
@@ -40,9 +70,9 @@ impl Baseline {
                 continue;
             }
             let status = DriveStatus {
-                index: drive.index, model: format!("{} (missing)", drive.model), serial: key.0,
-                condition: Condition::Warning, health: None, temp_state: TempWord::Unknown,
-                temp_c: None, problems: 0, events: vec!["drive not detected for two consecutive checks".into()],
+                index: drive.status.index, model: format!("{} (missing)", drive.status.model), serial: key.0,
+                condition: Condition::Warning,
+                events: vec!["drive not detected for two consecutive checks".into()], ..Default::default()
             };
             missing.push((status, drive.serial));
         }
@@ -126,11 +156,12 @@ pub fn deliver(exec: Option<&str>, outbox: Option<&mut Outbox>, status: &DriveSt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dv_report::status::TempWord;
 
     fn sample() -> DriveStatus {
         DriveStatus {
             index: 1, model: "Example".into(), serial: "disk-001".into(), health: Some(95),
-            condition: Condition::Good, temp_c: Some(30), temp_state: TempWord::Normal, problems: 0, events: vec![],
+            condition: Condition::Good, temp_c: Some(30), temp_state: TempWord::Normal, problems: 0, events: vec![], asleep: false, slot: 11,
         }
     }
 
@@ -139,11 +170,11 @@ mod tests {
         let mut b = Baseline::default();
         let mut d = sample();
         let last = Record { health: d.health, ..Default::default() };
-        assert_eq!(b.observe(&d, "FAKE", "", last), None);
+        assert_eq!(b.observe(&d, "FAKE", "", false, last), None);
         assert!(b.finish_poll().is_empty());
         assert!(b.finish_poll().is_empty());
         d.index = 7;
-        assert_eq!(b.observe(&d, "FAKE", "", last), Some(last));
+        assert_eq!(b.observe(&d, "FAKE", "", false, last), Some(last));
         assert!(b.finish_poll().is_empty());
         assert!(b.finish_poll().is_empty());
         let warnings = b.finish_poll();
@@ -154,6 +185,104 @@ mod tests {
         assert_eq!(private, "FAKE");
         assert_eq!(warning.condition, Condition::Warning);
         assert!(b.finish_poll().is_empty());
+    }
+
+    /// A disk in `slot` that the system found asleep.
+    fn sleeper(slot: u64, model: &str) -> Detected {
+        let identity = dv_core::Identity { model: model.into(), ..Default::default() };
+        let drive = dv_core::Drive::new(identity, dv_core::SmartSource::None);
+        Detected { index: 4, path: "test".into(), via: "descriptor", drive, notes: vec![dv_detect::ASLEEP.into()], slot }
+    }
+
+    #[test]
+    fn a_sleeping_disk_keeps_its_values_and_is_not_missing() {
+        let mut b = Baseline::default();
+        let d = DriveStatus { events: vec!["status became CRITICAL".into()], ..sample() };
+        let last = Record { health: d.health, ..Default::default() };
+        b.observe(&d, "FAKE", "", false, last);
+        assert!(b.finish_poll().is_empty());
+        for _ in 0..5 {
+            let s = b.asleep(&sleeper(11, "What the system calls it"), &[]).unwrap();
+            assert_eq!(s, DriveStatus { index: 4, asleep: true, ..sample() }, "the values of the last reading, without its events");
+            assert!(b.finish_poll().is_empty(), "asleep is not missing");
+        }
+        // Missed once, then asleep: the count starts again.
+        assert!(b.finish_poll().is_empty());
+        assert!(b.asleep(&sleeper(11, ""), &[]).is_some());
+        assert!(b.finish_poll().is_empty());
+        assert!(b.finish_poll().is_empty());
+        assert!(b.asleep(&sleeper(11, ""), &[]).is_some());
+        assert!(b.finish_poll().is_empty());
+        // Awake again: compared with the sample from before it slept.
+        assert_eq!(b.observe(&d, "FAKE", "", false, Record::default()), Some(last));
+        assert!(b.finish_poll().is_empty());
+        // Unplugged while asleep: that is still noticed.
+        assert!(b.asleep(&sleeper(11, ""), &[]).is_some());
+        assert!(b.finish_poll().is_empty());
+        assert!(b.finish_poll().is_empty());
+        assert_eq!(b.finish_poll().len(), 1);
+    }
+
+    /// The rest of a check: no history sample, no alert, no "problem saving", but a line in the snapshot.
+    #[test]
+    fn a_sleeping_disk_leaves_no_trace_in_the_history() {
+        let mut b = Baseline::default();
+        b.observe(&sample(), "FAKE", "", false, Record::default());
+        assert!(b.finish_poll().is_empty());
+        let mut d = sleeper(11, "Example HD FAKE");
+        d.drive.identity.serial = "FAKE-ASLEEP-1".into();
+        let file = dv_report::history_path(&d);
+        let (drives, failed) = crate::check_drives(vec![d, sleeper(99, "")], &mut b, &[], &mut |_, _, _| panic!("alert for a sleeping disk"));
+        assert_eq!(drives, [DriveStatus { index: 4, asleep: true, ..sample() }], "the one without a name is left out");
+        assert!(!failed && !file.exists());
+        assert!(b.finish_poll().is_empty());
+    }
+
+    #[test]
+    fn another_disk_asleep_in_the_same_place_is_not_taken_for_the_one_before() {
+        let mut b = Baseline::default();
+        b.observe(&sample(), "FAKE", "", false, Record::default());
+        assert!(b.finish_poll().is_empty());
+        for missed in 1..=2 {
+            let s = b.asleep(&sleeper(12, "Other"), &[]).unwrap();
+            assert_eq!((s.model.as_str(), s.health, s.asleep), ("Other", None, true));
+            assert_eq!(b.finish_poll().len(), missed - 1);
+        }
+    }
+
+    #[test]
+    fn a_restarted_monitor_knows_sleeping_disks_from_the_last_snapshot() {
+        let mut b = Baseline::default();
+        let saved = [DriveStatus { slot: 10, ..sample() }, DriveStatus { asleep: true, ..sample() }];
+        let s = b.asleep(&sleeper(11, "What the system calls it"), &saved).unwrap();
+        assert_eq!(s, DriveStatus { index: 4, asleep: true, ..sample() });
+        assert!(b.finish_poll().is_empty());
+        // It wakes: the caller has to take the previous sample from the history file.
+        assert_eq!(b.observe(&sample(), "FAKE", "", false, Record::default()), None);
+        assert!(b.finish_poll().is_empty());
+        // Nothing at all is known about this one, so there is nothing to show.
+        assert_eq!(b.asleep(&sleeper(99, ""), &saved), None);
+        // Known by the system's name only, also from the snapshot. It gets its own key once it is read, so it must not
+        // count as missing then.
+        let unread = b.asleep(&sleeper(98, "Unread"), &saved).unwrap();
+        assert_eq!(b.asleep(&sleeper(98, "Unread"), std::slice::from_ref(&unread)), Some(unread));
+        b.observe(&sample(), "FAKE", "", false, Record::default());
+        assert!(b.finish_poll().is_empty());
+        for _ in 0..3 {
+            b.observe(&sample(), "FAKE", "", false, Record::default());
+            assert!(b.finish_poll().is_empty());
+        }
+    }
+
+    #[test]
+    fn ssds_are_known_after_the_first_reading() {
+        let mut b = Baseline::default();
+        b.observe(&sample(), "FAKE", "", true, Record::default());
+        b.finish_poll();
+        assert!(b.is_ssd(11) && !b.is_ssd(12));
+        b.observe(&sample(), "FAKE", "", false, Record::default());
+        b.finish_poll();
+        assert!(!b.is_ssd(11));
     }
 
     #[test]
@@ -203,11 +332,11 @@ mod tests {
         let mut b = Baseline::default();
         let d = sample();
         for host in ["nas-a", "nas-b"] {
-            b.observe(&d, "FAKE", host, Record::default());
+            b.observe(&d, "FAKE", host, false, Record::default());
         }
         assert!(b.finish_poll().is_empty());
         for missed in 1..=2 {
-            b.observe(&d, "FAKE", "nas-a", Record::default());
+            b.observe(&d, "FAKE", "nas-a", false, Record::default());
             assert_eq!(b.finish_poll().len(), missed - 1);
         }
     }

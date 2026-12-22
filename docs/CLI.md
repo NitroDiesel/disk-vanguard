@@ -16,10 +16,10 @@ RAID members start at 1000, and remote (SSH) disks at 2000.
 | `dvg selftest N status` | Running test progress and the latest result (outcome, power-on hours, first failing LBA) | read-only |
 | `dvg selftest N short\|extended\|abort --confirm SERIAL` | Starts or aborts the drive's built-in self-test. Without the matching serial, exits with code 3 and sends nothing | state-changing |
 | `dvg repair N repair\|refresh\|overwrite [--pattern zero\|alt\|random\|lba --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]` | **repair** may destroy recoverable data on persistently unreadable sectors. **refresh** rewrites and verifies readable data. **overwrite** destroys the selected range and needs `--erase`. Drives without a serial use `DRIVE<number>-<MiB>MB`. See [writer safeguards](SAFETY.md) | **destructive** |
-| `dvg watch [--interval S] [--once] [--exec CMD] [--webhook URL] [--remote HOST]… [--sudo]` | Polls every drive and appends to history. Alerts on a health drop, a status change, new problem sectors or temperature over the limit. Each `--remote` adds a NAS or server, whose disks get history and alerts like local ones | read-only |
+| `dvg watch [--interval S] [--once] [--sleeping-disks leave\|read] [--exec CMD] [--webhook URL] [--remote HOST]… [--sudo]` | Polls every drive and appends to history. Alerts on a health drop, a status change, new problem sectors or temperature over the limit. Each `--remote` adds a NAS or server, whose disks get history and alerts like local ones. Hard disks that are asleep are left alone ([details](#sleeping-hard-disks)) | read-only |
 | `dvg history N` | Recorded samples and the remaining-lifetime estimate | — |
 | `dvg report [--format html\|json\|md] [--out FILE] [--redact]` | A full report. `--redact` replaces serials with a short non-reversible tag | read-only |
-| `dvg service install [--interval S] [--webhook-stdin\|--webhook URL\|--no-webhook]` | Registers and starts the boot monitor as a Windows SYSTEM task or Linux systemd unit. Default interval 600 seconds, minimum 10. Omitting webhook options preserves a protected destination | — |
+| `dvg service install [--interval S] [--sleeping-disks leave\|read] [--webhook-stdin\|--webhook URL\|--no-webhook]` | Registers and starts the boot monitor as a Windows SYSTEM task or Linux systemd unit. Default interval 600 seconds, minimum 10. Omitting webhook options preserves a protected destination. `--sleeping-disks` saves the [setting](#sleeping-hard-disks); omitting it keeps the current one | — |
 | `dvg service uninstall` | Removes exactly what `install` created | — |
 
 ## Changes in v0.5.0
@@ -63,6 +63,29 @@ RAID members start at 1000, and remote (SSH) disks at 2000.
   disarms it. A delivery batch already in progress can finish. Older saved URLs are ignored and can be
   removed on the Alerts page. Configure a destination in only one place to avoid duplicate alerts.
 
+## Sleeping hard disks
+
+Before each check, the monitor finds out whether a hard disk is asleep, in ways that do not wake it: it asks the
+operating system whether it has powered the disk down, and if not, asks the disk with CHECK POWER MODE, directly or
+through the USB bridge. A disk that is asleep is not read until something else has woken it. It stays in the status
+file and the tray with its last-known values, marked as asleep. It gets no history sample and does not count as
+missing. If it is unplugged, the missing-drive warning still comes.
+
+This is on by default, also for monitors that were installed by a version without the setting. To read every disk at
+every check, which can spin it up:
+
+- turn off **Leave sleeping hard disks asleep** on the desktop app's Alerts page, or
+- run `dvg service install --sleeping-disks read` (`leave` turns it back on), or
+- pass `--sleeping-disks read` to `dvg watch`, for that run only.
+
+The first two write `monitor.txt` in the [data folder](#data-location). The monitor reads it before every check, so a
+change needs no restart.
+
+Always read, whatever the setting: SSDs, NVMe drives, disks and USB bridges that do not report a power mode (such as
+SAS disks and older USB bridges), and members of a hardware RAID that a vendor tool reports. Disks read over SSH or
+through the extended compatibility backend are never woken, whatever the setting. The setting is about the monitor
+only: the desktop app and the other `dvg` commands read every disk.
+
 ## NAS and remote servers
 
 `dvg remote` and `watch --remote` run the system `ssh` client with `BatchMode=yes`, so they use your keys and
@@ -82,13 +105,15 @@ Windows service setup restricts the default data folder to SYSTEM and Administra
 The shared snapshot is readable by users. History filenames can contain serials.
 
 `dvg watch` also rewrites `status.json` there after every cycle: the time, the interval, and per drive the health,
-status, temperature, problem count and that cycle's alerts. The tray agent reads this shared file. The v1
+status, temperature, problem count, that cycle's alerts and whether it is asleep (`asleep`; the other values are then from
+the last check that found it awake). The tray agent reads this shared file. The v1
 `serial` field now holds an opaque comparison key. Snapshots from older monitors can contain real serials.
 
 ## Tray agent
 
 `diskvanguard-tray` runs as the signed-in user and only reads `status.json`; it never opens a drive. The icon is
-green, amber or red for the worst drive and shows the hottest drive's temperature; it is grey when the status is
+green, amber or red for the worst drive and shows the hottest drive's temperature; a sleeping hard disk counts
+with its health, not with its last temperature, and is marked "asleep"; it is grey when the status is
 missing or older than three intervals plus a minute, which means the monitor is not running. Its menu opens the
 desktop app, lists the drives, sets up the monitor when needed (`dvg service install` through the UAC prompt or
 `pkexec`), and turns **Start at login** on or off (the per-user `Run` value "Disk Vanguard Tray" on Windows,

@@ -51,6 +51,8 @@ pub struct BlockDevice {
     /// Attached through USB (the sysfs device path runs through a USB host). Legacy bridge commands are only tried
     /// on these.
     pub usb: bool,
+    /// The kernel has suspended the disk (runtime power management). Any command resumes it, which spins it up.
+    pub suspended: bool,
 }
 
 fn read_trim(p: &Path) -> Option<String> {
@@ -87,6 +89,7 @@ pub fn enumerate_in(sysfs_block: &Path, dev: &Path) -> io::Result<Vec<BlockDevic
             _ => dev.join(&name),
         };
         let devdir = base.join("device");
+        let suspended = read_trim(&devdir.join("power/runtime_status")).as_deref() == Some("suspended");
         let virtual_disk = kind == DevKind::Virtual;
         let model = read_trim(&devdir.join("model")).filter(|m| !m.is_empty()).unwrap_or_else(|| match (virtual_disk, name.starts_with("xvd")) {
             (true, true) => "Xen virtual disk".into(),
@@ -108,6 +111,7 @@ pub fn enumerate_in(sysfs_block: &Path, dev: &Path) -> io::Result<Vec<BlockDevic
             } else { None },
             kind,
             size_bytes: sectors.saturating_mul(512),
+            suspended,
             removable: read_trim(&base.join("removable")).as_deref() == Some("1"),
             // Hypervisors report their disks as rotational whatever is behind them, so the flag means nothing there.
             rotational: if virtual_disk { None } else { read_trim(&base.join("queue/rotational")).map(|s| s == "1") },
@@ -384,6 +388,12 @@ mod tests {
             fs::write(d.join("device/model"), model).unwrap();
         };
         mk("sda", "1953525168\n", "1\n", "WDC WD10EZEX\n");
+        assert!(!enumerate_in(&blk, Path::new("/dev")).unwrap()[0].suspended, "without power management");
+        fs::create_dir_all(blk.join("sda/device/power")).unwrap();
+        for (state, suspended) in [("active", false), ("suspended", true)] {
+            fs::write(blk.join("sda/device/power/runtime_status"), format!("{state}\n")).unwrap();
+            assert_eq!(enumerate_in(&blk, Path::new("/dev")).unwrap()[0].suspended, suspended, "{state}");
+        }
         mk("nvme0n1", "1000215216\n", "0\n", "Samsung SSD 970 EVO Plus 500GB\n");
         fs::create_dir_all(blk.join("loop0")).unwrap();
         fs::write(blk.join("nvme0n1/nsid"), "7\n").unwrap();

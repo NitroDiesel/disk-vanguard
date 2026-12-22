@@ -33,7 +33,7 @@ pub fn device_id(model: &str, serial: &str) -> DeviceId {
 }
 
 /// How the drive is attached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BusKind {
     Ata,
     Sata,
@@ -42,22 +42,24 @@ pub enum BusKind {
     Scsi,
     Sas,
     Mmc,
+    #[default]
     Unknown,
 }
 
 /// What the medium is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaKind {
     /// Spinning disk.
     Hdd,
     /// SATA/SAS/other non-rotating device.
     Ssd,
     Nvme,
+    #[default]
     Unknown,
 }
 
 /// Static facts about a drive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Identity {
     pub model: String,
     pub serial: String,

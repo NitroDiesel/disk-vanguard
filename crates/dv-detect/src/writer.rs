@@ -241,7 +241,7 @@ mod tests {
     fn replacement_or_uncertain_geometry_is_refused() {
         let identity = Identity { model: "Example".into(), serial: "FAKE1".into(), firmware: String::new(),
             capacity_bytes: 4096, bus: BusKind::Usb, media: MediaKind::Unknown, rpm: None, trim: None };
-        let d = Detected { index: 1, path: "test".into(), via: "test", drive: Drive::new(identity, SmartSource::None), notes: vec![] };
+        let d = Detected { index: 1, path: "test".into(), via: "test", drive: Drive::new(identity, SmartSource::None), notes: vec![], slot: 0 };
         assert_eq!(verify_target(&d, &d, 4096).unwrap(), d.drive.id);
         assert!(verify_target(&d, &d, 8192).is_err());
         let mut other = d.clone();

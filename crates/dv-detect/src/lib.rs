@@ -10,7 +10,7 @@ pub mod writer;
 
 pub use block::{open_reader, BlockRead};
 pub use control::{open_control, Control, SelfTest, SelfTestStatus};
-pub use read::{read_ata, read_nvme, read_scsi, ReadError};
+pub use read::{read_ata, read_nvme, read_scsi, spun_down, ReadError};
 pub use writer::{open_writer, SectorIo, Writer};
 use dv_core::Drive;
 
@@ -76,13 +76,40 @@ pub struct Detected {
     pub drive: Drive,
     /// Problems met while reading (the drive is still listed with what was available).
     pub notes: Vec<String>,
+    /// Names this place on this system together with the device in it, from what the system knows without asking the
+    /// drive. A disk that is asleep has only this to be recognised by.
+    pub slot: u64,
+}
+
+/// The note on a disk that was asleep and therefore not read.
+pub const ASLEEP: &str = dv_compat::ASLEEP;
+
+impl Detected {
+    /// The disk was asleep and left alone: `drive` holds what the system knows, without health or temperature.
+    pub fn asleep(&self) -> bool {
+        self.notes.iter().any(|n| n == ASLEEP)
+    }
+}
+
+/// [`Detected::slot`] for a path and what the system says about the device there.
+fn slot(path: &str, device: &[&str]) -> u64 {
+    dv_core::device_id(path, &device.join("\n")).0
+}
+
+/// Whether to leave a disk alone. `off`: the system itself has powered it down. `platters`: whether it has any, if
+/// the system knows. Only a powered disk that may have platters is asked, with `ask`: is it spun down?
+#[cfg(any(windows, target_os = "linux", test))]
+fn leave_alone(off: bool, platters: Option<bool>, ask: impl FnOnce() -> Option<bool>) -> bool {
+    platters != Some(false) && (off || ask() == Some(true))
 }
 
 #[cfg(windows)]
 mod platform {
     use super::*;
     use dv_core::{BusKind, Identity, MediaKind, SmartSource};
-    use dv_win::{probe, BusType, DriveInfo};
+    use dv_safety::DeviceId;
+    use dv_win::power::Glance;
+    use dv_win::{probe, Access, AtaPassThrough, BusType, DeviceDescriptor, DeviceHandle, DriveInfo, ScsiPassThrough};
 
     fn bus_kind(b: BusType) -> BusKind {
         match b {
@@ -98,8 +125,7 @@ mod platform {
     }
 
     /// Identity from the storage descriptor alone, for drives no pass-through reaches.
-    fn from_descriptor(info: &DriveInfo) -> Drive {
-        let d = &info.device;
+    fn from_descriptor(d: &DeviceDescriptor, size_bytes: Option<u64>) -> Drive {
         let mut model = d.vendor.clone();
         if !model.is_empty() && !d.product.is_empty() {
             model.push(' ');
@@ -109,7 +135,7 @@ mod platform {
             model,
             serial: d.serial.trim_end_matches('.').to_string(),
             firmware: d.revision.clone(),
-            capacity_bytes: info.size_bytes.unwrap_or(0),
+            capacity_bytes: size_bytes.unwrap_or(0),
             bus: bus_kind(d.bus_type),
             media: if d.bus_type == BusType::Nvme { MediaKind::Nvme } else { MediaKind::Unknown },
             rpm: None,
@@ -118,19 +144,54 @@ mod platform {
         Drive::new(identity, SmartSource::None)
     }
 
-    pub fn detect_all() -> Vec<Detected> {
-        let mut v: Vec<Detected> = dv_win::enumerate().into_iter().map(detect_one).collect();
+    fn slot_of(path: &str, d: &DeviceDescriptor) -> u64 {
+        slot(path, &[&d.vendor, &d.product, &d.serial])
+    }
+
+    /// Whether to leave the disk alone. Nothing here wakes it: Windows answers the first two questions itself, and
+    /// CHECK POWER MODE does not spin a disk up. No handle with read access is opened before.
+    fn sleeping(index: u32, g: &Glance) -> bool {
+        use BusType::*;
+        if matches!(g.device.bus_type, Nvme | Sd | Mmc | Ufs | Scm | Virtual | FileBackedVirtual | Spaces | Iscsi) {
+            return false;
+        }
+        let off = g.powered_down();
+        leave_alone(off, g.seek_penalty(), || {
+            let open = || DeviceHandle::physical_drive(index, Access::ReadWrite).ok();
+            let tmp = DeviceId(0x5EED_0000_0000_0000 | u64::from(index));
+            open().and_then(|h| spun_down(&mut AtaPassThrough::new(h, tmp)))
+                .or_else(|| open().and_then(|h| spun_down(&mut dv_transport::SatOverScsi(ScsiPassThrough::new(h, tmp)))))
+        })
+    }
+
+    pub fn detect(may_sleep: &dyn Fn(u64) -> bool) -> Vec<Detected> {
+        let mut v: Vec<Detected> = (0..dv_win::enumerate::MAX_PHYSICAL_DRIVES).filter_map(|index| {
+            let g = Glance::at(index)?;
+            let slot = slot_of(g.path(), &g.device);
+            if may_sleep(slot) && sleeping(index, &g) {
+                return Some(Detected { index, path: g.path().to_owned(), via: "descriptor", drive: from_descriptor(&g.device, None), notes: vec![ASLEEP.into()], slot });
+            }
+            drop(g);
+            dv_win::enumerate::drive_info(index).map(detect_one)
+        }).collect();
         // SATA members of Intel RST / AMD RAID volumes, reachable only through CSMI. Drives already listed through
         // a per-disk path (same serial) are skipped; the rest join the RAID group (indices from 1500).
         for (k, mut c) in dv_win::csmi::enumerate().into_iter().enumerate() {
             let path = c.location();
+            let slot = slot(&path, &[]);
+            if may_sleep(slot) && spun_down(&mut c) == Some(true) {
+                // Nothing names this disk, so only a monitor that saw it awake knows which one it is.
+                let drive = Drive::new(Identity::default(), SmartSource::None);
+                v.push(Detected { index: 1500 + k as u32, path, via: "csmi", drive, notes: vec![ASLEEP.into()], slot });
+                continue;
+            }
             let Ok(drive) = read_ata(&mut c, None) else { continue };
             let serial = drive.identity.serial.trim();
             if drive.identity.model.trim().is_empty() || (!serial.is_empty() && v.iter().any(|d| d.drive.identity.serial.trim() == serial)) {
                 continue;
             }
             c.set_device_id(drive.id);
-            v.push(Detected { index: 1500 + k as u32, path, via: "csmi", drive, notes: vec!["RAID member, reached through the RAID driver's CSMI interface".into()] });
+            v.push(Detected { index: 1500 + k as u32, path, via: "csmi", drive, notes: vec!["RAID member, reached through the RAID driver's CSMI interface".into()], slot });
         }
         // NVMe members of Intel RST / VROC volumes (indices from 1600).
         for (k, mut r) in dv_win::rstnvme::enumerate().into_iter().enumerate() {
@@ -141,7 +202,7 @@ mod platform {
                 continue;
             }
             r.set_device_id(drive.id);
-            v.push(Detected { index: 1600 + k as u32, path, via: "rst-nvme", drive, notes: vec!["NVMe RAID member, reached through the Intel RST pass-through".into()] });
+            v.push(Detected { index: 1600 + k as u32, slot: slot(&path, &[]), path, via: "rst-nvme", drive, notes: vec!["NVMe RAID member, reached through the Intel RST pass-through".into()] });
         }
         v
     }
@@ -190,14 +251,14 @@ mod platform {
             match c.read(&dv_compat::Compat::device_for(info.index, None), None) {
                 Ok(d) => Some(("compat", d)),
                 Err(e) => {
-                    notes.push(format!("compat: {e}"));
+                    notes.push(compat_note(e));
                     None
                 }
             }
         });
-        let (via, drive) = found.unwrap_or(("descriptor", from_descriptor(&info)));
+        let (via, drive) = found.unwrap_or(("descriptor", from_descriptor(&info.device, info.size_bytes)));
         set.set_device_id(drive.id);
-        Detected { index: info.index, path: info.path, via, drive, notes }
+        Detected { index: info.index, slot: slot_of(&info.path, &info.device), path: info.path, via, drive, notes }
     }
 }
 
@@ -209,9 +270,48 @@ mod platform {
     use dv_safety::DeviceId;
     use dv_transport::SatOverScsi;
 
-    pub fn detect_all() -> Vec<Detected> {
+    fn slot_of(dev: &dv_linux::BlockDevice) -> u64 {
+        slot(&dev.name, &[&dev.vendor, &dev.model, &dev.serial])
+    }
+
+    /// Whether to leave the disk alone. Nothing here wakes it: the kernel answers the first two questions from sysfs,
+    /// and CHECK POWER MODE does not spin a disk up. A disk the kernel itself suspended is not opened at all, because
+    /// any command would resume it.
+    fn sleeping(i: usize, dev: &dv_linux::BlockDevice) -> bool {
+        dev.kind == DevKind::Scsi && leave_alone(dev.suspended, dev.rotational, || {
+            spun_down(&mut SatOverScsi(SgDevice::open(&dev.command_node, DeviceId(0x5EED_0000_0000_0000 | i as u64)).ok()?))
+        })
+    }
+
+    pub fn detect(may_sleep: &dyn Fn(u64) -> bool) -> Vec<Detected> {
         let Ok(devs) = enumerate() else { return Vec::new() };
-        devs.iter().enumerate().map(|(i, dev)| detect_one(i, dev)).collect()
+        devs.iter().enumerate().map(|(i, dev)| {
+            let slot = slot_of(dev);
+            if may_sleep(slot) && sleeping(i, dev) {
+                let drive = Drive::new(identity(dev), SmartSource::None);
+                return Detected { index: i as u32, path: format!("/dev/{}", dev.name), via: "sysfs", drive, notes: vec![ASLEEP.into()], slot };
+            }
+            detect_one(i, dev)
+        }).collect()
+    }
+
+    /// Identity from sysfs alone.
+    fn identity(dev: &dv_linux::BlockDevice) -> Identity {
+        Identity {
+            model: format!("{} {}", dev.vendor, dev.model).trim().to_string(),
+            serial: dev.serial.clone(),
+            firmware: String::new(),
+            capacity_bytes: dev.size_bytes,
+            bus: dv_core::BusKind::Unknown,
+            media: match (dev.kind, dev.rotational) {
+                (DevKind::Nvme, _) => MediaKind::Nvme,
+                (_, Some(true)) => MediaKind::Hdd,
+                (_, Some(false)) => MediaKind::Ssd,
+                _ => MediaKind::Unknown,
+            },
+            rpm: None,
+            trim: None,
+        }
     }
 
     pub(super) fn detect_one(i: usize, dev: &dv_linux::BlockDevice) -> Detected {
@@ -266,31 +366,14 @@ mod platform {
                 return None;
             }
             let c = dv_compat::Compat::locate()?;
-            c.read(&dev.command_node.display().to_string(), None).map_err(|e| notes.push(format!("compat: {e}"))).ok().map(|d| ("compat", d))
+            c.read(&dev.command_node.display().to_string(), None).map_err(|e| notes.push(compat_note(e))).ok().map(|d| ("compat", d))
         });
-        let (via, drive) = res.unwrap_or_else(|| {
-            let identity = Identity {
-                model: format!("{} {}", dev.vendor, dev.model).trim().to_string(),
-                serial: dev.serial.clone(),
-                firmware: String::new(),
-                capacity_bytes: dev.size_bytes,
-                bus: dv_core::BusKind::Unknown,
-                media: match (dev.kind, dev.rotational) {
-                    (DevKind::Nvme, _) => MediaKind::Nvme,
-                    (_, Some(true)) => MediaKind::Hdd,
-                    (_, Some(false)) => MediaKind::Ssd,
-                    _ => MediaKind::Unknown,
-                },
-                rpm: None,
-                trim: None,
-            };
-            ("sysfs", Drive::new(identity, SmartSource::None))
-        });
+        let (via, drive) = res.unwrap_or_else(|| ("sysfs", Drive::new(identity(dev), SmartSource::None)));
         let mut drive = drive;
         if dev.kind == DevKind::Nvme {
             drive.set_namespace(dev.nsid, dev.size_bytes);
         }
-        Detected { index: i as u32, path: format!("/dev/{}", dev.name), via, drive, notes }
+        Detected { index: i as u32, path: format!("/dev/{}", dev.name), via, drive, notes, slot: slot_of(dev) }
     }
 }
 
@@ -299,17 +382,28 @@ mod platform {
 #[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
-    pub fn detect_all() -> Vec<Detected> {
+    /// `may_sleep` makes no difference: the backend never wakes a disk.
+    pub fn detect(_: &dyn Fn(u64) -> bool) -> Vec<Detected> {
         let Some(c) = dv_compat::Compat::locate() else { return Vec::new() };
         let Ok(devs) = c.scan() else { return Vec::new() };
         devs.iter()
             .enumerate()
             .filter_map(|(i, dev)| {
-                let drive = c.read(&dev.name, Some(&dev.dev_type)).ok()?;
-                Some(Detected { index: i as u32, path: dev.name.clone(), via: "compat", drive, notes: Vec::new() })
+                let (drive, notes) = match c.read(&dev.name, Some(&dev.dev_type)) {
+                    Ok(d) => (d, Vec::new()),
+                    Err(e) if e == ASLEEP => (nameless(&dev.name), vec![e]),
+                    Err(_) => return None,
+                };
+                Some(Detected { index: i as u32, slot: slot(&dev.name, &[]), path: dev.name.clone(), via: "compat", drive, notes })
             })
             .collect()
     }
+}
+
+/// How a failure of the extended compatibility backend is noted. "Asleep" stays recognisable.
+#[cfg(any(windows, target_os = "linux"))]
+fn compat_note(e: String) -> String {
+    if e == ASLEEP { e } else { format!("compat: {e}") }
 }
 
 /// Whether this process has the rights raw drive access needs: Administrator on Windows, root on Linux. Always
@@ -471,9 +565,15 @@ pub fn confirmation_token_for(index: u32, drive: &Drive) -> String {
     if s.is_empty() { format!("DRIVE{index}-{}MB", drive.identity.capacity_bytes >> 20) } else { s.to_string() }
 }
 
+/// A drive of which only the device name is known.
+fn nameless(name: &str) -> Drive {
+    Drive::new(dv_core::Identity { model: name.into(), ..Default::default() }, dv_core::SmartSource::None)
+}
+
 /// Reads every disk of a NAS or Linux server over SSH (remote smartmontools, read-only; see `dv_compat::remote`).
 /// Remote drives are numbered from 2000 + 100 × `host_pos`, so they never collide with local drives or RAID members
-/// (1000+). A disk that cannot be read is still listed, with the reason in `notes` and no serial.
+/// (1000+). A disk that cannot be read is still listed, with the reason in `notes` and no serial. The remote side leaves
+/// sleeping disks alone; those have the note [`ASLEEP`].
 pub fn detect_remote(target: &str, sudo: bool, host_pos: u32) -> Result<Vec<Detected>, String> {
     let r = dv_compat::remote::Remote::new(target, sudo)?;
     let devs = r.scan()?;
@@ -486,21 +586,10 @@ pub fn detect_remote(target: &str, sudo: bool, host_pos: u32) -> Result<Vec<Dete
         .map(|(i, dev)| {
             let index = 2000 + host_pos * 100 + i as u32;
             let path = format!("ssh://{}{}", r.host(), dev.name);
+            let slot = slot(&path, &[]);
             match r.read(dev) {
-                Ok(drive) => Detected { index, path, via: "ssh", drive, notes: Vec::new() },
-                Err(e) => {
-                    let identity = dv_core::Identity {
-                        model: dev.name.clone(),
-                        serial: String::new(),
-                        firmware: String::new(),
-                        capacity_bytes: 0,
-                        bus: dv_core::BusKind::Unknown,
-                        media: dv_core::MediaKind::Unknown,
-                        rpm: None,
-                        trim: None,
-                    };
-                    Detected { index, path, via: "ssh", drive: Drive::new(identity, dv_core::SmartSource::None), notes: vec![e] }
-                }
+                Ok(drive) => Detected { index, path, via: "ssh", drive, notes: Vec::new(), slot },
+                Err(e) => Detected { index, path, via: "ssh", drive: nameless(&dev.name), notes: vec![e], slot },
             }
         })
         .collect();
@@ -534,9 +623,16 @@ pub fn apply_drivedb_with(v: &mut [Detected], db: &dv_compat::drivedb::DriveDb) 
 /// Finds every drive and reads its identity and health (read-only). Hardware RAID members reported by an
 /// installed vendor tool are appended with indices from 1000.
 pub fn detect_all() -> Vec<Detected> {
-    let mut v = platform::detect_all();
+    detect(&|_| false)
+}
+
+/// [`detect_all`], except that hard disks which are asleep are left alone where `may_sleep` allows it for their
+/// [`Detected::slot`]. They are still listed, see [`Detected::asleep`]. Members of a hardware RAID are always read: the
+/// vendor's tool gets their data from the controller.
+pub fn detect(may_sleep: &dyn Fn(u64) -> bool) -> Vec<Detected> {
+    let mut v = platform::detect(may_sleep);
     for (i, m) in dv_raid::scan().into_iter().enumerate() {
-        v.push(Detected { index: 1000 + i as u32, path: m.location.clone(), via: m.tool, drive: m.to_drive(), notes: vec![format!("RAID member, state {}", m.state)] });
+        v.push(Detected { index: 1000 + i as u32, slot: slot(&m.location, &[]), path: m.location.clone(), via: m.tool, drive: m.to_drive(), notes: vec![format!("RAID member, state {}", m.state)] });
     }
     apply_drivedb(&mut v);
     v
@@ -586,8 +682,8 @@ mod tests {
 };"#,
         );
         let mut v = vec![
-            Detected { index: 0, path: "a".into(), via: "ata-pt", drive: ata_drive("EXAMPLE HD500", "X1"), notes: Vec::new() },
-            Detected { index: 1, path: "b".into(), via: "ata-pt", drive: ata_drive("OTHER DISK", "X1"), notes: Vec::new() },
+            Detected { index: 0, path: "a".into(), via: "ata-pt", drive: ata_drive("EXAMPLE HD500", "X1"), notes: Vec::new(), slot: 0 },
+            Detected { index: 1, path: "b".into(), via: "ata-pt", drive: ata_drive("OTHER DISK", "X1"), notes: Vec::new(), slot: 0 },
         ];
         assert_eq!(v[0].drive.power_on_hours, Some(600));
         apply_drivedb_with(&mut v, &db);
@@ -599,5 +695,39 @@ mod tests {
         assert!(d.notes.iter().any(|n| n.contains("can lose data")));
         assert!(v[1].drive.db.is_none());
         assert_eq!(v[1].drive.power_on_hours, Some(600));
+    }
+}
+
+#[cfg(test)]
+mod asleep_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_disk_with_platters_that_stopped_is_left_alone() {
+        let never = || panic!("asked a disk that should not be asked");
+        for platters in [None, Some(true)] {
+            assert!(leave_alone(true, platters, never), "powered down by the system: a question would wake it");
+            assert!(leave_alone(false, platters, || Some(true)));
+            assert!(!leave_alone(false, platters, || Some(false)), "awake");
+            assert!(!leave_alone(false, platters, || None), "does not report a power mode");
+        }
+        assert!(!leave_alone(false, Some(false), never), "an SSD");
+        assert!(!leave_alone(true, Some(false), never), "an SSD the system powered down");
+    }
+
+    #[test]
+    fn a_slot_names_the_place_and_the_device() {
+        let a = slot("sda", &["ATA", "Example HD", "FAKE-1"]);
+        assert_eq!(a, slot("sda", &["ATA", "Example HD", "FAKE-1"]));
+        assert_ne!(a, slot("sdb", &["ATA", "Example HD", "FAKE-1"]), "another place");
+        assert_ne!(a, slot("sda", &["ATA", "Example HD", "FAKE-2"]), "another device in the same place");
+    }
+
+    #[test]
+    fn the_compatibility_backend_reports_sleeping_disks_as_asleep() {
+        let d = |notes| Detected { index: 0, path: "a".into(), via: "ssh", drive: nameless("/dev/sda"), notes, slot: 1 };
+        assert!(d(vec!["sat: error".into(), compat_note(dv_compat::ASLEEP.into())]).asleep());
+        assert!(!d(vec![compat_note("timed out".into())]).asleep());
+        assert!(!d(vec![]).asleep());
     }
 }

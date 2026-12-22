@@ -114,7 +114,7 @@ impl AtaCommand {
             data: DataDir::In(count as u32 * 512),
         }
     }
-    /// CHECK POWER MODE (non-data; result in count: 0x00 standby, 0x80 idle, 0xFF active/idle).
+    /// CHECK POWER MODE (non-data). It does not spin the disk up. The answer is in [`AtaStatus::power_mode`].
     pub const fn check_power_mode() -> Self {
         Self { command: op::CHECK_POWER_MODE, feature: 0, count: 0, lba: 0, device: 0xA0, ext: false, protocol: Protocol::NonData, data: DataDir::None }
     }
@@ -132,6 +132,19 @@ impl AtaCommand {
     }
 }
 
+/// What a drive answered to CHECK POWER MODE (ACS-4, table "COUNT field values").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerMode {
+    /// Spun down: standby (00h), EPC standby_y (01h), or active with the platters stopped behind a flash cache (40h).
+    SpunDown,
+    /// Spinning: idle (80h to 83h), or spinning up behind a flash cache (41h).
+    Idle,
+    /// Active or idle (FFh); the drive does not say which.
+    Active,
+    /// A value the standard reserves.
+    Reserved(u8),
+}
+
 /// Register values returned by the device after a command (needed for SMART RETURN STATUS, CHECK POWER MODE).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AtaStatus {
@@ -143,6 +156,21 @@ pub struct AtaStatus {
 }
 
 impl AtaStatus {
+    /// Interprets the result of CHECK POWER MODE. `None` when these are not registers a ready drive returned: a bridge
+    /// that drops them leaves zeros, which would otherwise read as "standby".
+    pub fn power_mode(&self) -> Option<PowerMode> {
+        const DRDY: u8 = 0x40;
+        if self.status & DRDY == 0 {
+            return None;
+        }
+        Some(match self.count as u8 {
+            0x00 | 0x01 | 0x40 => PowerMode::SpunDown,
+            0x41 | 0x80..=0x83 => PowerMode::Idle,
+            0xFF => PowerMode::Active,
+            v => PowerMode::Reserved(v),
+        })
+    }
+
     /// Interprets the result of SMART RETURN STATUS. `None` if the registers hold neither signature.
     pub fn smart_threshold_exceeded(&self) -> Option<bool> {
         let mid = ((self.lba >> 8) & 0xFF) as u8;
@@ -158,3 +186,31 @@ impl AtaStatus {
 pub mod identify;
 pub mod smart_data;
 pub mod log;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_mode_values() {
+        let answer = |count| AtaStatus { status: 0x50, count, ..Default::default() }.power_mode();
+        for (count, mode) in [
+            (0x00, PowerMode::SpunDown),
+            (0x01, PowerMode::SpunDown),
+            (0x40, PowerMode::SpunDown),
+            (0x41, PowerMode::Idle),
+            (0x80, PowerMode::Idle),
+            (0x81, PowerMode::Idle),
+            (0x82, PowerMode::Idle),
+            (0x83, PowerMode::Idle),
+            (0xFF, PowerMode::Active),
+            (0x7E, PowerMode::Reserved(0x7E)),
+        ] {
+            assert_eq!(answer(count), Some(mode), "{count:#04x}");
+        }
+        // The upper byte belongs to 48-bit commands and may hold what was there before.
+        assert_eq!(answer(0x01FF), Some(PowerMode::Active));
+        assert_eq!(AtaStatus::default().power_mode(), None, "a bridge that returns no registers is not a sleeping disk");
+        assert_eq!(AtaStatus { status: 0x80, ..Default::default() }.power_mode(), None, "busy");
+    }
+}

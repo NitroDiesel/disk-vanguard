@@ -10,7 +10,7 @@ the disk before attempting repair. This document describes version 0.5.0.
 
 | Class | Examples | Needs |
 |---|---|---|
-| **ReadOnly** | IDENTIFY, SMART READ DATA / THRESHOLDS / LOG, READ LOG EXT, READ SECTORS / VERIFY, INQUIRY, LOG SENSE, NVMe Identify / Get Log Page | nothing |
+| **ReadOnly** | IDENTIFY, CHECK POWER MODE, SMART READ DATA / THRESHOLDS / LOG, READ LOG EXT, READ SECTORS / VERIFY, INQUIRY, LOG SENSE, NVMe Identify / Get Log Page | nothing |
 | **StateChanging** | SMART EXECUTE OFFLINE IMMEDIATE (self-tests), SMART enable/disable, STANDBY / IDLE / SLEEP, SET FEATURES, NVMe Device Self-test, SCSI SEND DIAGNOSTIC | a capability of class StateChanging or higher |
 | **Destructive** | any WRITE, WRITE LOG, TRIM / DATA SET MANAGEMENT, SECURITY ERASE, SANITIZE, DOWNLOAD MICROCODE, SET MAX ADDRESS, NVMe Format / Sanitize / Firmware | a capability of class Destructive |
 
@@ -49,6 +49,7 @@ never reach the device.
 | Feature | Commands | Class |
 |---|---|---|
 | Detection, S.M.A.R.T., temperature, history | identify, SMART read, log pages, inquiry | ReadOnly |
+| Is a hard disk asleep? (background monitor) | CHECK POWER MODE, which asks and changes nothing | ReadOnly |
 | Surface scan | unbuffered reads of the block device | ReadOnly (OS read, no pass-through) |
 | Benchmark | unbuffered reads | ReadOnly |
 | Self-test start / abort | SMART EXECUTE OFFLINE IMMEDIATE, NVMe Device Self-test, SEND DIAGNOSTIC | StateChanging, needs confirmation |

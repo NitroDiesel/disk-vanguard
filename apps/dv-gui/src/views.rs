@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use dv_core::{generic_name, HealthReport, Indicator, SmartSource, Status, TempState};
 use dv_detect::Detected;
+use dv_report::monitor::SleepingDisks;
 use egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense, Stroke, Ui};
 
 use crate::theme::{self as t, icon, p, small};
@@ -1871,6 +1872,15 @@ fn alerts_page(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
             }
         });
         ui.label(small(monitor_hint(app.monitored), if app.monitored && app.alerts.enabled { p().warn_text } else { p().muted }));
+    });
+    ui.add_space(8.0);
+    t::group(ui, "Background monitor", |ui| {
+        let mut leave = app.sleeping_disks == SleepingDisks::Leave;
+        if ui.checkbox(&mut leave, "Leave sleeping hard disks asleep").changed() {
+            app.set_sleeping_disks(if leave { SleepingDisks::Leave } else { SleepingDisks::Read });
+        }
+        ui.label(small("The monitor first asks each hard disk whether it is asleep, which does not wake it. A sleeping disk is skipped until something else uses it: it keeps its last-known values, and gets no history samples or temperature alerts meanwhile. When this is off, every check reads every disk, which can spin it up. SSDs are always read. A change applies from the next check on.", p().muted));
+        ui.label(small("This is about the monitor only. While this app is open, its own scans read every disk.", p().muted));
     });
     ui.add_space(8.0);
     let recs = history_records(app, d);

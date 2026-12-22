@@ -202,6 +202,20 @@ mod tests {
         assert_eq!(authorize(Command::Scsi(&Cdb::sat16(&AtaCommand::identify())), DEV, None), Ok(Class::ReadOnly));
     }
 
+    /// The monitor asks for the power mode of every hard disk. Commands that change it stay refused, bare and in SAT.
+    #[test]
+    fn asking_for_the_power_mode_is_a_read_and_changing_it_is_not() {
+        let ask = AtaCommand::check_power_mode();
+        assert_eq!(authorize(Command::Ata(&ask), DEV, None), Ok(Class::ReadOnly));
+        assert_eq!(authorize(Command::Scsi(&Cdb::sat16(&ask)), DEV, None), Ok(Class::ReadOnly));
+        // STANDBY IMMEDIATE, IDLE IMMEDIATE, STANDBY, IDLE, SLEEP and their neighbours.
+        for command in (0xE0..=0xE8).filter(|c| *c != 0xE5) {
+            let c = AtaCommand { command, ..ask };
+            assert!(authorize(Command::Ata(&c), DEV, None).is_err(), "{command:#04x}");
+            assert!(authorize(Command::Scsi(&Cdb::sat16(&c)), DEV, None).is_err(), "{command:#04x} in SAT");
+        }
+    }
+
     #[test]
     fn writes_and_erases_are_denied_without_token() {
         let mut w = AtaCommand::identify();

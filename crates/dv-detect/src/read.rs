@@ -4,7 +4,7 @@
 use dv_core::{Drive, Identity, ScsiHealth, SmartSource};
 use dv_proto::ata::identify::Identify;
 use dv_proto::ata::smart_data::SmartData;
-use dv_proto::ata::AtaCommand;
+use dv_proto::ata::{AtaCommand, PowerMode};
 use dv_proto::nvme::health::HealthLog;
 use dv_proto::nvme::identify::{IdentifyController, IdentifyNamespace};
 use dv_proto::nvme::AdminCommand;
@@ -63,6 +63,13 @@ pub(crate) fn read_nvme_namespace<T: NvmeTransport>(t: &mut T, identify: Option<
     let mut drive = Drive::new(identity, smart).with_nvme_thresholds(ctrl.wctemp_k, ctrl.cctemp_k);
     drive.nvme = Some(Box::new(dv_core::NvmeIdentify { controller: ctrl, namespace: ns }));
     Ok(drive)
+}
+
+/// Asks an ATA drive whether its platters are stopped. The question itself does not start them. `None` when the drive,
+/// or the bridge in front of it, does not answer.
+pub fn spun_down<T: AtaTransport>(t: &mut T) -> Option<bool> {
+    let (registers, _) = t.send_ata(&AtaCommand::check_power_mode(), &mut [], None).ok()?;
+    registers.power_mode().map(|m| m == PowerMode::SpunDown)
 }
 
 /// Reads an ATA drive: IDENTIFY DEVICE, then SMART READ DATA + READ THRESHOLDS when SMART is enabled.
@@ -203,6 +210,58 @@ mod tests {
         assert_eq!(d.temperature_c, Some(37));
         assert_eq!(d.power_on_hours, Some(1234));
         assert_eq!(d.nvme_wctemp_k, 358);
+    }
+
+    #[test]
+    fn only_a_drive_that_says_so_is_spun_down() {
+        let ask = |status: AtaStatus| {
+            let replies = [Reply::Ata { command: 0xE5, feature: 0, data: &[], status }];
+            let mut f = Fixture::new(DeviceId(1), &replies);
+            let answer = spun_down(&mut f);
+            assert_eq!(f.sent, 1, "nothing but the question is sent");
+            answer
+        };
+        let ready = |count| AtaStatus { status: 0x50, count, ..Default::default() };
+        assert_eq!(ask(ready(0x00)), Some(true));
+        assert_eq!(ask(ready(0x01)), Some(true));
+        for awake in [0x80, 0x81, 0x82, 0x83, 0xFF, 0x7E] {
+            assert_eq!(ask(ready(awake)), Some(false), "{awake:#04x}");
+        }
+        assert_eq!(ask(AtaStatus::default()), None, "the bridge dropped the registers");
+        assert_eq!(ask(AtaStatus { status: 0x51, error: 4, ..Default::default() }), None, "the drive does not know the command");
+        assert_eq!(spun_down(&mut Fixture::new(DeviceId(1), &[])), None, "the connection cannot carry it");
+    }
+
+    /// Through SAT the answer arrives as sense data; a bridge may return none.
+    #[test]
+    fn spun_down_through_sat() {
+        struct Bridge(Option<[u8; 32]>);
+        impl dv_transport::Target for Bridge {
+            fn device_id(&self) -> DeviceId {
+                DeviceId(1)
+            }
+        }
+        impl ScsiTransport for Bridge {
+            fn raw_scsi(&mut self, cdb: &Cdb, _: &mut [u8], sense: &mut [u8; 32]) -> dv_transport::Result<usize> {
+                assert_eq!((cdb.bytes[0], cdb.bytes[14], cdb.bytes[2] & 0x20), (0x85, 0xE5, 0x20), "SAT, CHECK POWER MODE, registers wanted");
+                sense.copy_from_slice(&self.0.unwrap_or_default());
+                Ok(0)
+            }
+        }
+        let descriptor = |count| {
+            let mut s = [0u8; 32];
+            s[..8].copy_from_slice(&[0x72, 1, 0, 0x1D, 0, 0, 0, 14]);
+            (s[8], s[9], s[13], s[20], s[21]) = (9, 12, count, 0xA0, 0x50);
+            Some(s)
+        };
+        let fixed = |count| {
+            let mut s = [0u8; 32];
+            (s[0], s[4], s[6], s[7], s[13]) = (0x70, 0x50, count, 10, 0x1D);
+            Some(s)
+        };
+        for (sense, answer) in [(descriptor(0), Some(true)), (descriptor(0xFF), Some(false)), (fixed(0), Some(true)), (fixed(0x80), Some(false)), (None, None)] {
+            assert_eq!(spun_down(&mut dv_transport::SatOverScsi(Bridge(sense))), answer);
+        }
     }
 
     #[test]
