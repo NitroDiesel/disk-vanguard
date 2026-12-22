@@ -95,12 +95,42 @@ fn curl_value(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', "\\r").replace('\n', "\\n").replace('\0', "")
 }
 
+/// How far a failed webhook call got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reached {
+    /// No connection: nothing was sent.
+    Nothing,
+    /// It broke off or timed out after connecting, so the message may have arrived.
+    Unknown,
+    /// The server answered with an HTTP error.
+    Refused,
+}
+
+/// Why a webhook call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookError {
+    pub message: String,
+    pub reached: Reached,
+}
+
+impl std::fmt::Display for WebhookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for WebhookError {
+    fn from(message: String) -> Self {
+        Self { message, reached: Reached::Nothing }
+    }
+}
+
 /// Pass both the URL (often a credential) and body to curl on stdin. Ignore user curl configuration.
-pub fn webhook(url: &str, plain: &str, json: &str) -> Result<(), String> {
+pub fn webhook(url: &str, plain: &str, json: &str) -> Result<(), WebhookError> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     if !valid_webhook(url) {
-        return Err("webhook URL must start with https:// or http:// and contain no spaces".into());
+        return Err("webhook URL must start with https:// or http:// and contain no spaces".to_string().into());
     }
     let curl = curl_path();
     let ntfy = url.contains("ntfy");
@@ -121,7 +151,13 @@ pub fn webhook(url: &str, plain: &str, json: &str) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        // curl: 5 and 6 are name lookups, 7 a refused connection, 22 an HTTP error (--fail).
+        let reached = match out.status.code() {
+            Some(5..=7) => Reached::Nothing,
+            Some(22) => Reached::Refused,
+            _ => Reached::Unknown,
+        };
+        Err(WebhookError { message: String::from_utf8_lossy(&out.stderr).trim().to_string(), reached })
     }
 }
 
@@ -161,9 +197,8 @@ mod tests {
         }
     }
 
-    /// Sends a real request to a listener on 127.0.0.1 (nothing leaves the machine) and checks the body arrived.
-    #[test]
-    fn webhook_reaches_a_local_listener() {
+    /// Answers one request on 127.0.0.1 with `status` and returns the port and the request.
+    fn listen(status: &'static str) -> (u16, std::thread::JoinHandle<String>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -181,15 +216,30 @@ mod tests {
                     break;
                 }
             }
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
             String::from_utf8_lossy(&got).to_string()
         });
+        (port, server)
+    }
+
+    /// Real requests to a listener on this machine; nothing leaves it.
+    #[test]
+    fn webhook_reaches_a_local_listener() {
+        let (port, server) = listen("200 OK");
         let json = payload("M", "S", 1, Some(90), Some(40), &["health dropped 95% -> 90%".into()]);
         let sent = webhook(&format!("http://127.0.0.1:{port}/hook"), "plain", &json);
         let got = server.join().unwrap();
         assert!(sent.is_ok(), "{sent:?}");
         assert!(got.starts_with("POST /hook"), "{got}");
         assert!(got.contains("health dropped 95% -> 90%"), "{got}");
+
+        let (port, server) = listen("500 Internal Server Error");
+        let refused = webhook(&format!("http://127.0.0.1:{port}/hook"), "plain", &json).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(refused.reached, Reached::Refused, "{refused}");
+        // The listener is gone.
+        let gone = webhook(&format!("http://127.0.0.1:{port}/hook"), "plain", &json).unwrap_err();
+        assert_eq!(gone.reached, Reached::Nothing, "{gone}");
     }
 
     #[test]

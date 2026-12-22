@@ -508,6 +508,7 @@ fn watch(args: &[String]) -> ExitCode {
         dv_report::share_readable(&dir);
     }
     let mut baseline = monitor::Baseline::default();
+    let mut outbox = hook.map(|_| monitor::Outbox::default());
     loop {
         dv_report::reload_adjustments();
         let mut failed = false;
@@ -550,7 +551,7 @@ fn watch(args: &[String]) -> ExitCode {
             }
             let events = dv_report::notify::monitor_changes(prev.as_ref(), &cur, &t);
             status.events.clone_from(&events);
-            monitor::deliver(exec, hook, &status, &d.drive.identity.serial);
+            monitor::deliver(exec, outbox.as_mut(), &status, &d.drive.identity.serial, cur.time_s);
             drives.push(status);
             let when = now_s();
             println!(
@@ -564,7 +565,7 @@ fn watch(args: &[String]) -> ExitCode {
         }
         for (status, serial) in baseline.finish_poll() {
             eprintln!("ALERT: last seen as drive {} {}: {}", status.index, status.model, status.events.join("; "));
-            monitor::deliver(exec, hook, &status, &serial);
+            monitor::deliver(exec, outbox.as_mut(), &status, &serial, now_s());
             drives.push(status);
         }
         // The tray agent shows this snapshot; it never reads drives itself.
@@ -572,6 +573,11 @@ fn watch(args: &[String]) -> ExitCode {
         if let Err(e) = dv_report::status::write_status(&dir, &snapshot) {
             eprintln!("status file in {}: {e}", dir.display());
             failed = true;
+        }
+        // Last, because a slow server must not delay the history or the status file.
+        if let (Some(url), Some(outbox)) = (hook, outbox.as_mut()) {
+            outbox.send(now_s(), |plain, json| dv_report::notify::webhook(url, plain, json));
+            failed |= !outbox.is_empty();
         }
         if once {
             return if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
