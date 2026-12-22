@@ -3,7 +3,7 @@
 The running record of what Disk Vanguard can do, what has been verified and how, and what is still open. Agents
 update this file at the end of every work session. Newest entries go first in the log.
 
-Updated 2026-12-20 for version 0.5.0.
+Updated 2026-12-22, after version 0.5.0. The changes of 2026-12-22 are not released yet.
 
 ## Goal
 
@@ -53,20 +53,22 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | USB NVMe bridges (JMicron, ASMedia, Realtek) | ◐ | Unit tests against reference layouts |
 | Legacy USB-ATA bridges (six families) | ◐ | Unit tests only |
 | CSMI (Intel RST, AMD RAID SATA members), RST NVMe | ◐ | Unit tests only |
+| SAS drive health | ◐ | Unit tests only, for the log pages and the S.M.A.R.T. page of the desktop app |
 | Hardware RAID (StorCLI/PERCCLI, SSACLI) | ◐ | Sample tool output only |
 | NAS over SSH (CLI, watch, desktop list) | ◐ | Sample smartctl output only |
 | macOS and BSD (through smartmontools) | ◐ | Type-checks for x86_64-apple-darwin and x86_64-unknown-freebsd in CI; not run |
 | Explainable health, temperature limits | ✅ | |
 | Vendor attribute names and raw decoding | ✅ | 29 SSD families built in. The smartmontools drive database is read natively when installed: 792 entries parse, every pattern compiles, about 6 ms per lookup |
-| Surface scan, raw benchmark | ✅ | Windows and Linux VM |
+| Surface scan, raw benchmark | ✅ | Windows and Linux VM. A drive that is unplugged during a scan is recognized: checked by detaching a VHDX on Windows, not yet on Linux |
 | Volume benchmark (presets, mix, best-of-N, network shares) | ✅ | True queue depth: an I/O completion port on Windows, native AIO on Linux. On Windows, within about 0–13 % of DiskSpd run with CrystalDiskMark's arguments. Linux engine run on kernel 6.18 in QEMU |
 | Self-tests (ATA, NVMe, SCSI) | ◐ | Encoders tested; started on real hardware only with consent |
-| Surface repair, refresh, overwrite | ◐ | Revised writer tested on VHDX and Linux virtio with injected EIO. Windows EFI, mounted Linux and shared NVMe checks passed. Real-device hotplug remains open |
-| History, lifetime estimate, alerts, service | ◐ | Locking, disappearance alerts, credential and removal checks passed. Live install, reboot and upgrades still need validation |
+| Surface repair, refresh, overwrite | ◐ | Revised writer tested on VHDX and Linux virtio with injected EIO. Windows EFI, mounted Linux and shared NVMe checks passed. Refresh writes the data again when a write fails (simulated drives). Real-device hotplug remains open |
+| History, lifetime estimate, alerts, service | ◐ | Locking, disappearance alerts, credential and removal checks passed. Undelivered webhook alerts are sent again. Live install, reboot and upgrades still need validation |
 | Reports with redaction | ✅ | |
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
 | Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. The kernel and initramfs, and the ISO itself under BIOS and under UEFI, boot in QEMU and list the NVMe and SATA disks with their health. Not yet run on physical hardware |
+| Windows installer and Linux packages | ◐ | Built and tested by the release workflow. Upgrading while the monitor and tray run was checked on Windows with a stand-in program; not yet over a released version, and not on Linux |
 | Tray agent (`diskvanguard-tray`) | ◐ | Windows synthetic snapshots and earlier live icon check. Linux VM passed session D-Bus single-instance, sign-out and unprivileged snapshot checks. Graphical host pending |
 | E-mail alerts | ☐ | |
 
@@ -80,6 +82,8 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 6. macOS or BSD with smartmontools.
 7. The tray agent on a Linux desktop (StatusNotifierItem, notifications), with the monitor writing to
    `/var/lib/disk-vanguard`.
+
+See also the shorter list in the [December 22 review](REVIEW-2026-12-22.md#still-needs-hardware-or-a-manual-test).
 
 Cloud-session validation prompt: [LINUX-VALIDATION.md](LINUX-VALIDATION.md). The same list is in the README under "Needs testing"; keep the two in step.
 
@@ -107,6 +111,20 @@ The Overview page:
   only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-12-22, [review and improvements](REVIEW-2026-12-22.md), unreleased.** Reviewed 0.5.0 for reliability,
+  security, performance and the desktop app, and merged 21 pull requests (#1 to #21), each linked in the review.
+  - Repair works with a CD/DVD drive or mounted ISO present, and refresh retries failed writes. Undelivered webhook
+    alerts are sent again. History survives a brief lock and an interrupted first write. An unplugged drive is no longer
+    reported as full of bad blocks. The Windows installer upgrades while the monitor or tray runs, and the Linux packages
+    restart the monitor.
+  - Linux opens drives read-only for checks and skips hidden NVMe multipath devices. Neither was run on Linux.
+  - Desktop app: the selected tab joins its page, text has enough contrast, long histories are drawn as a line, scan
+    results say when a scan was stopped, and frames are drawn up to twice as fast.
+  - Captures: `--width W` sets the width, and `--redact` also hides volume serial numbers.
+  - `bash ci/check.sh` passed with 337 tests and three hardware checks ignored. `ci/check-vhd.ps1` passed on
+    disposable VHDX disks. No writes to real drives, no live service registration, no release.
+  - The pictures in `docs/images` still show the old tabs.
 
 - **2026-12-20, [version 0.5.0](releases/v0.5.0.md).** Includes the December review fixes and
   follow-up validation below. The release workflow checks Windows and Linux packages before publishing
