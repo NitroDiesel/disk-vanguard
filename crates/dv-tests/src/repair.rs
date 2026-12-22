@@ -93,7 +93,8 @@ pub struct Report {
     pub bytes_done: u64,
     /// Sectors written, all modes.
     pub sectors_written: u64,
-    /// Unreadable sectors that read back correctly after the repair write.
+    /// Repair: unreadable sectors that read back correctly after the repair write. Refresh: sectors whose first
+    /// rewrite failed and that hold their own data again after another try.
     pub repaired: Vec<u64>,
     /// Unreadable sectors that stayed unreadable, or could not be written.
     pub unrepairable: Vec<u64>,
@@ -138,6 +139,8 @@ struct Engine<'a, D: SectorIo> {
     rep: Report,
     range: Range<u64>,
     verify: Vec<u8>,
+    /// Sectors (first and last) being written right now and not read back yet.
+    writing: Option<(u64, u64)>,
 }
 
 impl<D: SectorIo> Engine<'_, D> {
@@ -191,9 +194,19 @@ impl<D: SectorIo> Engine<'_, D> {
         if self.read_sector(off, &mut s)? {
             return Ok(());
         }
+        self.writing = Some((lba, lba));
+        let r = self.write_patterns(lba, &mut s);
+        if r.is_ok() {
+            self.writing = None;
+        }
+        r
+    }
+
+    fn write_patterns(&mut self, lba: u64, s: &mut [u8]) -> io::Result<()> {
+        let off = lba * self.ss as u64;
         for b in [0xAA, 0x55, 0xAA, 0x55] {
             s.fill(b);
-            if let Err(e) = self.write(off, &s) {
+            if let Err(e) = self.write(off, s) {
                 if self.d.is_media_error(&e) {
                     self.rep.unrepairable.push(lba);
                     return Ok(());
@@ -201,8 +214,8 @@ impl<D: SectorIo> Engine<'_, D> {
                 return Err(e);
             }
         }
-        fill(Pattern::SectorNumber, lba, &mut s);
-        if let Err(e) = self.write(off, &s) {
+        fill(Pattern::SectorNumber, lba, s);
+        if let Err(e) = self.write(off, s) {
             if self.d.is_media_error(&e) {
                 self.rep.unrepairable.push(lba);
                 return Ok(());
@@ -210,7 +223,7 @@ impl<D: SectorIo> Engine<'_, D> {
             return Err(e);
         }
         let mut back = vec![0u8; self.ss];
-        if self.read_sector(off, &mut back)? && back == s {
+        if self.read_sector(off, &mut back)? && back[..] == *s {
             self.rep.repaired.push(lba);
         } else {
             self.rep.unrepairable.push(lba);
@@ -246,10 +259,60 @@ impl<D: SectorIo> Engine<'_, D> {
         Ok(())
     }
 
-    /// Writes `data` at `off`, reads it back and records differing sectors.
+    /// Writes `data` at `off`, reads it back and records differing sectors. In Refresh mode `data` is the only good
+    /// copy left once the write has started, so sectors that did not take it are written again.
     fn rewrite_verify(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+        let first = off / self.ss as u64;
+        self.writing = Some((first, first + (data.len() / self.ss) as u64 - 1));
+        let (bad, wrong) = (self.rep.unrepairable.len(), self.rep.verify_mismatch.len());
+        self.write_and_check(off, data)?;
+        if self.opt.mode == Mode::Refresh {
+            for lba in self.rep.unrepairable.split_off(bad) {
+                let list = if self.restore(lba, first, data)? { &mut self.rep.repaired } else { &mut self.rep.unrepairable };
+                list.push(lba);
+            }
+            for lba in self.rep.verify_mismatch.split_off(wrong) {
+                let list = if self.restore(lba, first, data)? { &mut self.rep.repaired } else { &mut self.rep.verify_mismatch };
+                list.push(lba);
+            }
+        }
+        self.writing = None;
+        Ok(())
+    }
+
+    /// Writes one sector of `data` (which starts at sector `first`) again until it reads back as written.
+    fn restore(&mut self, lba: u64, first: u64, data: &[u8]) -> io::Result<bool> {
+        let at = (lba - first) as usize * self.ss;
+        let want = &data[at..at + self.ss];
+        let off = lba * self.ss as u64;
+        let mut back = vec![0u8; self.ss];
+        for _ in 0..self.opt.retries {
+            match self.write(off, want).and_then(|()| self.d.read_at(off, &mut back)) {
+                Ok(()) if back == want => return Ok(true),
+                Err(e) if !self.d.is_media_error(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Writes a whole block. In Refresh mode a controller or link error gets another try before the run stops.
+    fn write_block(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+        let mut tries = if self.opt.mode == Mode::Refresh { self.opt.retries } else { 0 };
+        loop {
+            match self.write(off, data) {
+                Err(e) if tries > 0 && !self.d.is_media_error(&e) => {
+                    tries -= 1;
+                    self.d.settle();
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn write_and_check(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
         let first_failure = self.rep.unrepairable.len();
-        if let Err(e) = self.write(off, data) {
+        if let Err(e) = self.write_block(off, data) {
             if !self.d.is_media_error(&e) {
                 return Err(e);
             }
@@ -334,14 +397,19 @@ pub fn run<D: SectorIo>(d: &mut D, cap: &Capability, opt: &Options, mut progress
         return Err(RunError::Io(io::Error::new(io::ErrorKind::InvalidInput, "empty, unaligned or out-of-bounds disk range")));
     }
     let block = (opt.block_bytes / ss).max(1) * ss;
-    let mut e = Engine { d, ss, opt, rep: Report::default(), range, verify: Vec::new() };
+    let mut e = Engine { d, ss, opt, rep: Report::default(), range, verify: Vec::new(), writing: None };
     let total = end - start;
     let mut buf = vec![0u8; total.min(block as u64) as usize];
     let mut off = start;
     while off < end {
         let len = (end - off).min(block as u64) as usize;
         if let Err(err) = e.block(off, &mut buf[..len], &mut progress) {
-            e.rep.aborted = Some(format!("device error at byte {off}: {err}"));
+            let mut why = format!("device error at byte {off}: {err}");
+            if let Some((a, b)) = e.writing {
+                let which = if a == b { format!("sector {a} was") } else { format!("sectors {a} to {b} were") };
+                why.push_str(&format!("; {which} being written and may not hold valid data"));
+            }
+            e.rep.aborted = Some(why);
             break;
         }
         if e.rep.cancelled || e.rep.aborted.is_some() || e.stop_if_failing() {
@@ -392,6 +460,8 @@ mod tests {
         written: BTreeSet<u64>,
         lose_device_at: Option<u64>,
         transient_reads: u32,
+        /// The next writes covering this sector fail with this error code; code 0 stores wrong bytes instead.
+        flaky_write: Option<(u64, u32, i32)>,
     }
 
     impl Fake {
@@ -400,7 +470,7 @@ mod tests {
             for (i, b) in data.iter_mut().enumerate() {
                 *b = (i * 7 % 251) as u8;
             }
-            Self { id: DeviceId(42), data, bad: HashSet::new(), dead: HashSet::new(), written: BTreeSet::new(), lose_device_at: None, transient_reads: 0 }
+            Self { id: DeviceId(42), data, bad: HashSet::new(), dead: HashSet::new(), written: BTreeSet::new(), lose_device_at: None, transient_reads: 0, flaky_write: None }
         }
         fn media() -> io::Error {
             io::Error::from_raw_os_error(MEDIA)
@@ -438,11 +508,28 @@ mod tests {
             if (a..a + n).any(|l| self.dead.contains(&l)) {
                 return Err(Self::media());
             }
+            let mut garble = false;
+            if let Some((l, left, code)) = &mut self.flaky_write
+                && *left > 0
+                && (a..a + n).contains(l)
+            {
+                *left -= 1;
+                // A write that fails half way leaves neither the old nor the new bytes.
+                let s = *l as usize * SS;
+                self.data[s..s + SS].fill(0xEE);
+                if *code != 0 {
+                    return Err(io::Error::from_raw_os_error(*code));
+                }
+                garble = true;
+            }
             for l in a..a + n {
                 self.bad.remove(&l); // a write lets the drive reallocate the sector
                 self.written.insert(l);
             }
             self.data[off as usize..off as usize + buf.len()].copy_from_slice(buf);
+            if garble {
+                self.data[off as usize] ^= 0xFF;
+            }
             Ok(())
         }
         fn is_media_error(&self, e: &io::Error) -> bool {
@@ -517,6 +604,45 @@ mod tests {
             assert_eq!(d.data[s.clone()], before[s]);
         }
         assert_eq!(d.written.len(), 127);
+    }
+
+    #[test]
+    fn refresh_writes_the_data_again_when_a_write_goes_wrong() {
+        // A media error, a link error, and a write that reports success but stores something else (in sector 8, the
+        // start of a block).
+        for (failures, code) in [(2, MEDIA), (2, 5), (1, 0)] {
+            let mut d = Fake::new(32);
+            d.flaky_write = Some((8, failures, code));
+            let before = d.data.clone();
+            let c = c_for(&d);
+            let r = run(&mut d, &c, &opts(Mode::Refresh), |_, _| true).unwrap();
+            assert!(d.data == before, "code {code}: the data changed");
+            assert!(r.aborted.is_none() && r.unrepairable.is_empty() && r.verify_mismatch.is_empty(), "code {code}: {r:?}");
+        }
+        // Overwrite reports a mismatch instead of hiding it.
+        let mut d = Fake::new(32);
+        d.flaky_write = Some((8, 1, 0));
+        let c = c_for(&d);
+        assert_eq!(run(&mut d, &c, &opts(Mode::Overwrite(Pattern::Zero)), |_, _| true).unwrap().verify_mismatch, [8]);
+    }
+
+    #[test]
+    fn an_abort_names_the_sectors_that_were_being_written() {
+        for (mode, sectors) in [(Mode::Refresh, "sectors 8 to 15 were"), (Mode::Repair, "sector 10 was")] {
+            let mut d = Fake::new(32);
+            if mode == Mode::Repair {
+                d.bad.insert(10);
+            }
+            d.flaky_write = Some((10, 99, 5));
+            let c = c_for(&d);
+            let why = run(&mut d, &c, &opts(mode), |_, _| true).unwrap().aborted.unwrap();
+            assert!(why.contains(sectors), "{why}");
+        }
+        // Nothing was being written when a read failed.
+        let mut d = Fake::new(32);
+        d.lose_device_at = Some(3);
+        let c = c_for(&d);
+        assert!(!run(&mut d, &c, &opts(Mode::Refresh), |_, _| true).unwrap().aborted.unwrap().contains("written"));
     }
 
     #[test]
