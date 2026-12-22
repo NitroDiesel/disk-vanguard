@@ -1090,7 +1090,7 @@ pub(crate) mod tests {
         let mut app = App::idle(&ctx, Tab::Overview, 0, false);
         theme::apply(&ctx, false);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
-        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
             ctx.run_ui(input, |ui| views::toolbar(app, ui, &ui.ctx().clone())).textures_delta.clear();
         };
