@@ -98,9 +98,9 @@ fn curl_value(s: &str) -> String {
 /// How far a failed webhook call got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reached {
-    /// No connection: nothing was sent.
+    /// No byte of the request was sent: no connection, no answer to the connection attempt or no TLS session.
     Nothing,
-    /// It broke off or timed out after connecting, so the message may have arrived.
+    /// It broke off or timed out after the request was sent, so the message may have arrived.
     Unknown,
     /// The server answered with an HTTP error.
     Refused,
@@ -125,6 +125,17 @@ impl From<String> for WebhookError {
     }
 }
 
+/// Where a failed call ended, from curl's exit code and the number of request bytes it reports. The exit code alone cannot
+/// tell: 28 is a timeout before as well as after connecting.
+fn reached(exit: Option<i32>, sent: &str) -> Reached {
+    match (exit, sent.trim().parse::<u64>()) {
+        // An HTTP error, because of --fail.
+        (Some(22), _) => Reached::Refused,
+        (_, Ok(0)) => Reached::Nothing,
+        _ => Reached::Unknown,
+    }
+}
+
 /// Pass both the URL (often a credential) and body to curl on stdin. Ignore user curl configuration.
 pub fn webhook(url: &str, plain: &str, json: &str) -> Result<(), WebhookError> {
     use std::io::Write;
@@ -141,7 +152,9 @@ pub fn webhook(url: &str, plain: &str, json: &str) -> Result<(), WebhookError> {
     } else {
         cmd.args(["-H", "Content-Type: application/json"]);
     }
-    cmd.args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // The answer is not needed. curl prints how many bytes of the request it sent instead.
+    cmd.args(["--output", if cfg!(windows) { "NUL" } else { "/dev/null" }, "--write-out", "%{size_request}"]);
+    cmd.args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("curl is not available: {e}"))?;
     // data-raw also prevents an initial @ in a plain-text message from being treated as a file.
     let config = format!("url = \"{}\"\ndata-raw = \"{}\"\n", curl_value(url), curl_value(if ntfy { plain } else { json }));
@@ -151,12 +164,7 @@ pub fn webhook(url: &str, plain: &str, json: &str) -> Result<(), WebhookError> {
     if out.status.success() {
         Ok(())
     } else {
-        // curl: 5 and 6 are name lookups, 7 a refused connection, 22 an HTTP error (--fail).
-        let reached = match out.status.code() {
-            Some(5..=7) => Reached::Nothing,
-            Some(22) => Reached::Refused,
-            _ => Reached::Unknown,
-        };
+        let reached = reached(out.status.code(), &String::from_utf8_lossy(&out.stdout));
         Err(WebhookError { message: String::from_utf8_lossy(&out.stderr).trim().to_string(), reached })
     }
 }
@@ -240,6 +248,32 @@ mod tests {
         // The listener is gone.
         let gone = webhook(&format!("http://127.0.0.1:{port}/hook"), "plain", &json).unwrap_err();
         assert_eq!(gone.reached, Reached::Nothing, "{gone}");
+    }
+
+    /// Accepts one connection on 127.0.0.1, reads what comes first and hangs up without an answer.
+    fn hang_up() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = std::io::Read::read(&mut s, &mut [0u8; 4096]);
+        });
+        port
+    }
+
+    #[test]
+    fn a_broken_call_counts_as_sent_only_when_the_request_went_out() {
+        // The connection works, but there is no TLS session to send anything through.
+        let e = webhook(&format!("https://127.0.0.1:{}/hook", hang_up()), "plain", "{}").unwrap_err();
+        assert_eq!(e.reached, Reached::Nothing, "{e}");
+        let e = webhook(&format!("http://127.0.0.1:{}/hook", hang_up()), "plain", "{}").unwrap_err();
+        assert_eq!(e.reached, Reached::Unknown, "{e}");
+        // Timeouts, as curl 8.22 reports them: an address that never answers, and a server that takes the request only.
+        assert_eq!(reached(Some(28), "0"), Reached::Nothing);
+        assert_eq!(reached(Some(28), "154"), Reached::Unknown);
+        assert_eq!(reached(Some(22), "154"), Reached::Refused);
+        // curl was killed.
+        assert_eq!(reached(None, ""), Reached::Unknown);
     }
 
     #[test]
