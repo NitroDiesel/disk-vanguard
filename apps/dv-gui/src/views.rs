@@ -902,7 +902,8 @@ fn temp_stats(recs: &[dv_history::Record], current: Option<i16>) -> TempStats {
     if let Some(c) = current {
         samples.push((c, now));
     }
-    let today: Vec<i16> = samples.iter().filter(|(_, t)| local_day(*t) == local_day(now)).map(|(c, _)| *c).collect();
+    let offset = utc_offset();
+    let today: Vec<i16> = samples.iter().filter(|(_, t)| local_day(*t, offset) == local_day(now, offset)).map(|(c, _)| *c).collect();
     TempStats {
         today_avg: (!today.is_empty()).then(|| today.iter().map(|c| f32::from(*c)).sum::<f32>() / today.len() as f32),
         today_max: today.iter().copied().max(),
@@ -922,10 +923,11 @@ fn drive_lifetime_max(d: &Detected) -> Option<i16> {
 
 /// Daily (average, maximum, minimum) temperatures in local days, oldest first, with "d/m" labels.
 fn daily_temps(recs: &[dv_history::Record]) -> Vec<(String, f32, f32, f32)> {
+    let offset = utc_offset();
     let mut out: Vec<(i64, f32, i16, i16, u32)> = Vec::new();
     for r in recs {
         let Some(c) = r.temp_c else { continue };
-        let day = local_day(r.time_s);
+        let day = local_day(r.time_s, offset);
         match out.last_mut() {
             Some(last) if last.0 == day => {
                 last.1 += f32::from(c);
@@ -1030,7 +1032,7 @@ fn temperature(app: &mut App, ui: &mut Ui, d: &Detected) {
     });
     let (vals, labels): (Vec<f32>, Vec<String>) = if app.temp_chart == 0 {
         // The last day of samples, labelled with the time of day.
-        let offset = i64::from(dv_detect::utc_offset_seconds());
+        let offset = utc_offset();
         let since = now_s().saturating_sub(86_400);
         let mut v: Vec<(f32, String)> = recs
             .iter()
@@ -1246,7 +1248,7 @@ fn attr_points(app: &mut App, d: &Detected, id: u8) -> Vec<(u64, u8, u64)> {
 
 /// Chart labels for sample times: the time of day when the samples span less than two days, the date otherwise.
 fn time_labels(times: &[u64]) -> Vec<String> {
-    let offset = i64::from(dv_detect::utc_offset_seconds());
+    let offset = utc_offset();
     let short = times.last().zip(times.first()).is_some_and(|(l, f)| l - f < 2 * 86_400);
     times
         .iter()
@@ -1667,9 +1669,10 @@ fn nvme_sections(app: &mut App, ui: &mut Ui, nv: &dv_core::NvmeIdentify, index: 
 /// Per local day: (label, gigabytes read, gigabytes written), from the growth of the drive's lifetime counters between
 /// history samples. Days without a later sample are left out.
 fn daily_traffic(recs: &[dv_history::Record]) -> Vec<(String, f32, f32)> {
+    let offset = utc_offset();
     let mut days: Vec<(i64, u64, u64, u64, u64)> = Vec::new(); // day, first read, first written, last read, last written
     for r in recs.iter().filter(|r| r.read_mb > 0 || r.written_mb > 0) {
-        let day = local_day(r.time_s);
+        let day = local_day(r.time_s, offset);
         match days.last_mut() {
             Some(x) if x.0 == day => {
                 x.3 = r.read_mb;
@@ -1888,7 +1891,7 @@ fn series(recs: &[dv_history::Record], f: impl Fn(&dv_history::Record) -> Option
     let mut v = Vec::new();
     let mut l = Vec::new();
     // Date labels in local time.
-    let offset = i64::from(dv_detect::utc_offset_seconds());
+    let offset = utc_offset();
     for r in recs {
         if let Some(x) = f(r) {
             v.push(x);
@@ -1912,15 +1915,20 @@ pub fn local_now_text() -> String {
 
 /// A Unix time as local "YYYY-MM-DD HH:MM:SS".
 fn local_time_text(utc_s: u64) -> String {
-    let t = utc_s as i64 + i64::from(dv_detect::utc_offset_seconds());
+    let t = utc_s as i64 + utc_offset();
     let (y, m, d) = civil(t.div_euclid(86_400));
     let s = t.rem_euclid(86_400);
     format!("{y}-{m:02}-{d:02} {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// The local day number (days since 1970-01-01 in local time) of a Unix time.
-fn local_day(utc_s: u64) -> i64 {
-    (utc_s as i64 + i64::from(dv_detect::utc_offset_seconds())).div_euclid(86_400)
+/// The local day number (days since 1970-01-01 in local time) of a Unix time. `offset` is the local offset from UTC in
+/// seconds: asking the system for it once per sample would be slow.
+fn local_day(utc_s: u64, offset: i64) -> i64 {
+    (utc_s as i64 + offset).div_euclid(86_400)
+}
+
+fn utc_offset() -> i64 {
+    i64::from(dv_detect::utc_offset_seconds())
 }
 
 /// Days since 1970-01-01 to (year, month, day) (proleptic Gregorian, Howard Hinnant's algorithm).
