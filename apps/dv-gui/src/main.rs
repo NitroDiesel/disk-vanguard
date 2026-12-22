@@ -842,6 +842,7 @@ pub(crate) mod tests {
     use dv_history::Record;
 
     pub fn disk(index: u32, serial: &str) -> Detected {
+        dv_report::isolate_data_dir();
         let identity = dv_core::Identity {
             model: "Example Disk".into(),
             serial: serial.into(),
@@ -853,6 +854,11 @@ pub(crate) mod tests {
             trim: None,
         };
         Detected { index, path: format!("disk{index}"), via: "sat", drive: dv_core::Drive::new(identity, dv_core::SmartSource::None), notes: vec![], slot: 0 }
+    }
+
+    #[test]
+    fn tests_do_not_see_the_real_data_folder() {
+        assert!(dv_report::history_path(&disk(0, "FAKE-A")).starts_with(std::env::temp_dir()));
     }
 
     #[test]
