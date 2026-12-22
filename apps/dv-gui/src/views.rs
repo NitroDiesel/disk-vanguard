@@ -857,34 +857,50 @@ fn temp_limit_controls(app: &mut App, ui: &mut Ui, d: &Detected) {
     let drive_limits = dv_core::temp::limits_for(&d.drive);
     let mut list = dv_report::adjustments_for(d);
     let get = |k| list.iter().find(|a: &&dv_core::Adjustment| a.key == k && a.enabled && a.offset > 0).map(|a| a.offset as i64);
-    let (mut warn, mut crit) = (get(TEMP_WARNING_C).unwrap_or(i64::from(drive_limits.warning_c)), get(TEMP_CRITICAL_C).unwrap_or(i64::from(drive_limits.critical_c)));
-    let custom = get(TEMP_WARNING_C).is_some() || get(TEMP_CRITICAL_C).is_some();
-    let before = (warn, crit);
-    let mut reset = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Limits:").color(p().text2));
-        ui.label(small("warning", p().text2));
-        ui.add(egui::DragValue::new(&mut warn).range(20..=120).suffix(" °C"));
-        ui.label(small("critical", p().text2));
-        ui.add(egui::DragValue::new(&mut crit).range(20..=130).suffix(" °C"));
-        if custom {
-            ui.label(small(format!("(your own; the drive's are {} / {} °C)", drive_limits.warning_c, drive_limits.critical_c), p().muted));
-            reset = ui.small_button("Use the drive's limits").clicked();
-        } else {
-            ui.label(small("(from the drive; change them to set your own)", p().muted));
-        }
-    });
-    if reset || (warn, crit) != before {
+    let own = (get(TEMP_WARNING_C), get(TEMP_CRITICAL_C));
+    if let Some(new) = ui.push_id(d.index, |ui| temp_limit_fields(ui, own, drive_limits)).inner {
         list.retain(|a| a.key != TEMP_WARNING_C && a.key != TEMP_CRITICAL_C);
-        if !reset {
-            let crit = crit.max(warn);
+        if let Some((warn, crit)) = new {
             list.push(dv_core::Adjustment { key: TEMP_WARNING_C, offset: warn as u64, enabled: true });
-            list.push(dv_core::Adjustment { key: TEMP_CRITICAL_C, offset: crit as u64, enabled: true });
+            list.push(dv_core::Adjustment { key: TEMP_CRITICAL_C, offset: crit.max(warn) as u64, enabled: true });
         }
         if let Err(e) = dv_report::set_adjustments(d, list) {
             app.exported = Some(format!("Could not save the limits: {e}"));
         }
     }
+}
+
+/// The limit fields. Returns what to save, once per change: a dragged value when the drag ends and a typed one when
+/// it is entered, not each step on the way (which the monitor could alert on). `Some(None)` is a return to the
+/// drive's own limits.
+fn temp_limit_fields(ui: &mut Ui, own: (Option<i64>, Option<i64>), drive: dv_core::TempLimits) -> Option<Option<(i64, i64)>> {
+    let saved = (own.0.unwrap_or(drive.warning_c.into()), own.1.unwrap_or(drive.critical_c.into()));
+    let draft = ui.scope_id().with("draft");
+    let (mut warn, mut crit) = ui.data(|m| m.get_temp(draft)).unwrap_or(saved);
+    let (mut reset, mut dragging) = (false, false);
+    ui.horizontal(|ui| {
+        let mut field = |ui: &mut Ui, value: &mut i64, max: i64| {
+            let f = egui::DragValue::new(value).range(20..=max).clamp_existing_to_range(false).suffix(" °C").update_while_editing(false);
+            dragging |= ui.add(f).dragged();
+        };
+        ui.label(RichText::new("Limits:").color(p().text2));
+        ui.label(small("warning", p().text2));
+        field(ui, &mut warn, 120);
+        ui.label(small("critical", p().text2));
+        field(ui, &mut crit, 130);
+        if own != (None, None) {
+            ui.label(small(format!("(your own; the drive's are {} / {} °C)", drive.warning_c, drive.critical_c), p().muted));
+            reset = ui.small_button("Use the drive's limits").clicked();
+        } else {
+            ui.label(small("(from the drive; change them to set your own)", p().muted));
+        }
+    });
+    if dragging {
+        ui.data_mut(|m| m.insert_temp(draft, (warn, crit)));
+        return None;
+    }
+    ui.data_mut(|m| m.remove::<(i64, i64)>(draft));
+    (reset || (warn, crit) != saved).then_some((!reset).then_some((warn, crit)))
 }
 
 /// Temperature figures from the history file plus the current reading.
@@ -2774,6 +2790,47 @@ mod tests {
     }
 
     #[test]
+    fn temperature_limits_are_saved_once_per_change() {
+        let ctx = egui::Context::default();
+        let limits = dv_core::TempLimits { warning_c: 55, critical_c: 60 };
+        let own = std::cell::Cell::new((None, None));
+        let place = std::cell::Cell::new(None);
+        // One frame; keeps what it saves, as the page does.
+        let frame = |events: Vec<egui::Event>| {
+            let mut saved = None;
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| saved = saved.or(temp_limit_fields(ui, own.get(), limits)));
+            out.textures_delta.clear();
+            let mut all = Vec::new();
+            out.shapes.iter().for_each(|c| add_texts(&c.shape, &mut all));
+            place.set(all.iter().find(|(t, _)| t == "55").map(|(_, r)| r.center()));
+            if let Some(new) = saved {
+                own.set(new.map_or((None, None), |(w, c)| (Some(w), Some(c))));
+            }
+            saved
+        };
+        frame(vec![]);
+        let field: egui::Pos2 = place.get().unwrap();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        assert_eq!(frame(vec![egui::Event::PointerMoved(field), button(field, true)]), None);
+        for x in 1..=20 {
+            assert_eq!(frame(vec![egui::Event::PointerMoved(field + egui::vec2(x as f32 * 3.0, 0.0))]), None, "still dragging");
+        }
+        let saved = frame(vec![button(field + egui::vec2(60.0, 0.0), false)]);
+        assert!(matches!(saved, Some(Some((56..=120, 60)))), "{saved:?}");
+        assert_eq!(frame(vec![]), None);
+
+        // Typing "48" does not save the "4" (raised to the lowest limit allowed).
+        frame(vec![egui::Event::PointerMoved(field), button(field, true)]);
+        assert_eq!(frame(vec![button(field, false)]), None);
+        assert_eq!(frame(vec![]), None);
+        assert_eq!(frame(vec![egui::Event::Text("4".into())]), None);
+        assert_eq!(frame(vec![egui::Event::Text("8".into())]), None);
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let saved = [vec![enter], vec![], vec![]].into_iter().find_map(frame);
+        assert_eq!(saved, Some(Some((48, 60))));
+    }
+
+    #[test]
     fn an_unreadable_history_is_not_called_empty() {
         let path = std::env::temp_dir().join(format!("dv-gui-history-{}.dvh", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -2825,20 +2882,22 @@ mod tests {
         assert_eq!((a.as_str(), b.as_str()), ("bay 3", ""));
     }
 
+    /// Collects every text of a shape, with its place.
+    fn add_texts(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| add_texts(s, out)),
+            egui::Shape::Text(t) => out.push((t.galley.text().into(), t.visual_bounding_rect())),
+            _ => {}
+        }
+    }
+
     /// Every text drawn by a frame of `app`, with its place.
     fn placed_texts(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
-        fn add(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match s {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| add(s, out)),
-                egui::Shape::Text(t) => out.push((t.galley.text().into(), t.visual_bounding_rect())),
-                _ => {}
-            }
-        }
         let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0)));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| crate::soft::AppUi::ui(app, ui));
         out.textures_delta.clear();
         let mut all = Vec::new();
-        out.shapes.iter().for_each(|c| add(&c.shape, &mut all));
+        out.shapes.iter().for_each(|c| add_texts(&c.shape, &mut all));
         all
     }
 
