@@ -1,6 +1,7 @@
 //! Short-lived state for the continuous monitor. A single missed poll can be a transient probe failure.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use dv_history::Record;
+use dv_report::notify::{self, Reached, WebhookError};
 use dv_report::status::{Condition, DriveStatus, TempWord};
 
 struct Seen {
@@ -51,9 +52,64 @@ impl Baseline {
     }
 }
 
-pub fn deliver(exec: Option<&str>, hook: Option<&str>, status: &DriveStatus, serial: &str) {
-    use dv_report::notify;
-    let DriveStatus { model, index, health, temp_c, events, .. } = status;
+/// Alerts whose webhook call failed, for example because the monitor started before the network. The next checks try them
+/// again. They live in memory only, so a restart of the monitor loses them.
+#[derive(Default)]
+pub struct Outbox(VecDeque<Alert>);
+
+struct Alert {
+    status: DriveStatus,
+    serial: String,
+    time_s: u64,
+    attempts: u32,
+}
+
+impl Outbox {
+    /// The oldest alerts make room beyond this many.
+    const MAX: usize = 50;
+    /// An alert is dropped after this many attempts that got as far as the server: it may have arrived each time, or the
+    /// server does not want it. Attempts without a connection do not count.
+    const ATTEMPTS: u32 = 5;
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn push(&mut self, status: &DriveStatus, serial: &str, time_s: u64) {
+        self.0.push_back(Alert { status: status.clone(), serial: serial.to_owned(), time_s, attempts: 0 });
+        self.0.drain(..self.0.len().saturating_sub(Self::MAX));
+    }
+
+    /// Sends what is waiting, oldest first, with `post` (plain text, JSON).
+    pub fn send(&mut self, now_s: u64, mut post: impl FnMut(&str, &str) -> Result<(), WebhookError>) {
+        let mut kept = VecDeque::new();
+        while let Some(mut a) = self.0.pop_front() {
+            let DriveStatus { model, index, health, temp_c, .. } = &a.status;
+            let mut events = a.status.events.clone();
+            let late = now_s.saturating_sub(a.time_s) / 60;
+            if late > 0 {
+                events.push(format!("sent late, detected {late} min ago"));
+            }
+            let json = notify::payload(model, &a.serial, *index, *health, *temp_c, &events);
+            let Err(e) = post(&format!("Drive {index} {model}: {}", events.join("; ")), &json) else { continue };
+            eprintln!("webhook failed: {e}");
+            a.attempts += u32::from(e.reached != Reached::Nothing);
+            if a.attempts < Self::ATTEMPTS {
+                kept.push_back(a);
+            }
+            // Without an answer, the others would only wait for the same timeout.
+            if e.reached != Reached::Refused {
+                break;
+            }
+        }
+        kept.append(&mut self.0);
+        self.0 = kept;
+    }
+}
+
+/// Runs the alert command and queues the webhook call for a drive with events.
+pub fn deliver(exec: Option<&str>, outbox: Option<&mut Outbox>, status: &DriveStatus, serial: &str, time_s: u64) {
+    let DriveStatus { model, index, events, .. } = status;
     if events.is_empty() {
         return;
     }
@@ -62,12 +118,8 @@ pub fn deliver(exec: Option<&str>, hook: Option<&str>, status: &DriveStatus, ser
     {
         eprintln!("alert command failed: {e}");
     }
-    if let Some(url) = hook {
-        let json = notify::payload(model, serial, *index, *health, *temp_c, events);
-        let plain = format!("Drive {index} {model}: {}", events.join("; "));
-        if let Err(e) = notify::webhook(url, &plain, &json) {
-            eprintln!("webhook failed: {e}");
-        }
+    if let Some(outbox) = outbox {
+        outbox.push(status, serial, time_s);
     }
 }
 
@@ -102,6 +154,48 @@ mod tests {
         assert_eq!(private, "FAKE");
         assert_eq!(warning.condition, Condition::Warning);
         assert!(b.finish_poll().is_empty());
+    }
+
+    #[test]
+    fn alerts_wait_for_the_network_and_give_up_on_a_server_that_refuses_them() {
+        let alert = |n: u32| DriveStatus { index: n, events: vec!["status became CRITICAL".into()], ..sample() };
+        let error = |reached| Err(WebhookError { message: "test".into(), reached });
+        let mut o = Outbox::default();
+        for n in 1..=3 {
+            o.push(&alert(n), "FAKE", 1000);
+        }
+        // No network: one attempt each time, and nothing lost however long it takes.
+        let mut calls = 0;
+        for _ in 0..20 {
+            o.send(1000, |_, _| { calls += 1; error(Reached::Nothing) });
+        }
+        assert_eq!((calls, o.0.len()), (20, 3));
+        // The connection fails after the first: the rest keep their order.
+        let mut sent = Vec::new();
+        o.send(1000, |t, _| if sent.is_empty() { sent.push(t.to_owned()); Ok(()) } else { error(Reached::Nothing) });
+        assert_eq!(sent, ["Drive 1 Example: status became CRITICAL"]);
+        // Later they arrive, and say that they are late.
+        o.send(1000 + 25 * 60, |t, json| { sent.push(t.to_owned()); assert!(json.contains("detected 25 min ago")); Ok(()) });
+        assert_eq!(sent[1..], ["Drive 2 Example: status became CRITICAL; sent late, detected 25 min ago", "Drive 3 Example: status became CRITICAL; sent late, detected 25 min ago"]);
+        assert!(o.is_empty());
+
+        // An alert the server refuses does not hold up the next one, and is dropped in the end.
+        o.push(&alert(1), "FAKE", 1000);
+        for round in 1..=Outbox::ATTEMPTS {
+            o.push(&alert(2), "FAKE", 1000);
+            let mut good = 0;
+            o.send(1000, |t, _| if t.starts_with("Drive 1") { error(Reached::Refused) } else { good += 1; Ok(()) });
+            assert_eq!((good, o.is_empty()), (1, round == Outbox::ATTEMPTS));
+        }
+
+        // A server that takes the message but answers too late does not get it for ever.
+        o.push(&alert(1), "FAKE", 1000);
+        let mut calls = 0;
+        (0..20).for_each(|_| o.send(1000, |_, _| { calls += 1; error(Reached::Unknown) }));
+        assert_eq!((calls, o.is_empty()), (Outbox::ATTEMPTS, true));
+
+        (0..60).for_each(|n| o.push(&alert(n), "FAKE", 1000));
+        assert_eq!((o.0.len(), o.0[0].status.index), (Outbox::MAX, 10), "the newest are kept");
     }
 
     #[test]
