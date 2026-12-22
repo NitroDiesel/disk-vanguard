@@ -79,6 +79,8 @@ No pass-through feature sends a Destructive command. The only raw writes are in 
 - **Repair stops on a dying disk:** once it fails at least `max_unrepairable` sectors and fails more than it fixes.
 - **Refresh** writes back verified reads and skips sectors that remain unreadable after media errors.
   **Overwrite** destroys everything in the selected range. Both modes read back writes for verification.
+  When a refresh write fails or reads back wrong, the engine still holds the data and writes it again, up to two more
+  times. If the run stops while writing, the message names the sectors that may not hold valid data.
 - **Cancelling** waits for in-flight work. Power loss, device removal and failed writes can still leave partial data.
 - **Drives without a serial number**, such as virtual disks and some USB sticks, confirm with `DRIVE<number>-<MiB>MB`. That names this drive number and size together.
 
