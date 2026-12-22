@@ -1503,7 +1503,7 @@ fn volume_page(app: &App, ui: &mut Ui, v: &dv_detect::Volume) {
         ("File system", if v.fs.is_empty() { "—".into() } else { v.fs.clone() }),
     ];
     if let Some(s) = v.serial {
-        rows.push(("Volume serial number", format!("{:04X}-{:04X}", s >> 16, s & 0xFFFF)));
+        rows.push(("Volume serial number", sn(&format!("{:04X}-{:04X}", s >> 16, s & 0xFFFF))));
     }
     rows.extend([("Total space", with_bytes(v.total)), ("Free space", with_bytes(v.free)), ("Used space", with_bytes(used))]);
     info_section(ui, "Volume", &rows);
