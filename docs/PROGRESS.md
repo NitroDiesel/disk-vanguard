@@ -59,16 +59,16 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | macOS and BSD (through smartmontools) | ◐ | Type-checks for x86_64-apple-darwin and x86_64-unknown-freebsd in CI; not run |
 | Explainable health, temperature limits | ✅ | |
 | Vendor attribute names and raw decoding | ✅ | 29 SSD families built in. The smartmontools drive database is read natively when installed: 792 entries parse, every pattern compiles, about 6 ms per lookup |
-| Surface scan, raw benchmark | ✅ | Windows and Linux VM. A drive that is unplugged during a scan is recognized: checked by detaching a VHDX on Windows, not yet on Linux |
+| Surface scan, raw benchmark | ✅ | Windows and Linux VM. A drive that is unplugged during a scan is recognized: checked by detaching a VHDX on Windows; on Linux only with mock readers |
 | Volume benchmark (presets, mix, best-of-N, network shares) | ✅ | True queue depth: an I/O completion port on Windows, native AIO on Linux. On Windows, within about 0–13 % of DiskSpd run with CrystalDiskMark's arguments. Linux engine run on kernel 6.18 in QEMU |
 | Self-tests (ATA, NVMe, SCSI) | ◐ | Encoders tested; started on real hardware only with consent |
-| Surface repair, refresh, overwrite | ◐ | Revised writer tested on VHDX and Linux virtio with injected EIO. Windows EFI, mounted Linux and shared NVMe checks passed. Refresh writes the data again when a write fails (simulated drives). Real-device hotplug remains open |
-| History, lifetime estimate, alerts, service | ◐ | Locking, disappearance alerts, credential and removal checks passed. Undelivered webhook alerts are sent again. Live install, reboot and upgrades still need validation |
+| Surface repair, refresh, overwrite | ◐ | Revised writer tested on VHDX and Linux virtio with injected EIO. Windows EFI, mounted Linux and shared NVMe checks passed. Refresh writes the data again when a write fails, and never gives up in the middle of a block (simulated drives). Real-device hotplug remains open |
+| History, lifetime estimate, alerts, service | ◐ | Locking, disappearance alerts, credential and removal checks passed. Undelivered webhook alerts are sent again. Sleeping hard disks are left asleep by default; that is not tried on a real hard disk yet. Reboot still needs validation |
 | Reports with redaction | ✅ | |
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
 | Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. The kernel and initramfs, and the ISO itself under BIOS and under UEFI, boot in QEMU and list the NVMe and SATA disks with their health. Not yet run on physical hardware |
-| Windows installer and Linux packages | ◐ | Built and tested by the release workflow. Upgrading while the monitor and tray run was checked on Windows with a stand-in program; not yet over a released version, and not on Linux |
+| Windows installer and Linux packages | ◐ | Built and tested by the release workflow, which upgrades from the released 0.5.0 while its monitor runs: installer on Windows, .deb on Ubuntu 22.04, .rpm on Fedora. Upgrading while the tray runs was checked on Windows with a stand-in program only |
 | Tray agent (`diskvanguard-tray`) | ◐ | Windows synthetic snapshots and earlier live icon check. Linux VM passed session D-Bus single-instance, sign-out and unprivileged snapshot checks. Graphical host pending |
 | E-mail alerts | ☐ | |
 
@@ -112,6 +112,21 @@ The Overview page:
 
 ## Log
 
+- **2026-12-22, sleeping disks, new pictures and an [independent review](REVIEW-2026-12-22.md#after-an-independent-review),
+  unreleased.** Merged #23 to #31.
+  - The monitor leaves sleeping hard disks asleep and shows them as asleep. This is on by default; the Alerts page and
+    `--sleeping-disks` change it (#23). Not tried on a real hard disk.
+  - The README pictures show the current app, with masked serial numbers (#24).
+  - Fixed what an independent review of #1 to #22 found (#25 to #30): refresh never gives up in the middle of a block,
+    webhook attempts that sent nothing do not count, a drive pulled on Linux is recognized, tests stay out of the real
+    data folder, the installer restarts the tray after going back, and the release workflow proves what it claims.
+  - The owner decided that the NAS section keeps the name `smartctl`.
+  - The release workflow was run on `main` by hand, which builds and tests without publishing. The
+    [first run](https://github.com/NitroDiesel/disk-vanguard/actions/runs/51008383218) failed on Windows because of a
+    test that assumed an ordinary user (#31). The [second run](https://github.com/NitroDiesel/disk-vanguard/actions/runs/51009459456)
+    passed on Windows and Linux, including upgrades from 0.5.0 with the monitor running.
+  - `bash ci/check.sh` passed with 359 tests and four hardware checks ignored. No writes to real drives, no release.
+
 - **2026-12-22, [review and improvements](REVIEW-2026-12-22.md), unreleased.** Reviewed 0.5.0 for reliability,
   security, performance and the desktop app, and merged 21 pull requests (#1 to #21), each linked in the review.
   - Repair works with a CD/DVD drive or mounted ISO present, and refresh retries failed writes. Undelivered webhook
@@ -124,7 +139,6 @@ The Overview page:
   - Captures: `--width W` sets the width, and `--redact` also hides volume serial numbers.
   - `bash ci/check.sh` passed with 337 tests and three hardware checks ignored. `ci/check-vhd.ps1` passed on
     disposable VHDX disks. No writes to real drives, no live service registration, no release.
-  - The pictures in `docs/images` still show the old tabs.
 
 - **2026-12-20, [version 0.5.0](releases/v0.5.0.md).** Includes the December review fixes and
   follow-up validation below. The release workflow checks Windows and Linux packages before publishing
