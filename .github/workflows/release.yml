@@ -48,8 +48,8 @@ jobs:
           $setup = "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe"
           $dir = Join-Path $env:RUNNER_TEMP "Disk Vanguard"
           $old = Join-Path $env:RUNNER_TEMP "previous.exe"
-          Invoke-WebRequest "https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.4.0/DiskVanguard-0.4.0-setup-x64.exe" -OutFile $old
-          if ((Get-FileHash $old).Hash -ne '5117c125e4fcf7f83bcae806764d2b27b4ccf687e242ebad8795038992a39faa') { throw "previous installer checksum mismatch" }
+          Invoke-WebRequest "https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.5.0/DiskVanguard-0.5.0-setup-x64.exe" -OutFile $old
+          if ((Get-FileHash $old).Hash -ne 'e4207653e816bd967165c39ec82858d75ec03bd4be811207cf6c23678a722c2e') { throw "previous installer checksum mismatch" }
           foreach ($installer in $old, $setup) {
             $process = Start-Process $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=addtopath", "/DIR=`"$dir`""
             if ($process.ExitCode -ne 0) { throw "installation failed ($($process.ExitCode))" }
@@ -79,9 +79,15 @@ jobs:
           $app = Start-Process (Join-Path $dir "diskvanguard.exe") -WindowStyle Hidden -PassThru -ArgumentList "--redact", "--screenshot", "`"$png`"", "--delay", "2"
           if (-not $app.WaitForExit(60000) -or $app.ExitCode -ne 0 -or (Get-Item $png).Length -lt 1024) { throw "desktop smoke test failed" }
           Remove-Item Env:DVG_DATA
+          $status = Join-Path $env:ProgramData "DiskVanguard\status.json"
+          # Earlier monitors have written this file too. Only one that the monitor started here writes counts.
+          Stop-ScheduledTask -TaskName 'Disk Vanguard Monitor'
+          for ($i = 0; $i -lt 30 -and (Get-Process dvg -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+          if (Get-Process dvg -ErrorAction SilentlyContinue) { throw "the monitor did not stop" }
+          Remove-Item $status -ErrorAction SilentlyContinue
+          if (Test-Path $status) { throw "old monitor snapshot left" }
           & (Join-Path $dir "dvg.exe") service install
           if ($LASTEXITCODE -ne 0) { throw "monitor install failed" }
-          $status = Join-Path $env:ProgramData "DiskVanguard\status.json"
           for ($i = 0; $i -lt 45 -and -not (Test-Path $status); $i++) { Start-Sleep 1 }
           if (-not (Test-Path $status)) { throw "no monitor snapshot" }
           Start-Process (Join-Path $dir "unins000.exe") -WindowStyle Hidden -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
@@ -135,15 +141,18 @@ jobs:
       # Install, check the files and the version, then remove and check everything is gone.
       - name: Test Debian upgrade, desktop startup, monitor and removal
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous.deb" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.4.0/DiskVanguard-0.4.0-amd64.deb
-          echo "7166b883a60727c084fd040cbf906786c366300a5d640ed906196f73c92ef75f  $RUNNER_TEMP/previous.deb" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous.deb" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.5.0/DiskVanguard-0.5.0-amd64.deb
+          echo "e97985fde7e80addab4fffb79f9bf42b5a9452e26a95fe411d1aaa5b5916d6d9  $RUNNER_TEMP/previous.deb" | sha256sum -c -
           sudo apt-get install -y -q "$RUNNER_TEMP/previous.deb"
           # A monitor set up by the old version must run the new program after the upgrade.
           sudo /usr/bin/dvg service install
           systemctl is-active disk-vanguard.service
-          sudo apt-get install -y -q "./target/installer/DiskVanguard-$VERSION-amd64.deb"
+          old=$(systemctl show --property MainPID --value disk-vanguard.service)
+          # dpkg, because apt skips a package with the version that is installed: between releases both are the same.
+          sudo dpkg -i "target/installer/DiskVanguard-$VERSION-amd64.deb"
           systemctl is-active disk-vanguard.service
           pid=$(systemctl show --property MainPID --value disk-vanguard.service)
+          test "$pid" != "$old"
           test "$(sudo readlink "/proc/$pid/exe")" = /usr/bin/dvg
           for f in /usr/bin/diskvanguard /usr/bin/dvg /usr/bin/diskvanguard-tray /usr/share/applications/diskvanguard.desktop \
                    /usr/share/icons/hicolor/256x256/apps/diskvanguard.png /usr/share/doc/diskvanguard/LICENSE; do
@@ -153,6 +162,9 @@ jobs:
           diskvanguard-tray --version | grep -F "$VERSION"
           timeout 60 xvfb-run -a diskvanguard --redact --screenshot "$RUNNER_TEMP/desktop.png" --delay 2
           test -s "$RUNNER_TEMP/desktop.png"
+          # Earlier monitors have written this file too. Only one that the monitor started here writes counts.
+          sudo systemctl stop disk-vanguard.service
+          sudo rm -f /var/lib/disk-vanguard/status.json
           sudo /usr/bin/dvg service install
           for i in {1..45}; do test ! -s /var/lib/disk-vanguard/status.json || break; sleep 1; done
           test -s /var/lib/disk-vanguard/status.json
@@ -182,6 +194,47 @@ jobs:
             test ! -e /usr/bin/dvg
             test ! -e /usr/bin/diskvanguard-tray
             echo 'rpm install and removal OK'"
+
+      # A real upgrade needs systemd to run the monitor, so Fedora boots in its container.
+      - name: Test the .rpm upgrade with a running monitor (Fedora)
+        run: |
+          mkdir "$RUNNER_TEMP/previous"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous/previous.rpm" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.5.0/DiskVanguard-0.5.0-x86_64.rpm
+          echo "3be45656a3d29f6bc26ef67d7de0aebbef60ae76f27c4236f322483770c04604  $RUNNER_TEMP/previous/previous.rpm" | sha256sum -c -
+          docker run -d --name fedora --privileged --tmpfs /run -v "$PWD/target/installer:/pkg:ro" -v "$RUNNER_TEMP/previous:/previous:ro" \
+            fedora:latest sh -c 'dnf install -y -q systemd && exec /usr/lib/systemd/systemd'
+          for i in {1..180}; do ! docker exec fedora systemctl -q is-active multi-user.target 2>/dev/null || break; sleep 1; done
+          docker exec fedora systemctl is-active multi-user.target || { docker logs fedora; exit 1; }
+          cat > "$RUNNER_TEMP/previous/test.sh" <<'TEST'
+          dnf install -y -q /previous/previous.rpm
+          dvg service install
+          systemctl is-active disk-vanguard.service
+          old=$(systemctl show --property MainPID --value disk-vanguard.service)
+          # rpm, because dnf skips a package with the version that is installed: between releases both are the same. The
+          # packages are not signed.
+          rpm -U --nosignature --replacepkgs --replacefiles "/pkg/DiskVanguard-$VERSION-x86_64.rpm"
+          systemctl is-active disk-vanguard.service
+          pid=$(systemctl show --property MainPID --value disk-vanguard.service)
+          test "$pid" != "$old"
+          test "$(readlink "/proc/$pid/exe")" = /usr/bin/dvg
+          cmp /usr/bin/dvg "/proc/$pid/exe"
+          rpm -V diskvanguard
+          dvg --version | grep -F "$VERSION"
+          test -f /usr/share/applications/diskvanguard.desktop
+          test -x /usr/bin/diskvanguard-tray
+          systemctl stop disk-vanguard.service
+          rm -f /var/lib/disk-vanguard/status.json
+          dvg service install
+          i=0; while [ ! -s /var/lib/disk-vanguard/status.json ] && [ $i -lt 45 ]; do sleep 1; i=$((i + 1)); done
+          test -s /var/lib/disk-vanguard/status.json
+          dnf remove -y -q diskvanguard
+          test ! -e /etc/systemd/system/disk-vanguard.service
+          test ! -e /usr/bin/dvg
+          test "$(systemctl is-active disk-vanguard.service || true)" != active
+          TEST
+          docker exec -e VERSION="$VERSION" fedora sh -eux /previous/test.sh
+          docker rm -f fedora
+          echo "rpm upgrade OK"
 
       - name: Test the .tar.gz
         run: |
