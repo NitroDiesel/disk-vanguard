@@ -118,18 +118,21 @@ end;
 
 { An upgrade over a running monitor or tray would fail on the locked program files, or go on running the old version.
   Neither has a window Windows could ask to close. Stop them here and start them again afterwards; the scheduled task
-  itself, with the interval and options the user chose, is not changed. }
+  itself, with the interval and options the user chose, is not changed. This runs again when the user goes back and
+  presses Install once more. Nothing is left to stop then, so the flags are only ever set here. }
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 begin
   Result := '';
   if RunHidden('schtasks.exe', '/Query /TN "{#MonitorTask}"') = 0 then begin
-    MonitorStopped := RunHidden('schtasks.exe', '/End /TN "{#MonitorTask}"') = 0;
+    if RunHidden('schtasks.exe', '/End /TN "{#MonitorTask}"') = 0 then
+      MonitorStopped := True;
     WaitUntilUnused(ExpandConstant('{app}\dvg.exe'));
   end;
   { taskkill returns 0 only when it ended a running tray. }
-  TrayStopped := RunHidden('taskkill.exe', '/F /IM diskvanguard-tray.exe') = 0;
-  if TrayStopped then
+  if RunHidden('taskkill.exe', '/F /IM diskvanguard-tray.exe') = 0 then begin
+    TrayStopped := True;
     WaitUntilUnused(ExpandConstant('{app}\diskvanguard-tray.exe'));
+  end;
 end;
 
 procedure StartAgain;
