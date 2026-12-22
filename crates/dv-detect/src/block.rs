@@ -66,6 +66,9 @@ mod imp {
         fn read(&mut self, offset: u64, len: usize) -> io::Result<usize> {
             self.raw.read_at(offset, &mut self.buf, len.min(MAX_IO))
         }
+        fn present(&self) -> bool {
+            self.raw.present()
+        }
     }
 }
 

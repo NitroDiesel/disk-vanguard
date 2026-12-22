@@ -2,9 +2,10 @@
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 /// 4096-byte aligned buffer for O_DIRECT.
 pub struct AlignedBuf {
@@ -69,5 +70,35 @@ impl RawReader {
     pub fn read_at(&self, offset: u64, buf: &mut AlignedBuf, len: usize) -> io::Result<usize> {
         let len = len.min(buf.len());
         self.file.read_at(&mut buf.as_mut_slice()[..len], offset)
+    }
+    /// Whether the drive is still there. The kernel sets the size of a removed drive to 0, but a read can fail a moment
+    /// before that.
+    pub fn present(&self) -> bool {
+        let has_size = || (&self.file).seek(SeekFrom::End(0)).is_ok_and(|size| size > 0);
+        has_size() && {
+            std::thread::sleep(Duration::from_millis(200));
+            has_size()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that shrinks to nothing looks like a removed drive.
+    #[test]
+    fn a_drive_without_a_size_is_gone() {
+        let path = std::env::temp_dir().join(format!("dvg-raw-{}", std::process::id()));
+        std::fs::write(&path, [1u8; 4096]).unwrap();
+        // Not RawReader::open: tmpfs may refuse O_DIRECT.
+        let reader = RawReader { file: File::open(&path).unwrap(), size: 4096 };
+        let mut buf = AlignedBuf::new(4096).unwrap();
+        assert!(reader.present());
+        assert_eq!(reader.read_at(0, &mut buf, 4096).unwrap(), 4096);
+        std::fs::write(&path, []).unwrap();
+        assert!(!reader.present());
+        assert_eq!(reader.read_at(0, &mut buf, 4096).unwrap(), 0);
+        std::fs::remove_file(&path).unwrap();
     }
 }

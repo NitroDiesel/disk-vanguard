@@ -21,6 +21,10 @@ pub trait BlockRead {
     fn size_bytes(&self) -> u64;
     /// Reads `len` bytes at `offset`. The final block can be shorter, aligned to the logical sector size.
     fn read(&mut self, offset: u64, len: usize) -> io::Result<usize>;
+    /// Whether the drive is still there. Asked after a failed read, for systems whose error does not tell.
+    fn present(&self) -> bool {
+        true
+    }
 }
 
 /// Latency classes of a surface map (upper bounds, inclusive).
@@ -121,10 +125,14 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
         let request = (size - off).min(bs as u64) as usize;
         let res = r.read(off, request);
         let dt = t0.elapsed();
-        if let Err(e) = &res
-            && device_gone(e)
-        {
-            rep.lost = Some(e.to_string());
+        // Inside the known size, only a drive that is gone returns nothing: Linux sets the size of a removed drive to 0.
+        let lost = match &res {
+            Ok(0) => Some("the drive returns no data any more".to_string()),
+            Err(e) if device_gone(e) || !r.present() => Some(e.to_string()),
+            _ => None,
+        };
+        if lost.is_some() {
+            rep.lost = lost;
             rep.stopped_early = true;
             break;
         }
@@ -314,6 +322,28 @@ mod tests {
             assert!(r.lost.is_some() && r.stopped_early && r.bad_offsets.is_empty(), "{r:?}");
             assert_eq!((r.blocks_read, r.buckets[5]), (10, 0));
         }
+        // Linux: the size drops to 0, so reads return nothing, or an I/O error when the read was already under way.
+        struct Removed(fn() -> io::Result<usize>, bool);
+        impl BlockRead for Removed {
+            fn size_bytes(&self) -> u64 {
+                100 << 20
+            }
+            fn read(&mut self, offset: u64, len: usize) -> io::Result<usize> {
+                if offset < 10 << 20 { Ok(len) } else { (self.0)() }
+            }
+            fn present(&self) -> bool {
+                self.1
+            }
+        }
+        let io_error = || Err(io::Error::from_raw_os_error(5));
+        for mut disk in [Removed(|| Ok(0), true), Removed(io_error, false)] {
+            let r = surface_scan(&mut disk, ScanOptions::default(), |_| true);
+            assert!(r.lost.is_some() && r.stopped_early && r.bad_offsets.is_empty(), "{r:?}");
+            assert_eq!((r.blocks_read, r.buckets[5]), (10, 0));
+        }
+        // The same error from a drive that is still there.
+        let r = surface_scan(&mut Removed(io_error, true), ScanOptions::default(), |_| true);
+        assert!(r.lost.is_none() && r.bad_offsets.len() == 64, "{r:?}");
         // Data errors, and errors that can mean many things, are still unreadable blocks.
         for code in [5, 23, 31, 61, 121, 1117] {
             assert!(!device_gone(&io::Error::from_raw_os_error(code)));
