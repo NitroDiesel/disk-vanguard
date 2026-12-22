@@ -109,6 +109,11 @@ processes:
 - No shell is involved, and every helper runs under a timeout.
 - Webhook URLs must be `http(s)://` and contain no whitespace. Curl receives the URL and payload through stdin
   with its default configuration and globbing disabled. See [alert privacy](CLI.md#alerts) for remaining exposure.
+- The background monitor runs as SYSTEM or root, from wherever `dvg` was when `dvg service install` ran. Before it
+  registers the service, `dvg` checks who can change the program, its folder and the folders above. If users who are
+  not administrators can, it prints a warning that names those paths, and then installs the service anyway. Anyone
+  who can replace the program can take over the computer, so install from Program Files or a package, not from a
+  portable copy in a user folder. Monitors that are already installed are not checked.
 - A user-specified alert command runs with the caller's privileges. The desktop app requires permission each session.
 
 ## 6. Memory safety

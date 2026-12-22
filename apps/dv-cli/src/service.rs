@@ -6,6 +6,8 @@ pub const UNIT_PATH: &str = "/etc/systemd/system/disk-vanguard.service";
 #[cfg(not(windows))]
 pub const WEBHOOK_PATH: &str = "/etc/disk-vanguard-webhook";
 
+use std::path::{Path, PathBuf};
+
 pub fn stdin_webhook(input: impl std::io::Read) -> Result<String, &'static str> {
     use std::io::BufRead;
     let mut value = String::new();
@@ -81,6 +83,57 @@ pub fn watch_args(interval: u64, has_webhook: bool) -> Vec<String> {
     args
 }
 
+/// The parts of `exe`'s path that a user without administrator rights could change.
+#[cfg(windows)]
+fn changeable_by_users(exe: &Path) -> std::io::Result<Vec<PathBuf>> {
+    dv_win::trust::changeable_by_users(exe)
+}
+
+/// The parts of `exe`'s path that a user other than root could change. The running program's path has no links left.
+#[cfg(unix)]
+fn changeable_by_users(exe: &Path) -> std::io::Result<Vec<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    for path in exe.ancestors() {
+        let m = std::fs::metadata(path)?;
+        if unix_changeable(m.uid(), m.gid(), m.mode(), m.is_dir()) {
+            out.push(path.to_path_buf());
+        }
+    }
+    Ok(out)
+}
+
+/// Owned by another user, or writable by a group or everyone. In a folder with the sticky bit, such as `/tmp`, others
+/// can add files but not replace existing ones.
+#[cfg(any(unix, test))]
+fn unix_changeable(uid: u32, gid: u32, mode: u32, folder: bool) -> bool {
+    let writable = mode & 0o002 != 0 || (mode & 0o020 != 0 && gid != 0);
+    uid != 0 || (writable && !(folder && mode & 0o1000 != 0))
+}
+
+/// A warning to show before `exe` becomes a service, when users could swap it for a program of their own.
+pub fn path_warning(exe: &Path) -> Option<String> {
+    match changeable_by_users(exe) {
+        Ok(paths) => warning_text(&paths),
+        Err(e) => Some(format!("Warning: cannot check who may change {}: {e}", exe.display())),
+    }
+}
+
+fn warning_text(paths: &[PathBuf]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let (account, admin, fix) = if cfg!(windows) {
+        ("SYSTEM", "an administrator", "use the Disk Vanguard installer, or move the folder to Program Files")
+    } else {
+        ("root", "root", "use the Disk Vanguard package, or move the folder to /opt, owned by root and writable only by root")
+    };
+    let list: String = paths.iter().map(|p| format!("  {}\n", p.display())).collect();
+    Some(format!(
+        "Warning: users who are not {admin} can change:\n{list}The monitor starts from there as {account} at every boot. Anyone who can change it could replace dvg with a\nprogram of their own and take over this computer. To fix this, {fix}.\nThen run \"dvg service install\" again from the new place."
+    ))
+}
+
 #[cfg(windows)]
 pub fn windows(operation: &str, exe: &str, args: &[String], hook: &Webhook) -> std::io::Result<Vec<u8>> {
     use std::io::{self, Write};
@@ -148,6 +201,30 @@ mod tests {
         }
         assert!(stdin_webhook(format!("https://example.invalid/{}", "x".repeat(8192)).as_bytes()).is_err());
         assert!(stdin_webhook(&b"\n"[..]).is_err());
+    }
+
+    #[test]
+    fn unix_paths_only_root_can_change() {
+        for (uid, gid, mode, folder, expected) in [
+            (0, 0, 0o755, false, false),
+            (0, 0, 0o775, true, false),
+            (0, 20, 0o755, true, false),
+            (0, 20, 0o775, true, true),
+            (0, 0, 0o777, false, true),
+            (0, 0, 0o1777, true, false),
+            (0, 0, 0o1777, false, true),
+            (1000, 1000, 0o700, true, true),
+        ] {
+            assert_eq!(unix_changeable(uid, gid, mode, folder), expected, "{uid}:{gid} {mode:o}");
+        }
+    }
+
+    #[test]
+    fn the_warning_names_the_path_the_risk_and_the_fix() {
+        assert_eq!(warning_text(&[]), None);
+        let t = warning_text(&["portable/dvg".into(), "portable".into()]).unwrap();
+        assert!(t.contains("  portable/dvg\n  portable\n") && t.contains("at every boot") && t.contains("To fix this"), "{t}");
+        assert!(path_warning(Path::new("no-such-folder/dvg")).unwrap().contains("cannot check"));
     }
 
     #[test]
