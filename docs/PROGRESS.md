@@ -68,7 +68,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
 | Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. The kernel and initramfs, and the ISO itself under BIOS and under UEFI, boot in QEMU and list the NVMe and SATA disks with their health. Not yet run on physical hardware |
-| Windows installer and Linux packages | ◐ | Built and tested by the release workflow, which upgrades from the released 0.5.0 while its monitor runs: installer on Windows, .deb on Ubuntu 22.04, .rpm on Fedora. Upgrading while the tray runs was checked on Windows with a stand-in program only |
+| Windows installer and Linux packages | ◐ | Built and tested by the release workflow, which upgrades from the latest release (0.6.0) while its monitor runs: installer on Windows, .deb on Ubuntu 22.04, .rpm on Fedora. Upgrading while the tray runs was checked on Windows with a stand-in program only |
 | Tray agent (`diskvanguard-tray`) | ◐ | Windows synthetic snapshots and earlier live icon check. Linux VM passed session D-Bus single-instance, sign-out and unprivileged snapshot checks. Graphical host pending |
 | E-mail alerts | ☐ | |
 
