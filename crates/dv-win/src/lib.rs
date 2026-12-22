@@ -42,6 +42,7 @@ pub mod scsi;
 pub mod smart;
 pub mod snapshot;
 pub mod tray;
+pub mod trust;
 
 pub use ata::AtaPassThrough;
 pub use enumerate::{

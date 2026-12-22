@@ -677,6 +677,11 @@ fn service_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if action == "install"
+        && let Some(warning) = service::path_warning(std::path::Path::new(&exe))
+    {
+        eprintln!("{warning}\n");
+    }
     #[cfg(windows)]
     match service::windows(action, &exe, &service::watch_args(interval, matches!(secret, service::Webhook::Replace(_))), &secret) {
         Ok(_) => ExitCode::SUCCESS,

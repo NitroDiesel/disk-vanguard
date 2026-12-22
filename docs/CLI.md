@@ -55,6 +55,8 @@ RAID members start at 1000, and remote (SSH) disks at 2000.
   only a flag. The Linux service reads `/etc/disk-vanguard-webhook` (root, mode `0600`). The Windows task reads
   an encrypted value under `HKLM\SOFTWARE\DiskVanguard\Monitor` restricted to SYSTEM and Administrators.
   Windows service setup uses the built-in Windows PowerShell and Task Scheduler.
+- Install the service from a folder only administrators can change. `dvg service install` warns when users could
+  replace the program it is about to run as SYSTEM or root ([why](SAFETY.md#5-external-programs)).
 - Reinstalling keeps the protected URL. Use `dvg service install --no-webhook` to disable it. If a legacy task
   or unit contains the URL itself, replace it explicitly or disable it before reinstalling. Rotate exposed URLs.
 - GUI webhooks are separate. Enter the URL and click **Activate webhook** each session. Editing the URL
