@@ -76,6 +76,10 @@ pub fn enumerate_in(sysfs_block: &Path, dev: &Path) -> io::Result<Vec<BlockDevic
             continue;
         };
         let base = e.path();
+        // A path of a multipath NVMe drive (nvme0c0n1) has no node in /dev; the drive itself is listed as nvme0n1.
+        if read_trim(&base.join("hidden")).as_deref() == Some("1") {
+            continue;
+        }
         let sectors: u64 = read_trim(&base.join("size")).and_then(|s| s.parse().ok()).unwrap_or(0);
         let command_node = match kind {
             // nvme0n1 -> /dev/nvme0
@@ -393,6 +397,10 @@ mod tests {
         mk("xvdb", "4194304
 ", "1
 ", "");
+        // A multipath path device is hidden; ordinary disks carry the same attribute with 0.
+        mk("nvme0c0n1", "1000215216\n", "0\n", "Samsung SSD 970 EVO Plus 500GB\n");
+        fs::write(blk.join("nvme0c0n1/hidden"), "1\n").unwrap();
+        fs::write(blk.join("nvme0n1/hidden"), "0\n").unwrap();
         let devs = enumerate_in(&blk, Path::new("/dev")).unwrap();
         assert_eq!(devs.len(), 4);
         let vda = devs.iter().find(|d| d.name == "vda").unwrap();
