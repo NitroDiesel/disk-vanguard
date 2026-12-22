@@ -8,7 +8,7 @@
 //! Layouts follow the CSMI specification as used by CrystalDiskInfo (`AtaSmart.h`, MIT, © hiyohiyo). All fields
 //! are 1-, 4- or 8-byte aligned, so the byte offsets below are exact.
 
-use crate::ata::{AtaCommand, Protocol};
+use crate::ata::{AtaCommand, AtaStatus, Protocol};
 use crate::DataDir;
 
 pub const IOCTL_SCSI_MINIPORT: u32 = 0x0004_D008;
@@ -152,6 +152,15 @@ pub fn stp_status(buf: &[u8]) -> Option<(u8, u8)> {
     buf.get(s..s + 4).map(|f| (f[2], f[3]))
 }
 
+/// All registers of the status FIS. `None` when the driver did not store a device-to-host register FIS there, so that
+/// zeros are not mistaken for an answer (CHECK POWER MODE answers 0 for "standby").
+pub fn stp_registers(buf: &[u8]) -> Option<AtaStatus> {
+    let s = STATUS_OFF + 4;
+    let f = buf.get(s..s + 14).filter(|f| f[0] == 0x34)?;
+    let lba = [f[4], f[5], f[6], f[8], f[9], f[10], 0, 0];
+    Some(AtaStatus { status: f[2], error: f[3], count: u16::from_le_bytes([f[12], f[13]]), lba: u64::from_le_bytes(lba), device: f[7] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +214,21 @@ mod tests {
         let mut s = [0u8; 164 + 512];
         stp_request(&mut s, &phy, &AtaCommand::smart_read_data()).unwrap();
         assert_eq!(&s[p + 16..p + 24], &[0x27, 0x80, 0xB0, 0xD0, 0x00, 0x4F, 0xC2, 0xA0]);
+    }
+
+    #[test]
+    fn registers_come_only_from_a_register_fis() {
+        let phy = Phy { port_id: 0, attached_phy_id: 0, attached_sas_address: [0; 8] };
+        let mut b = [0u8; STP_DATA_OFF + 4];
+        assert_eq!(stp_request(&mut b, &phy, &AtaCommand::check_power_mode()), Some(0));
+        assert_eq!(b[PARAMS_OFF + 16 + 2], 0xE5);
+        assert_eq!(stp_registers(&b), None, "a driver that stores no status FIS");
+        let s = STATUS_OFF + 4;
+        b[s..s + 14].copy_from_slice(&[0x34, 0x40, 0x50, 0, 1, 2, 3, 0xA0, 4, 5, 6, 0, 0xFF, 0]);
+        let r = stp_registers(&b).unwrap();
+        assert_eq!((r.status, r.error, r.count, r.lba, r.device), (0x50, 0, 0xFF, 0x0605_0403_0201, 0xA0));
+        assert_eq!(r.power_mode(), Some(crate::ata::PowerMode::Active));
+        assert_eq!(stp_registers(&b[..s + 10]), None);
     }
 
     #[test]

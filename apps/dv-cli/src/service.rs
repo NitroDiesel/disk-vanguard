@@ -8,6 +8,8 @@ pub const WEBHOOK_PATH: &str = "/etc/disk-vanguard-webhook";
 
 use std::path::{Path, PathBuf};
 
+use dv_report::monitor::SleepingDisks;
+
 pub fn stdin_webhook(input: impl std::io::Read) -> Result<String, &'static str> {
     use std::io::BufRead;
     let mut value = String::new();
@@ -26,17 +28,30 @@ pub enum Webhook {
     Clear,
 }
 
+pub const SLEEPING_DISKS_VALUES: &str = "--sleeping-disks takes \"leave\" (do not wake them) or \"read\"";
+
+pub struct Options {
+    pub interval: u64,
+    pub webhook: Webhook,
+    /// `None` keeps the current setting.
+    pub sleeping_disks: Option<SleepingDisks>,
+}
+
 /// Validate every option before replacing an existing service or its credentials.
-pub fn options(args: &[String], input: impl std::io::Read) -> Result<(u64, Webhook), &'static str> {
+pub fn options(args: &[String], input: impl std::io::Read) -> Result<Options, &'static str> {
     let mut interval = None;
     let mut hook = Webhook::Keep;
     let mut stdin = false;
+    let mut sleeping_disks = None;
     let mut options = args.iter().map(String::as_str);
     while let Some(arg) = options.next() {
         match arg {
             "--interval" if interval.is_none() => {
                 let s = options.next().ok_or("missing interval")?;
                 interval = Some(s.parse::<u64>().ok().filter(|v| *v >= 10).ok_or("interval must be at least 10 seconds")?);
+            }
+            "--sleeping-disks" if sleeping_disks.is_none() => {
+                sleeping_disks = Some(options.next().and_then(SleepingDisks::parse).ok_or(SLEEPING_DISKS_VALUES)?);
             }
             "--webhook" if hook == Webhook::Keep && !stdin => {
                 let s = options.next().filter(|s| s.len() <= 8192 && dv_report::notify::valid_webhook(s))
@@ -51,7 +66,7 @@ pub fn options(args: &[String], input: impl std::io::Read) -> Result<(u64, Webho
     if stdin {
         hook = Webhook::Replace(stdin_webhook(input)?);
     }
-    Ok((interval.unwrap_or(600), hook))
+    Ok(Options { interval: interval.unwrap_or(600), webhook: hook, sleeping_disks })
 }
 
 /// The systemd unit is public. Keep the optional credential in a separate root-only file.
@@ -193,10 +208,13 @@ mod tests {
     #[test]
     fn private_input_is_bounded_and_never_becomes_a_service_argument() {
         let parse = |s: &str| options(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>(), &b"https://example.invalid/test\r\n"[..]);
-        assert!(parse("--webhook-stdin --interval 10").unwrap() == (10, Webhook::Replace("https://example.invalid/test".to_owned())));
-        assert!(parse("").unwrap().1 == Webhook::Keep);
-        assert!(parse("--no-webhook").unwrap().1 == Webhook::Clear);
-        for bad in ["--webhook", "--webhook-stdin --webhook https://example.invalid", "--interval wrong", "--interval 9", "--webhok", "--no-webhook --webhook-stdin"] {
+        let o = parse("--webhook-stdin --interval 10").unwrap();
+        assert!(o.interval == 10 && o.webhook == Webhook::Replace("https://example.invalid/test".to_owned()) && o.sleeping_disks.is_none());
+        assert_eq!(parse("--sleeping-disks read").unwrap().sleeping_disks, Some(SleepingDisks::Read));
+        assert_eq!(parse("--sleeping-disks leave --interval 60").unwrap().sleeping_disks, Some(SleepingDisks::Leave));
+        assert!(parse("").unwrap().webhook == Webhook::Keep);
+        assert!(parse("--no-webhook").unwrap().webhook == Webhook::Clear);
+        for bad in ["--webhook", "--webhook-stdin --webhook https://example.invalid", "--interval wrong", "--interval 9", "--webhok", "--no-webhook --webhook-stdin", "--sleeping-disks", "--sleeping-disks wake", "--sleeping-disks read --sleeping-disks read"] {
             assert!(parse(bad).is_err());
         }
         assert!(stdin_webhook(format!("https://example.invalid/{}", "x".repeat(8192)).as_bytes()).is_err());

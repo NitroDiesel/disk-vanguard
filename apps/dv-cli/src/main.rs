@@ -17,6 +17,7 @@ use std::process::ExitCode;
 
 use dv_core::{generic_name, HealthReport, Indicator, SmartSource, Status, TempState};
 use dv_detect::{detect_all, BlockRead, Detected};
+use dv_report::monitor::SleepingDisks;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,11 +53,11 @@ fn main() -> ExitCode {
 
 fn usage() -> String {
     format!(
-        "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | benchfs DIR [--preset P] [--profile LIST] [--mix PCT] [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]\n             | remote [USER@]HOST[:PORT] [--sudo] [--json]\n             | watch [--interval SECONDS] [--once] [--exec COMMAND] [--remote HOST]... [--sudo] | history N
+        "usage: dvg [list | info [N] | smart [N] | json | surface N [--quick] | bench N\n             | benchfs DIR [--preset P] [--profile LIST] [--mix PCT] [--runs N] [--size MIB] [--seconds S] [--read-only] [--json]\n             | remote [USER@]HOST[:PORT] [--sudo] [--json]\n             | watch [--interval SECONDS] [--once] [--sleeping-disks leave|read] [--exec COMMAND] [--remote HOST]... [--sudo] | history N
              | report [--format html|json|md] [--out FILE] [--redact]
              | selftest N status|short|extended|abort [--confirm SERIAL]
              | repair N repair|refresh|overwrite [--pattern P --erase] [--range START_MIB:END_MIB] [--confirm SERIAL]
-             | watch ... [--webhook URL] | service install [--interval S] [--webhook-stdin | --webhook URL | --no-webhook] | service uninstall | --version]\n\
+             | watch ... [--webhook URL] | service install [--interval S] [--sleeping-disks leave|read] [--webhook-stdin | --webhook URL | --no-webhook] | service uninstall | --version]\n\
                  history is kept in $DVG_DATA (default: {})\n",
         dv_report::data_dir().display()
     )
@@ -475,6 +476,14 @@ fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
+/// What `--sleeping-disks` asks for, `None` when the option is absent.
+fn sleeping_disks(args: &[String]) -> Result<Option<SleepingDisks>, &'static str> {
+    if !args.iter().any(|a| a == "--sleeping-disks") {
+        return Ok(None);
+    }
+    arg_value(args, "--sleeping-disks").and_then(SleepingDisks::parse).map(Some).ok_or(service::SLEEPING_DISKS_VALUES)
+}
+
 /// The number after `name`, `None` when the option is absent. A missing or malformed value is an error: falling back to
 /// the default would run something other than what was asked for.
 fn number<T: std::str::FromStr>(args: &[String], name: &str) -> Result<Option<T>, String> {
@@ -494,6 +503,14 @@ fn now_s() -> u64 {
 fn watch(args: &[String]) -> ExitCode {
     let interval = match number::<u64>(args, "--interval") {
         Ok(n) => n.unwrap_or(600).max(10),
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    // Given here, it applies to this run. Otherwise the saved setting does, and is read again before every check.
+    let sleeping = match sleeping_disks(args) {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);
@@ -531,62 +548,22 @@ fn watch(args: &[String]) -> ExitCode {
     if !cfg!(windows) && dv_detect::elevated() && std::env::var_os("DVG_DATA").is_none() {
         dv_report::share_readable(&dir);
     }
+    // Last-known values for disks that are asleep when this run starts.
+    let saved = dv_report::status::read_status(&dir.join(dv_report::status::FILE)).map(|s| s.drives).unwrap_or_default();
     let mut baseline = monitor::Baseline::default();
     let mut outbox = hook.map(|_| monitor::Outbox::default());
     loop {
         dv_report::reload_adjustments();
-        let mut failed = false;
         let started = now_s();
-        let mut drives = Vec::new();
-        let mut all = detect_all();
+        let leave = sleeping.unwrap_or_else(SleepingDisks::load) == SleepingDisks::Leave;
+        let mut all = dv_detect::detect(&|slot| leave && !baseline.is_ssd(slot));
         for (i, h) in hosts.iter().enumerate() {
             match remote_drives(h, sudo, i as u32) {
                 Ok(v) => all.extend(v),
                 Err(e) => eprintln!("remote {h}: {e}"),
             }
         }
-        for d in all {
-            if d.via == "ssh" && !d.notes.is_empty() {
-                // An unreadable remote disk has no serial; recording it would create a bogus history file.
-                eprintln!("{}: {}", d.path, d.notes.join("; "));
-                continue;
-            }
-            let r = health_of(&d);
-            let t = dv_report::evaluate_temp(&d);
-            let cur = dv_report::history_record(&d, &r, now_s());
-            let path = dv_report::history_path(&d);
-            let mut status = dv_report::drive_status(&d, &r, &t, Vec::new());
-            let mut prev = baseline.observe(&status, &d.drive.identity.serial, if d.via == "ssh" { &d.path } else { "" }, cur);
-            let history = (|| -> std::io::Result<()> {
-                let mut ring = dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY)?;
-                if prev.is_none() && !d.drive.identity.serial.trim().is_empty() {
-                    prev = ring.last()?;
-                }
-                ring.append(cur)?;
-                ring.sync()
-            })();
-            if let Err(e) = history {
-                eprintln!("history {}: {e}", path.display());
-                failed = true;
-            }
-            if let Err(e) = dv_report::record_attributes(&d, cur.time_s) {
-                eprintln!("attribute history: {e}");
-                failed = true;
-            }
-            let events = dv_report::notify::monitor_changes(prev.as_ref(), &cur, &t);
-            status.events.clone_from(&events);
-            monitor::deliver(exec, outbox.as_mut(), &status, &d.drive.identity.serial, cur.time_s);
-            drives.push(status);
-            let when = now_s();
-            println!(
-                "[{when}] drive {} {}: health {} temp {} {}",
-                d.index,
-                d.drive.identity.model,
-                r.health.map(|h| format!("{h}%")).unwrap_or_else(|| "-".into()),
-                d.drive.temperature_c.map(|c| format!("{c}°C")).unwrap_or_else(|| "-".into()),
-                if events.is_empty() { "ok".to_string() } else { format!("ALERT: {}", events.join("; ")) }
-            );
-        }
+        let (mut drives, mut failed) = check_drives(all, &mut baseline, &saved, &mut |status, serial, time_s| monitor::deliver(exec, outbox.as_mut(), status, serial, time_s));
         for (status, serial) in baseline.finish_poll() {
             eprintln!("ALERT: last seen as drive {} {}: {}", status.index, status.model, status.events.join("; "));
             monitor::deliver(exec, outbox.as_mut(), &status, &serial, now_s());
@@ -608,6 +585,69 @@ fn watch(args: &[String]) -> ExitCode {
         }
         std::thread::sleep(std::time::Duration::from_secs(interval));
     }
+}
+
+/// One check: a history sample, the changes since the last one and a line of output for every drive that was read. A disk
+/// that is asleep gets none of these and keeps its last-known values. Returns the status of every drive and whether
+/// something could not be saved.
+fn check_drives(
+    all: Vec<Detected>,
+    baseline: &mut monitor::Baseline,
+    saved: &[dv_report::status::DriveStatus],
+    deliver: &mut dyn FnMut(&dv_report::status::DriveStatus, &str, u64),
+) -> (Vec<dv_report::status::DriveStatus>, bool) {
+    let mut drives = Vec::new();
+    let mut failed = false;
+    for d in all {
+        if d.asleep() {
+            if let Some(status) = baseline.asleep(&d, saved) {
+                println!("[{}] drive {} {}: asleep, not read", now_s(), status.index, status.model);
+                drives.push(status);
+            }
+            continue;
+        }
+        if d.via == "ssh" && !d.notes.is_empty() {
+            // An unreadable remote disk has no serial; recording it would create a bogus history file.
+            eprintln!("{}: {}", d.path, d.notes.join("; "));
+            continue;
+        }
+        let r = health_of(&d);
+        let t = dv_report::evaluate_temp(&d);
+        let cur = dv_report::history_record(&d, &r, now_s());
+        let path = dv_report::history_path(&d);
+        let mut status = dv_report::drive_status(&d, &r, &t, Vec::new());
+        let mut prev = baseline.observe(&status, &d.drive.identity.serial, if d.via == "ssh" { &d.path } else { "" }, d.drive.is_ssd(), cur);
+        let history = (|| -> std::io::Result<()> {
+            let mut ring = dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY)?;
+            if prev.is_none() && !d.drive.identity.serial.trim().is_empty() {
+                prev = ring.last()?;
+            }
+            ring.append(cur)?;
+            ring.sync()
+        })();
+        if let Err(e) = history {
+            eprintln!("history {}: {e}", path.display());
+            failed = true;
+        }
+        if let Err(e) = dv_report::record_attributes(&d, cur.time_s) {
+            eprintln!("attribute history: {e}");
+            failed = true;
+        }
+        let events = dv_report::notify::monitor_changes(prev.as_ref(), &cur, &t);
+        status.events.clone_from(&events);
+        deliver(&status, &d.drive.identity.serial, cur.time_s);
+        drives.push(status);
+        let when = now_s();
+        println!(
+            "[{when}] drive {} {}: health {} temp {} {}",
+            d.index,
+            d.drive.identity.model,
+            r.health.map(|h| format!("{h}%")).unwrap_or_else(|| "-".into()),
+            d.drive.temperature_c.map(|c| format!("{c}°C")).unwrap_or_else(|| "-".into()),
+            if events.is_empty() { "ok".to_string() } else { format!("ALERT: {}", events.join("; ")) }
+        );
+    }
+    (drives, failed)
 }
 
 use dv_detect::detect_remote as remote_drives;
@@ -691,10 +731,10 @@ fn service_cmd(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if !matches!(action, "install" | "uninstall") || (action == "uninstall" && args.len() != 2) {
-        eprintln!("usage: dvg service install [--interval S] [--webhook-stdin | --webhook URL | --no-webhook] | uninstall");
+        eprintln!("usage: dvg service install [--interval S] [--sleeping-disks leave|read] [--webhook-stdin | --webhook URL | --no-webhook] | uninstall");
         return ExitCode::from(2);
     }
-    let (interval, secret) = match service::options(&args[2..], std::io::stdin().lock()) {
+    let service::Options { interval, webhook: secret, sleeping_disks } = match service::options(&args[2..], std::io::stdin().lock()) {
         Ok(options) => options,
         Err(e) => {
             eprintln!("{e}");
@@ -707,15 +747,25 @@ fn service_cmd(args: &[String]) -> ExitCode {
         eprintln!("{warning}\n");
     }
     #[cfg(windows)]
-    match service::windows(action, &exe, &service::watch_args(interval, matches!(secret, service::Webhook::Replace(_))), &secret) {
+    let done = match service::windows(action, &exe, &service::watch_args(interval, matches!(secret, service::Webhook::Replace(_))), &secret) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("service {action}: {e}");
             ExitCode::FAILURE
         }
-    }
+    };
     #[cfg(not(windows))]
-    service_unix(action, &exe, interval, secret)
+    let done = service_unix(action, &exe, interval, secret);
+    // Afterwards, because installing creates the data folder and restricts who can write there. The monitor reads the
+    // setting before every check.
+    if done == ExitCode::SUCCESS
+        && let Some(s) = sleeping_disks
+        && let Err(e) = s.save()
+    {
+        eprintln!("the monitor is installed, but --sleeping-disks could not be saved: {e}");
+        return ExitCode::FAILURE;
+    }
+    done
 }
 
 #[cfg(not(windows))]
@@ -792,7 +842,7 @@ fn service_unix(action: &str, exe: &str, interval: u64, secret: service::Webhook
             run("systemctl", &["daemon-reload".into()])
         }
         _ => {
-            eprintln!("usage: dvg service install|uninstall [--interval SECONDS] [--webhook URL]");
+            eprintln!("usage: dvg service install [--interval S] [--sleeping-disks leave|read] [--webhook-stdin | --webhook URL | --no-webhook] | uninstall");
             ExitCode::from(2)
         }
     }

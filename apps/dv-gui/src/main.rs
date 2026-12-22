@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dv_detect::Detected;
+use dv_report::monitor::SleepingDisks;
 
 /// Which page of the selected drive is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,6 +113,8 @@ pub struct App {
     pub alerts: AlertConfig,
     /// The background monitor watches these drives too, so a shared destination gets every alert twice.
     pub monitored: bool,
+    /// What the background monitor does with sleeping disks. Shared with it through the data folder.
+    pub sleeping_disks: SleepingDisks,
     /// Why the last change to the settings could not be saved.
     pub settings_error: Option<String>,
     /// Outcome of the last test alert.
@@ -321,6 +324,7 @@ impl App {
             links: Vec::new(),
             volume_sel: None,
             alerts: AlertConfig::from_settings(load_setting),
+            sleeping_disks: SleepingDisks::load(),
             monitored: false,
             settings_error: None,
             alert_msg: Arc::new(Mutex::new(None)),
@@ -366,6 +370,14 @@ impl App {
             self.alerts.old_webhook = false;
         }
         self.settings_error = saved.err();
+    }
+
+    /// Saves the choice for the background monitor. When that fails, the page goes on showing what the monitor does.
+    pub fn set_sleeping_disks(&mut self, choice: SleepingDisks) {
+        match choice.save() {
+            Ok(()) => (self.sleeping_disks, self.settings_error) = (choice, None),
+            Err(e) => self.settings_error = Some(e.to_string()),
+        }
     }
 
     pub fn save_alerts(&mut self) {
@@ -840,7 +852,7 @@ pub(crate) mod tests {
             rpm: None,
             trim: None,
         };
-        Detected { index, path: format!("disk{index}"), via: "sat", drive: dv_core::Drive::new(identity, dv_core::SmartSource::None), notes: vec![] }
+        Detected { index, path: format!("disk{index}"), via: "sat", drive: dv_core::Drive::new(identity, dv_core::SmartSource::None), notes: vec![], slot: 0 }
     }
 
     #[test]
@@ -872,7 +884,7 @@ pub(crate) mod tests {
     fn samples_are_left_to_a_running_monitor() {
         use dv_report::status::{Condition, DriveStatus, Snapshot, TempWord, VERSION};
         let d = disk(0, "FAKE-A");
-        let status = DriveStatus { index: 0, model: "Example Disk".into(), serial: String::new(), health: None, condition: Condition::Good, temp_c: None, temp_state: TempWord::Unknown, problems: 0, events: vec![] };
+        let status = DriveStatus { index: 0, model: "Example Disk".into(), serial: String::new(), health: None, condition: Condition::Good, temp_c: None, temp_state: TempWord::Unknown, problems: 0, ..Default::default() };
         let s = Snapshot { version: VERSION, time_s: 10_000, interval_s: 600, drives: vec![status] };
         assert!(monitor_covers(Some(&s), &d, 10_300));
         assert!(!monitor_covers(None, &d, 10_300));

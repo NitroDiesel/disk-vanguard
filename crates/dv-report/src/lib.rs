@@ -1,6 +1,7 @@
 //! Reports for one machine: a self-contained HTML page (no external assets, safe to e-mail or attach to a ticket),
 //! machine-readable JSON, and Markdown for issue trackers. Serial numbers can be redacted for public sharing.
 
+pub mod monitor;
 pub mod notify;
 pub mod status;
 
@@ -428,12 +429,13 @@ pub fn set_adjustments(d: &Detected, list: Vec<dv_core::Adjustment>) -> std::io:
     let text = format_adjustments(&map);
     let path = adjustments_path();
     std::fs::create_dir_all(data_dir())?;
-    write_adjustments(&path, &text)?;
+    write_private(&path, &text)?;
     *c = Some(map);
     Ok(())
 }
 
-fn write_adjustments(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+/// Replaces a file in the data folder, readable only by its owner on Unix (written to a temporary file, then renamed).
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -634,6 +636,8 @@ pub fn drive_status(d: &Detected, r: &HealthReport, t: &dv_core::TempReport, eve
         temp_state: t.state.into(),
         problems: problems(&d.drive),
         events,
+        asleep: false,
+        slot: d.slot,
     }
 }
 
@@ -644,7 +648,7 @@ mod tests {
 
     fn sample() -> Vec<Detected> {
         let id = Identity { model: "Test <SSD>".into(), serial: "SN\"1".into(), firmware: "1.0".into(), capacity_bytes: 500_000_000_000, bus: BusKind::Nvme, media: MediaKind::Nvme, rpm: None, trim: None };
-        vec![Detected { index: 0, path: "test".into(), via: "fixture", drive: Drive::new(id, SmartSource::None), notes: vec![] }]
+        vec![Detected { index: 0, path: "test".into(), via: "fixture", drive: Drive::new(id, SmartSource::None), notes: vec![], slot: 0 }]
     }
 
     #[test]

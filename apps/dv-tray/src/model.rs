@@ -6,7 +6,8 @@ use dv_report::status::{Condition, DriveStatus, Snapshot, TempWord};
 /// The icon colour: the worst state of any drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    /// Grey: no snapshot, an old one (the monitor stopped), no drives, or none that could be read.
+    /// Grey: no snapshot, an old one (the monitor stopped), no drives, or none that could be read. A disk that is
+    /// asleep is not one of those.
     NoData,
     /// Green.
     Ok,
@@ -20,7 +21,7 @@ pub enum Level {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     pub level: Level,
-    /// The hottest drive's temperature, shown as digits on the icon.
+    /// The hottest drive's temperature, shown as digits on the icon. Disks that are asleep do not count.
     pub temp: Option<i16>,
     /// `false` when the snapshot is missing or old: the menu then offers to set up the monitor.
     pub monitor_running: bool,
@@ -57,7 +58,9 @@ fn shorten(s: &str, n: usize) -> String {
 pub const NOT_RUNNING: &str = "The background monitor is not running";
 
 fn drive_level(d: &DriveStatus) -> Level {
-    match (d.condition, d.temp_state) {
+    // The temperature of a sleeping disk is from before it slept, so it says nothing about now. Its health does.
+    let temp = if d.asleep { TempWord::Normal } else { d.temp_state };
+    match (d.condition, temp) {
         (Condition::Critical, _) | (_, TempWord::Critical) => Level::Problem,
         (Condition::Warning, _) | (_, TempWord::Warning) => Level::Warning,
         // Nothing is known about it, which is not the same as healthy.
@@ -71,10 +74,14 @@ fn drive_line(d: &DriveStatus) -> Line {
     if let Some(h) = d.health {
         parts.push(format!("{h}%"));
     }
-    if let Some(t) = d.temp_c {
-        parts.push(format!("{t} °C"));
+    match d.temp_c {
+        Some(t) if d.asleep => parts.push(format!("was {t} °C")),
+        Some(t) => parts.push(format!("{t} °C")),
+        None => {}
     }
-    if parts.is_empty() {
+    if d.asleep {
+        parts.push("asleep".into());
+    } else if parts.is_empty() {
         parts.push("no health data".into());
     }
     let mut tail = format!(": {}", parts.join(" · "));
@@ -98,7 +105,7 @@ pub fn view(snapshot: Option<&Snapshot>, now_s: u64) -> View {
     let drives: Vec<Line> = s.drives.iter().map(drive_line).collect();
     View {
         level: s.drives.iter().map(drive_level).max().unwrap_or(Level::Ok),
-        temp: s.drives.iter().filter_map(|d| d.temp_c).max(),
+        temp: s.drives.iter().filter(|d| !d.asleep).filter_map(|d| d.temp_c).max(),
         monitor_running: true,
         lines: drives.iter().map(|l| l.text(usize::MAX)).collect(),
         drives,
@@ -221,7 +228,7 @@ mod tests {
     use dv_report::status::VERSION;
 
     fn drive(index: u32, model: &str, health: Option<u8>, temp: Option<i16>, condition: Condition, temp_state: TempWord) -> DriveStatus {
-        DriveStatus { index, model: model.into(), serial: format!("FAKE-{index}"), health, condition, temp_c: temp, temp_state, problems: 0, events: vec![] }
+        DriveStatus { index, model: model.into(), serial: format!("FAKE-{index}"), health, condition, temp_c: temp, temp_state, problems: 0, ..Default::default() }
     }
 
     fn snap(drives: Vec<DriveStatus>) -> Snapshot {
@@ -247,6 +254,26 @@ mod tests {
         let v = view(Some(&unknown), 1000);
         assert_eq!((v.level, v.temp), (Level::NoData, None), "an unreadable drive is not shown as healthy");
         assert_eq!(v.lines[0], "Disk 0 X: no health data");
+    }
+
+    #[test]
+    fn a_sleeping_disk_shows_its_last_values_and_is_neither_grey_nor_hot() {
+        let asleep = |health, temp, condition, temp_state| DriveStatus { asleep: true, ..drive(1, "WDC WD40EFRX", health, temp, condition, temp_state) };
+        let one = |d| view(Some(&snap(vec![d])), 1000);
+        let v = one(asleep(Some(100), Some(38), Condition::Good, TempWord::Normal));
+        assert_eq!((v.level, v.temp), (Level::Ok, None), "an old temperature is not the icon's number");
+        assert_eq!(v.tooltip(127), "Disk 1 WDC WD40EFRX: 100% · was 38 °C · asleep");
+        let v = one(asleep(Some(40), Some(38), Condition::Critical, TempWord::Normal));
+        assert_eq!(v.level, Level::Problem, "bad health does not get better by sleeping");
+        assert_eq!(v.lines[0], "Disk 1 WDC WD40EFRX: 40% · was 38 °C · asleep (problem)");
+        assert_eq!(one(asleep(Some(100), Some(70), Condition::Good, TempWord::Critical)).level, Level::Ok, "it cooled down");
+        let v = one(asleep(None, None, Condition::Unknown, TempWord::Unknown));
+        assert_eq!((v.level, v.lines[0].as_str()), (Level::Ok, "Disk 1 WDC WD40EFRX: asleep"), "not read since the monitor was set up");
+
+        let s = snap(vec![asleep(Some(100), Some(60), Condition::Good, TempWord::Warning), drive(0, "X", Some(99), Some(41), Condition::Good, TempWord::Normal)]);
+        let v = view(Some(&s), 1000);
+        assert_eq!((v.level, v.temp), (Level::Ok, Some(41)));
+        assert_eq!(Notifier::default().check(&s, 1000), None);
     }
 
     #[test]

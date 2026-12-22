@@ -24,6 +24,9 @@ pub mod remote;
 /// Options Disk Vanguard is allowed to pass. Anything else is rejected before a process is started.
 const ALLOWED: &[&str] = &["--json=c", "-i", "-H", "-A", "-n", "standby", "-l", "selftest", "error", "--scan-open", "-d"];
 
+/// The error for a disk that was asleep and therefore not read.
+pub const ASLEEP: &str = "asleep, left alone so that it does not spin up";
+
 /// A located smartmontools installation.
 #[derive(Debug, Clone)]
 pub struct Compat {
@@ -141,6 +144,13 @@ fn s<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
 /// Parses `smartctl --json` output into a [`Drive`].
 pub fn parse(json: &str) -> Result<Drive, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("invalid JSON from compatibility backend: {e}"))?;
+    // With `-n standby` the program stops at a sleeping disk: "Device is in STANDBY mode, exit(2)", also "STANDBY (OS)"
+    // or "SLEEP".
+    let messages = v.get("smartctl").and_then(|x| x.get("messages")).and_then(Value::as_array);
+    let messages = || messages.into_iter().flatten().filter_map(|m| m.get("string")?.as_str());
+    if messages().any(|m| m.starts_with("Device is in ") && m.contains(" mode, exit(")) {
+        return Err(ASLEEP.into());
+    }
     let protocol = s(&v, &["device", "protocol"]).unwrap_or("");
     let rpm = u(&v, &["rotation_rate"]);
     let media = match (protocol, rpm) {
@@ -232,7 +242,7 @@ pub fn parse(json: &str) -> Result<Drive, String> {
         SmartSource::None
     };
     if identity.model.is_empty() && matches!(smart, SmartSource::None) {
-        return Err(s(&v, &["smartctl", "messages", "0", "string"]).unwrap_or("no device data in compatibility backend output").to_string());
+        return Err(messages().next().unwrap_or("no device data in compatibility backend output").to_string());
     }
     Ok(Drive::new(identity, smart))
 }
@@ -281,6 +291,18 @@ mod tests {
         assert!(parse("not json").is_err());
         assert!(parse("{}").is_err());
         assert!(parse(r#"{"model_name": 5, "ata_smart_attributes": {"table": "x"}}"#).is_err());
+    }
+
+    #[test]
+    fn a_sleeping_disk_is_told_apart_from_a_broken_one() {
+        let answer = |text: &str| parse(&serde_json::json!({
+            "smartctl": { "messages": [{ "string": text, "severity": "information" }], "exit_status": 2 },
+            "device": { "name": "/dev/sda", "type": "sat", "protocol": "ATA" }
+        }).to_string()).unwrap_err();
+        for mode in ["STANDBY", "STANDBY (OS)", "SLEEP"] {
+            assert_eq!(answer(&format!("Device is in {mode} mode, exit(2)")), ASLEEP);
+        }
+        assert_eq!(answer("Unable to detect device type"), "Unable to detect device type");
     }
 
     #[test]

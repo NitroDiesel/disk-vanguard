@@ -27,7 +27,7 @@ pub struct Snapshot {
 }
 
 /// One drive in a snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DriveStatus {
     pub index: u32,
     pub model: String,
@@ -47,6 +47,12 @@ pub struct DriveStatus {
     /// What got worse since the previous cycle (`notify::changes`); empty when nothing did.
     #[serde(default)]
     pub events: Vec<String>,
+    /// The disk was asleep and left alone. Everything else is from the last check that found it awake.
+    #[serde(default)]
+    pub asleep: bool,
+    /// `dv_detect::Detected::slot`: how a restarted monitor recognises a disk that is asleep. 0 in older snapshots.
+    #[serde(default)]
+    pub slot: u64,
 }
 
 /// Health verdict, as `dv_core::Status` plus "unknown" for drives without health data.
@@ -191,6 +197,8 @@ mod tests {
                     temp_state: TempWord::Normal,
                     problems: 0,
                     events: vec![],
+                    asleep: true,
+                    slot: u64::MAX,
                 },
                 DriveStatus {
                     index: 1,
@@ -202,6 +210,8 @@ mod tests {
                     temp_state: TempWord::Unknown,
                     problems: 3,
                     events: vec!["problem counter rose 1 -> 3".into()],
+                    asleep: false,
+                    slot: 0,
                 },
             ],
         }
@@ -230,6 +240,7 @@ mod tests {
         assert_eq!(s.drives[0].condition, Condition::Unknown);
         assert_eq!(s.drives[0].temp_state, TempWord::Unknown);
         assert!(s.drives[0].events.is_empty());
+        assert_eq!((s.drives[0].asleep, s.drives[0].slot), (false, 0), "written by a version that reads every disk");
     }
 
     #[test]

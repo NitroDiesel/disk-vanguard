@@ -45,7 +45,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 Name: "addtopath"; Description: "Add the dvg command line tool to PATH"; Flags: unchecked
-Name: "monitor"; Description: "Check drive health in the background every 10 minutes (starts with Windows)"; Flags: unchecked
+; Sleeping disks are a setting of the monitor itself, changed in the app (Alerts page) or with "dvg service install
+; --sleeping-disks". It is not asked here, because an upgrade would then overwrite what the user chose there.
+Name: "monitor"; Description: "Check drive health in the background every 10 minutes, leaving sleeping hard disks asleep (starts with Windows)"; Flags: unchecked
 ; The tray shows what the monitor records, so choosing it sets up the monitor as well (see [Run]).
 Name: "tray"; Description: "Show drive status in the notification area (starts with Windows)"; Flags: unchecked
 

@@ -63,7 +63,12 @@ impl AtaTransport for CsmiDrive {
             return Err(Error::Device { a: status, b: error, c: 0 });
         }
         out[..want].copy_from_slice(&buf[csmi::STP_DATA_OFF..csmi::STP_DATA_OFF + want]);
-        Ok((AtaStatus { status, error, ..Default::default() }, want))
+        // Only a register FIS answers a command without data; for the others, status and error are enough.
+        match csmi::stp_registers(&buf) {
+            Some(registers) => Ok((registers, want)),
+            None if want == 0 => Err(Error::BadResponse("no status FIS")),
+            None => Ok((AtaStatus { status, error, ..Default::default() }, want)),
+        }
     }
 }
 

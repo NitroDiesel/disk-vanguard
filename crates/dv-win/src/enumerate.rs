@@ -111,7 +111,7 @@ pub struct DriveInfo {
     pub size_bytes: Option<u64>,
 }
 
-fn property_query(id: i32) -> [u8; size_of::<STORAGE_PROPERTY_QUERY>()] {
+pub(crate) fn property_query(id: i32) -> [u8; size_of::<STORAGE_PROPERTY_QUERY>()] {
     let mut q = [0u8; size_of::<STORAGE_PROPERTY_QUERY>()];
     put_u32(&mut q, offset_of!(STORAGE_PROPERTY_QUERY, PropertyId), id as u32);
     put_u32(&mut q, offset_of!(STORAGE_PROPERTY_QUERY, QueryType), PropertyStandardQuery as u32);
