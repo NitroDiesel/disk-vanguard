@@ -3,7 +3,7 @@
 The running record of what Disk Vanguard can do, what has been verified and how, and what is still open. Agents
 update this file at the end of every work session. Newest entries go first in the log.
 
-Updated 2026-12-22, after version 0.5.0. The changes of 2026-12-22 are not released yet.
+Updated 2026-12-22, version 0.6.0.
 
 ## Goal
 
@@ -114,7 +114,11 @@ The Overview page:
 
 ## Log
 
-- **2026-12-22, chart dates, unreleased.** History charts spaced their points by sample, so a day with many samples
+- **2026-12-22, version 0.6.0.** Released the changes of 2026-12-22 (#1 to #33), with
+  [release notes](releases/v0.6.0.md). The release workflow was run on the release branch without publishing before
+  the tag was pushed.
+
+- **2026-12-22, chart dates.** History charts spaced their points by sample, so a day with many samples
   repeated its date along the axis ("26/11" eight times in the History picture). Longer histories now show one point
   per day, each date once. The README pictures were retaken.
 
