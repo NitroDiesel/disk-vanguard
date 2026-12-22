@@ -17,6 +17,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const MAGIC: &[u8; 8] = b"DVGHIST1";
 pub const VERSION: u32 = 1;
@@ -128,6 +129,35 @@ impl Codec for Summary {
     }
 }
 
+/// How long opening waits for another program that has the same file open.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
+
+/// Takes the exclusive lock. The app, `dvg` and the monitor open the same files, each for the few milliseconds one read
+/// or append takes, so a short wait is enough; it is bounded so that nobody can hold up a monitor cycle.
+fn lock(file: &File) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        match fs4::FileExt::try_lock(file) {
+            Err(fs4::TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => std::thread::sleep(Duration::from_millis(10)),
+            r => return r.map_err(io::Error::from),
+        }
+    }
+}
+
+/// Whether the file holds nothing but zeros. Leaves the position at the start.
+fn only_zeros(file: &mut File) -> io::Result<bool> {
+    let mut buf = [0u8; 4096];
+    let zeros = loop {
+        match file.read(&mut buf)? {
+            0 => break true,
+            n if buf[..n].iter().any(|&b| b != 0) => break false,
+            _ => {}
+        }
+    };
+    file.seek(SeekFrom::Start(0))?;
+    Ok(zeros)
+}
+
 /// The summary history ring of a drive.
 pub type Ring = RingFile<Summary>;
 
@@ -155,10 +185,13 @@ impl<C: Codec> RingFile<C> {
         }
         let mut file = options.open(path)?;
         // Keep the sequence scan and all subsequent appends under the same lock.
-        // Never block a monitor cycle waiting for another process.
-        fs4::FileExt::try_lock(&file).map_err(io::Error::from)?;
-        let len = file.metadata()?.len();
+        lock(&file)?;
         let file_len = |n| HEADER as u64 + u64::from(n) * C::RECORD as u64;
+        let mut len = file.metadata()?.len();
+        // Power was lost while the file was created: the size is there, the contents never arrived.
+        if len != 0 && len <= file_len(capacity) && only_zeros(&mut file)? {
+            len = 0;
+        }
         let capacity = if len != 0 {
             let mut h = [0u8; HEADER];
             file.read_exact(&mut h)?;
@@ -170,8 +203,12 @@ impl<C: Codec> RingFile<C> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported history record size"));
             }
             let cap = u32::from_le_bytes([h[16], h[17], h[18], h[19]]);
-            if h[8..12] != VERSION.to_le_bytes() || !(2..=MAX_CAPACITY).contains(&cap) || len != file_len(cap) {
+            if h[8..12] != VERSION.to_le_bytes() || !(2..=MAX_CAPACITY).contains(&cap) || !(len == file_len(cap) || (len < file_len(cap) && cap == capacity)) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid history version, capacity or file size"));
+            }
+            if len < file_len(cap) {
+                // Creation stopped after the header. The slots that are missing were never written.
+                file.set_len(file_len(cap))?;
             }
             cap
         } else {
@@ -431,6 +468,52 @@ mod tests {
         std::fs::write(&p, b"short").unwrap();
         assert!(Ring::open(&p, 4).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"short");
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn waits_for_another_program_to_finish() {
+        let p = tmp("wait");
+        let mut first = Ring::open(&p, 4).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = p.clone();
+        let reader = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            Ring::open(&path, 4).and_then(|mut r| r.read_all())
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        first.append(rec(1, 90)).unwrap();
+        drop(first);
+        assert_eq!(reader.join().unwrap().unwrap().len(), 1);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn a_file_whose_creation_was_interrupted_is_used_again() {
+        let p = tmp("interrupted");
+        drop(Ring::open(&p, 4).unwrap());
+        let whole = std::fs::read(&p).unwrap();
+        // The header without its slots, the header and one record (0.4.0 went on appending to such a file), and the full
+        // size or part of it without any contents.
+        let mut one = whole[..HEADER].to_vec();
+        one.extend(Record { seq: 1, ..rec(1, 90) }.encode());
+        for (left, kept) in [(whole[..HEADER].to_vec(), 0), (one, 1), (vec![0; whole.len()], 0), (vec![0; 7], 0)] {
+            std::fs::write(&p, &left).unwrap();
+            let mut r = Ring::open(&p, 4).unwrap();
+            assert_eq!(r.read_all().unwrap().len(), kept);
+            assert_eq!(r.append(rec(2, 90)).unwrap(), kept as u64 + 1);
+            drop(r);
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), whole.len() as u64);
+        }
+        // A file with other contents, or of another size than its header says, is left alone.
+        let mut data = whole.clone();
+        data.push(1);
+        std::fs::write(&p, &data).unwrap();
+        assert!(Ring::open(&p, 4).is_err());
+        std::fs::write(&p, &whole[..HEADER + 1]).unwrap();
+        assert!(Ring::open(&p, 5).is_err());
+        assert_eq!(std::fs::read(&p).unwrap().len(), HEADER + 1);
         std::fs::remove_file(p).unwrap();
     }
 
