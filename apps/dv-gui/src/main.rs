@@ -293,6 +293,12 @@ pub fn save_remotes(r: &[RemoteHost]) -> Result<(), String> {
 }
 
 impl App {
+    /// Shows `tab` of the selected disk, leaving a volume page if one is open.
+    pub fn open(&mut self, tab: Tab) {
+        self.volume_sel = None;
+        self.tab = tab;
+    }
+
     fn new(ctx: &egui::Context, tab: Tab, selected: usize, pending_run: Option<&'static str>, capture: Option<capture::Capture>, pending_confirm: Option<dv_detect::SelfTest>, dark: bool) -> Self {
         let mut app = Self { pending_run, capture, pending_confirm, ..Self::idle(ctx, tab, selected, dark) };
         app.refresh(ctx);
@@ -1075,6 +1081,43 @@ pub(crate) mod tests {
         assert!(data[..block].iter().all(|b| *b == 0) && data[block..].iter().all(|b| *b == 0xFF), "one whole block, and no more");
         assert!(frame_closes(&ctx, &mut app), "the window closes by itself");
         assert!(app.may_close());
+    }
+
+    /// Clicks through the real toolbar: every page button must leave the volume page, which hides the disk pages.
+    #[test]
+    fn toolbar_buttons_leave_the_volume_page() {
+        let ctx = egui::Context::default();
+        let mut app = App::idle(&ctx, Tab::Overview, 0, false);
+        theme::apply(&ctx, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| views::toolbar(app, ui, &ui.ctx().clone())).textures_delta.clear();
+        };
+        // A scan is running, so "Rescan disks" is off and nothing is read or recorded.
+        let (_running, rx) = channel();
+        app.loading = Some(rx);
+        let mut reached = Vec::new();
+        for x in (0..400).step_by(8) {
+            // The page buttons come before the scan, benchmark and theme buttons.
+            if reached.len() == 4 {
+                break;
+            }
+            app.volume_sel = Some(0);
+            app.tab = Tab::History;
+            let pos = egui::pos2(x as f32, 16.0);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(&mut app, vec![button(false)]);
+            if app.tab != Tab::History {
+                assert_eq!(app.volume_sel, None, "{:?} opened behind the volume page", app.tab);
+                if !reached.contains(&app.tab) {
+                    reached.push(app.tab);
+                }
+            }
+        }
+        assert_eq!(reached, [Tab::Overview, Tab::Temperature, Tab::Smart, Tab::Info]);
     }
 
     #[test]

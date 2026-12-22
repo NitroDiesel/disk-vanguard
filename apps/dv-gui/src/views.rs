@@ -224,14 +224,14 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                 ui.separator();
                 for (label, tab) in [("Surface test…", Tab::Tests), ("Self-test…", Tab::Tests), ("Benchmark…", Tab::Tests)] {
                     if ui.button(label).clicked() {
-                        app.tab = tab;
+                        app.open(tab);
                     }
                 }
             });
             ui.menu_button("View", |ui| {
                 for (tab, label) in TABS {
-                    if ui.radio(app.tab == tab, label).clicked() {
-                        app.tab = tab;
+                    if ui.radio(app.volume_sel.is_none() && app.tab == tab, label).clicked() {
+                        app.open(tab);
                     }
                 }
                 ui.separator();
@@ -307,7 +307,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             ui.separator();
             for (tab, ic, tip) in [(Tab::Overview, icon::GAUGE, "Overview"), (Tab::Temperature, icon::THERMO, "Temperature"), (Tab::Smart, icon::LIST, "S.M.A.R.T."), (Tab::Info, icon::INFO, "Information")] {
                 if t::tool(ui, ic, tip, true).clicked() {
-                    app.tab = tab;
+                    app.open(tab);
                 }
             }
             ui.separator();
@@ -316,13 +316,13 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             if t::tool(ui, icon::SCAN, "Quick surface scan of the selected disk", local && !running).clicked()
                 && let Some(i) = app.drives.get(app.selected).map(|d| d.index)
             {
-                app.tab = Tab::Tests;
+                app.open(Tab::Tests);
                 start_test(app, ctx, i, "quick");
             }
             if t::tool(ui, icon::BOLT, "Read benchmark of the selected disk", local && !running).clicked()
                 && let Some(i) = app.drives.get(app.selected).map(|d| d.index)
             {
-                app.tab = Tab::Tests;
+                app.open(Tab::Tests);
                 start_test(app, ctx, i, "bench");
             }
             ui.separator();
@@ -1668,7 +1668,7 @@ fn nvme_sections(app: &mut App, ui: &mut Ui, nv: &dv_core::NvmeIdentify, index: 
         ui.horizontal(|ui| {
             ui.label(small("The drive runs short and extended self-tests.", p().text2));
             if ui.link("Open Diagnostics to start one").clicked() {
-                app.tab = Tab::Tests;
+                app.open(Tab::Tests);
             }
         });
         ui.add_space(4.0);
@@ -1766,7 +1766,7 @@ fn performance_page(app: &mut App, ui: &mut Ui, d: &Detected) {
     ui.horizontal(|ui| {
         ui.label(small("Measure transfer rates on the Diagnostics page.", p().text2));
         if ui.link("Open Diagnostics").clicked() {
-            app.tab = Tab::Tests;
+            app.open(Tab::Tests);
         }
     });
 }
