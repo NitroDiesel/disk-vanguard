@@ -84,9 +84,10 @@ impl Texture {
         if !self.linear {
             return self.texel(fx.round() as isize, fy.round() as isize);
         }
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
-        let (x0, y0) = (x0 as isize, y0 as isize);
+        // `f32::floor`, without its library call.
+        let floor = |v: f32| v as isize - isize::from(v < 0.0);
+        let (x0, y0) = (floor(fx), floor(fy));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
         let a = self.texel(x0, y0);
         let b = self.texel(x0 + 1, y0);
         let c = self.texel(x0, y0 + 1);
@@ -139,7 +140,7 @@ impl Raster {
     /// so a frame can be drawn whole or one band at a time.
     pub fn paint(&self, px: &mut [u32], w: usize, rows: Range<usize>, pixels_per_point: f32, prims: &[ClippedPrimitive], clear: Color32) {
         let px = &mut px[..w * rows.len()];
-        px.fill(pack(clear.to_array().map(f32::from)));
+        fill(px, pack(clear.to_array().map(f32::from)));
         for p in prims {
             let Primitive::Mesh(mesh) = &p.primitive else { continue };
             let c = p.clip_rect;
@@ -152,10 +153,17 @@ impl Raster {
             if clip[0] >= clip[2] || clip[1] >= clip[3] {
                 continue;
             }
+            // The rows to draw, in points.
+            let (top, bottom) = (clip[1] as f32 / pixels_per_point, clip[3] as f32 / pixels_per_point);
             let Some(tex) = self.textures.get(&mesh.texture_id) else { continue };
             for t in mesh.indices.as_chunks::<3>().0 {
                 let v = [t[0], t[1], t[2]].map(|i| mesh.vertices.get(i as usize));
                 if let [Some(a), Some(b), Some(c)] = v {
+                    // Most triangles of a frame lie outside a given band, so this is tested before anything else.
+                    let (ya, yb, yc) = (a.pos.y, b.pos.y, c.pos.y);
+                    if (ya < top && yb < top && yc < top) || (ya > bottom && yb > bottom && yc > bottom) {
+                        continue;
+                    }
                     triangle(px, w, rows.start, clip, pixels_per_point, [a, b, c], tex);
                 }
             }
@@ -170,8 +178,21 @@ fn image(px: &[u32], w: usize, h: usize) -> ColorImage {
     ColorImage::new([w, h], pixels)
 }
 
+/// `slice::fill`, several times faster in a build optimized for size: past the first pixels it copies what is already
+/// filled, which is a `memcpy`.
+fn fill(px: &mut [u32], v: u32) {
+    let mut done = px.len().min(32);
+    px[..done].fill(v);
+    while done < px.len() {
+        let n = done.min(px.len() - done);
+        px.copy_within(..n, done);
+        done += n;
+    }
+}
+
 fn pack(c: [f32; 4]) -> u32 {
-    let b = |v: f32| v.round().clamp(0.0, 255.0) as u32;
+    // Rounds to the nearest; the cast also limits negative values to 0. (`f32::round` is a slow library call.)
+    let b = |v: f32| ((v + 0.5) as u32).min(255);
     (b(c[0]) << 16) | (b(c[1]) << 8) | b(c[2])
 }
 
@@ -210,8 +231,8 @@ fn triangle(px: &mut [u32], w: usize, y_base: usize, clip: [usize; 4], ppp: f32,
     let col = v.map(|v| v.color.to_array().map(f32::from));
     let uv = v.map(|v| [v.uv.x, v.uv.y]);
     // Most of the screen is flat fills: one colour and one texel for the whole triangle.
-    let flat = col[0] == col[1] && col[1] == col[2] && uv[0] == uv[1] && uv[1] == uv[2];
-    let flat_src = flat.then(|| modulate(col[0], tex.sample(uv[0][0], uv[0][1])));
+    let texel = (uv[0] == uv[1] && uv[1] == uv[2]).then(|| tex.sample(uv[0][0], uv[0][1]));
+    let flat_src = texel.filter(|_| col[0] == col[1] && col[1] == col[2]).map(|t| modulate(col[0], t));
     if flat_src.is_some_and(|s| s[3] <= 0.0 && s[0] + s[1] + s[2] <= 0.0) {
         return;
     }
@@ -228,17 +249,21 @@ fn triangle(px: &mut [u32], w: usize, y_base: usize, clip: [usize; 4], ppp: f32,
         let o = (y - y_base) * w;
         let row = &mut px[o + l..=o + r];
         match flat_int {
-            Some([sr, sg, sb, 255]) => row.fill((sr << 16) | (sg << 8) | sb),
+            Some([sr, sg, sb, 255]) => fill(row, (sr << 16) | (sg << 8) | sb),
             Some(s) => row.iter_mut().for_each(|d| *d = blend_int(*d, s)),
             None => {
+                // Weights of the three corners at the first pixel, and their change per pixel: everything
+                // interpolated across the triangle is linear along the row.
+                let pc = [l as f32 + 0.5, py];
+                let first = [edge(p[1], p[2], pc), edge(p[2], p[0], pc), edge(p[0], p[1], pc)].map(|e| e * inv);
+                let step = [p[1][1] - p[2][1], p[2][1] - p[0][1], p[0][1] - p[1][1]].map(|e| e * inv);
+                let line = |v: [f32; 3]| (v[0] * first[0] + v[1] * first[1] + v[2] * first[2], v[0] * step[0] + v[1] * step[1] + v[2] * step[2]);
+                let c: [(f32, f32); 4] = std::array::from_fn(|k| line(col.map(|c| c[k])));
+                let (u, v) = (line(uv.map(|t| t[0])), line(uv.map(|t| t[1])));
                 for (i, dst) in row.iter_mut().enumerate() {
-                    let pc = [(l + i) as f32 + 0.5, py];
-                    let e = [edge(p[1], p[2], pc), edge(p[2], p[0], pc), edge(p[0], p[1], pc)];
-                    let b = e.map(|e| e * inv);
-                    let c: [f32; 4] = std::array::from_fn(|k| col[0][k] * b[0] + col[1][k] * b[1] + col[2][k] * b[2]);
-                    let u = uv[0][0] * b[0] + uv[1][0] * b[1] + uv[2][0] * b[2];
-                    let t = uv[0][1] * b[0] + uv[1][1] * b[1] + uv[2][1] * b[2];
-                    blend(dst, modulate(c, tex.sample(u, t)));
+                    let i = i as f32;
+                    let t = texel.unwrap_or_else(|| tex.sample(u.0 + u.1 * i, v.0 + v.1 * i));
+                    blend(dst, modulate(c.map(|c| c.0 + c.1 * i), t));
                 }
             }
         }
@@ -739,6 +764,15 @@ mod tests {
         assert_eq!(px[2 * 8 + 2], 0xFF0000);
         assert_eq!(px[5 * 8 + 6], 0);
         assert_eq!(image(&px, 8, 8).pixels[2 * 8 + 2], Color32::RED);
+    }
+
+    #[test]
+    fn fill_reaches_every_pixel() {
+        for len in [0, 1, 31, 32, 33, 64, 100, 1000] {
+            let mut px = vec![0u32; len + 1];
+            fill(&mut px[..len], 7);
+            assert!(px[..len].iter().all(|p| *p == 7) && px[len] == 0, "{len}");
+        }
     }
 
     #[test]
