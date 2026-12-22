@@ -382,9 +382,12 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 ui.separator();
                 ui.label(small("Run as Administrator for S.M.A.R.T. data", p().warn_text));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(small("Pre-OS edition: UEFI app and bootable Linux image (preview)", p().muted));
-            });
+            let text = small("Pre-OS edition: UEFI app and bootable Linux image (preview)", p().muted);
+            let note = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small);
+            // Only where a message has left room for it.
+            if ui.available_width() >= note.size().x + 16.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(note));
+            }
         });
     });
     let rect = r.response.rect;
@@ -2901,6 +2904,23 @@ mod tests {
         let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         let saved = [vec![enter], vec![], vec![]].into_iter().find_map(frame);
         assert_eq!(saved, Some(Some((48, 60))));
+    }
+
+    #[test]
+    fn status_bar_texts_never_overlap() {
+        let ctx = egui::Context::default();
+        let mut app = App::idle(&ctx, Tab::Alerts, 0, false);
+        app.drives = vec![disk(0, "FAKE-A")];
+        let mut bar = |message: Option<&str>| {
+            app.exported = message.map(String::from);
+            placed_texts(&ctx, &mut app, vec![]).into_iter().filter(|(_, r)| r.top() > 870.0).collect::<Vec<_>>()
+        };
+        assert!(bar(None).iter().any(|(t, _)| t.starts_with("Pre-OS edition")));
+        let message = r"Report saved: C:\Users\someone\AppData\Local\DiskVanguard\reports\in-another-folder\disk-vanguard-report-1766400000-with-a-long-name-in-a-long-folder.html";
+        let mut row = bar(Some(message));
+        row.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        assert!(row.iter().any(|(t, _)| t.starts_with("Report saved")), "{row:?}");
+        assert!(row.windows(2).all(|w| w[0].1.right() <= w[1].1.left()), "{row:?}");
     }
 
     #[test]
