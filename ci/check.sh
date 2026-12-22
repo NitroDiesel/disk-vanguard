@@ -8,6 +8,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Nothing here may read or change the history and settings of the machine it runs on.
+DVG_DATA=$(mktemp -d)
+export DVG_DATA
+trap 'rm -rf "$DVG_DATA"' EXIT
+
 echo "== host build / test / clippy"
 cargo build --workspace --quiet
 cargo test --workspace --quiet

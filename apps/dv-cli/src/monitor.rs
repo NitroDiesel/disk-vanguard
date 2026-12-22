@@ -189,6 +189,7 @@ mod tests {
 
     /// A disk in `slot` that the system found asleep.
     fn sleeper(slot: u64, model: &str) -> Detected {
+        dv_report::isolate_data_dir();
         let identity = dv_core::Identity { model: model.into(), ..Default::default() };
         let drive = dv_core::Drive::new(identity, dv_core::SmartSource::None);
         Detected { index: 4, path: "test".into(), via: "descriptor", drive, notes: vec![dv_detect::ASLEEP.into()], slot }
@@ -232,6 +233,7 @@ mod tests {
         let mut d = sleeper(11, "Example HD FAKE");
         d.drive.identity.serial = "FAKE-ASLEEP-1".into();
         let file = dv_report::history_path(&d);
+        assert!(file.starts_with(std::env::temp_dir()), "{}", file.display());
         let (drives, failed) = crate::check_drives(vec![d, sleeper(99, "")], &mut b, &[], &mut |_, _, _| panic!("alert for a sleeping disk"));
         assert_eq!(drives, [DriveStatus { index: 4, asleep: true, ..sample() }], "the one without a name is left out");
         assert!(!failed && !file.exists());

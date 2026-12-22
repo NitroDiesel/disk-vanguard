@@ -300,9 +300,25 @@ pub const SYSTEM_DATA_DIR: &str = "/var/lib/disk-vanguard";
 /// runs as root); and `$XDG_DATA_HOME/disk-vanguard` or `~/.local/share/disk-vanguard` for other users. The CLI, the
 /// desktop app and the tray agent share it.
 pub fn data_dir() -> std::path::PathBuf {
+    if cfg!(test) {
+        isolate_data_dir();
+    }
+    if let Some(d) = ISOLATED.get() {
+        return d.clone();
+    }
     let var = std::env::var_os;
     let root = !cfg!(windows) && dv_detect::elevated();
     data_dir_from(var("DVG_DATA"), cfg!(windows), var("ProgramData"), root, var("XDG_DATA_HOME"), var("HOME"))
+}
+
+static ISOLATED: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Points [`data_dir`] of this process at a temporary folder that does not exist yet. For tests, which must neither
+/// read nor change the real history and settings of the machine they run on. The tests of the apps call it where they
+/// make their drives.
+#[doc(hidden)]
+pub fn isolate_data_dir() {
+    ISOLATED.get_or_init(|| std::env::temp_dir().join(format!("dvg-test-data-{}", std::process::id())));
 }
 
 /// [`data_dir`] from its inputs, so the rules can be tested without touching the environment.
@@ -706,6 +722,11 @@ mod tests {
         assert_eq!(Format::parse("xml"), None);
         assert_eq!(redact("A"), redact("A"));
         assert_ne!(redact("A"), redact("B"));
+    }
+
+    #[test]
+    fn tests_do_not_see_the_real_data_folder() {
+        assert!(data_dir().starts_with(std::env::temp_dir()) && !data_dir().exists(), "{}", data_dir().display());
     }
 
     #[test]
