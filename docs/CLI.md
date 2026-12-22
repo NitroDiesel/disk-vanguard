@@ -22,6 +22,19 @@ RAID members start at 1000, and remote (SSH) disks at 2000.
 | `dvg service install [--interval S] [--sleeping-disks leave\|read] [--webhook-stdin\|--webhook URL\|--no-webhook]` | Registers and starts the boot monitor as a Windows SYSTEM task or Linux systemd unit. Default interval 600 seconds, minimum 10. Omitting webhook options preserves a protected destination. `--sleeping-disks` saves the [setting](#sleeping-hard-disks); omitting it keeps the current one | — |
 | `dvg service uninstall` | Removes exactly what `install` created | — |
 
+## Changes in v0.6.0
+
+- `--help`, `-h` and `help` print the usage of every command instead of running it. A missing or malformed number,
+  such as `--interval abc` or a bad `benchfs` `--size`, `--runs` or `--seconds`, is refused with exit code 2 instead of
+  being replaced by the default.
+- `watch` and `service install` take `--sleeping-disks leave|read`. By default, hard disks that are asleep are left
+  alone ([details](#sleeping-hard-disks)).
+- `watch` sends undelivered webhook alerts again at every check ([details](#alerts)).
+- `service install` warns when ordinary users could replace the program it registers, then installs as before.
+- `surface` stops when the drive is gone, and exits with 1 instead of counting every following block as unreadable.
+- `repair` works while a CD/DVD drive, a mounted ISO image or an empty card reader is present. Refresh writes failed
+  or mismatching data again and gives up on a failing disk only between blocks ([details](SAFETY.md)).
+
 ## Changes in v0.5.0
 
 - For raw writes, `--range 1:3` selects bytes from 1 MiB up to but excluding 3 MiB. Omitting the option selects

@@ -128,9 +128,11 @@ through GDI on Windows (`softbuffer` elsewhere), so it loads no GPU driver: abou
 
 ## Status
 
-**[Disk Vanguard 0.5.0](docs/releases/v0.5.0.md)** includes the fixes from the
-[December review](docs/REVIEW-2026-12-20.md). The revised writer passed disposable Windows and Linux disk tests. Avoid repair, refresh
-and overwrite on valuable disks with v0.4.0. Repair can destroy recoverable data.
+**[Disk Vanguard 0.6.0](docs/releases/v0.6.0.md)** includes the fixes from the
+[December 22 review](docs/REVIEW-2026-12-22.md): the monitor leaves sleeping hard disks asleep, upgrades work while the
+monitor and tray run, and refresh no longer stops in the middle of a block on a failing disk.
+[0.5.0](docs/releases/v0.5.0.md) brought the fixes from the [December 20 review](docs/REVIEW-2026-12-20.md); avoid
+repair, refresh and overwrite on valuable disks with v0.4.0. Repair can destroy recoverable data.
 
 Desktop commands and webhooks need activation each session. For unattended alerts, use
 `dvg service install --webhook-stdin` with a URL supplied on standard input. Reports exported by the Linux

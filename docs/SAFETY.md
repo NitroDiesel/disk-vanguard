@@ -2,7 +2,7 @@
 
 Disk Vanguard runs with Administrator or root rights and sends raw commands to storage devices. One wrong opcode can
 erase a disk. These controls reduce that risk. Back up valuable data before any write. If recovery matters, image
-the disk before attempting repair. This document describes version 0.5.0.
+the disk before attempting repair. This document describes version 0.6.0.
 
 ## 1. Every command is classified
 
