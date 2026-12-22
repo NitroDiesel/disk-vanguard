@@ -426,40 +426,77 @@ pub fn paint_meter(pt: &egui::Painter, rect: Rect, frac: f32, color: Color32) {
     }
 }
 
+/// The samples worth drawing in `columns` columns: all of them if they fit, otherwise the first, last, lowest and
+/// highest of each column, so that no peak is lost.
+fn thin(values: &[f32], columns: usize) -> Vec<usize> {
+    if values.len() <= columns.max(1) * 4 {
+        return (0..values.len()).collect();
+    }
+    let mut keep = Vec::with_capacity(columns * 4);
+    for c in 0..columns {
+        let (from, to) = (c * values.len() / columns, (c + 1) * values.len() / columns);
+        let by_value = |a: &usize, b: &usize| values[*a].total_cmp(&values[*b]);
+        let mut column = [from, to - 1, (from..to).min_by(by_value).unwrap_or(from), (from..to).max_by(by_value).unwrap_or(from)];
+        column.sort_unstable();
+        keep.extend(column);
+    }
+    keep.dedup();
+    keep
+}
+
 /// Line chart with point markers and value labels (health and temperature history). `labels` are x-axis texts.
 pub fn line_chart(ui: &mut Ui, height: f32, values: &[f32], max: f32, color: Color32, labels: &[String]) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     let pt = ui.painter();
     pt.rect_filled(rect, CornerRadius::ZERO, p().panel);
-    let plot = Rect::from_min_max(rect.min + egui::vec2(34.0, 12.0), rect.max - egui::vec2(16.0, if labels.is_empty() { 10.0 } else { 26.0 }));
+    let font = FontId::new(10.0, FontFamily::Monospace);
+    let text = |s: String, c: Color32| pt.layout_no_wrap(s, font.clone(), c);
+    let ticks: Vec<_> = (0..=4).map(|i| text(format!("{:.0}", max * i as f32 / 4.0), p().muted)).collect();
+    let left = ticks.iter().map(|g| g.size().x).fold(18.0, f32::max) + 16.0;
+    // Room above the plot for the label of a value at the top.
+    let plot = Rect::from_min_max(rect.min + egui::vec2(left, 22.0), rect.max - egui::vec2(16.0, if labels.is_empty() { 10.0 } else { 26.0 }));
     pt.rect_stroke(plot, CornerRadius::ZERO, Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
-    for i in 0..=4 {
+    for (i, g) in ticks.into_iter().enumerate() {
         let y = (plot.bottom() - plot.height() * i as f32 / 4.0).round() + 0.5;
         if i > 0 && i < 4 {
             pt.hline(plot.x_range(), y, Stroke::new(1.0, p().track));
         }
-        pt.text(egui::pos2(plot.left() - 6.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}", max * i as f32 / 4.0), FontId::new(10.0, FontFamily::Monospace), p().muted);
+        pt.galley(egui::pos2(plot.left() - 6.0 - g.size().x, y - g.size().y / 2.0), g, p().muted);
     }
     if values.is_empty() {
         pt.text(plot.center(), egui::Align2::CENTER_CENTER, "No data yet", FontId::new(12.0, FontFamily::Proportional), p().muted);
         return;
     }
-    let n = values.len().max(2) as f32 - 1.0;
-    let at = |i: usize, v: f32| egui::pos2(plot.left() + 8.0 + (plot.width() - 16.0) * if values.len() == 1 { 0.5 } else { i as f32 / n }, plot.bottom() - plot.height() * (v / max).clamp(0.0, 1.0));
-    let pts: Vec<Pos2> = values.iter().enumerate().map(|(i, v)| at(i, *v)).collect();
-    pt.add(Shape::line(pts.clone(), Stroke::new(2.0, color)));
-    // Label at most ~10 points so dense histories stay readable.
-    let step = values.len().div_ceil(10).max(1);
-    for (i, q) in pts.iter().enumerate() {
-        pt.circle_filled(*q, 2.5, color);
-        if i % step == 0 || i + 1 == pts.len() {
-            let r = Rect::from_center_size(*q - egui::vec2(0.0, 11.0), egui::vec2(26.0, 14.0));
-            pt.rect_filled(r, CornerRadius::same(2), p().panel);
-            pt.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
-            pt.text(r.center(), egui::Align2::CENTER_CENTER, format!("{:.0}", values[i]), FontId::new(10.0, FontFamily::Monospace), p().text);
-            if let Some(l) = labels.get(i) {
-                pt.text(egui::pos2(q.x, plot.bottom() + 6.0), egui::Align2::CENTER_TOP, l, FontId::new(10.0, FontFamily::Monospace), p().muted);
-            }
+    let last = values.len() - 1;
+    let width = plot.width() - 16.0;
+    let at = |i: usize| {
+        let x = if last == 0 { 0.5 } else { i as f32 / last as f32 };
+        egui::pos2(plot.left() + 8.0 + width * x, plot.bottom() - plot.height() * (values[i] / max).clamp(0.0, 1.0))
+    };
+    let points: Vec<Pos2> = thin(values, width.max(1.0) as usize).into_iter().map(at).collect();
+    // Markers only where they stay apart; otherwise they would run together and hide the line.
+    let apart = width >= 8.0 * last as f32;
+    if apart {
+        for q in &points {
+            pt.circle_filled(*q, 2.5, color);
+        }
+    }
+    pt.add(Shape::line(points, Stroke::new(if apart { 2.0 } else { 1.5 }, color)));
+    // Up to 11 labels, evenly spread from the first sample to the last.
+    let steps = last.min(10).min((width / 44.0) as usize).max(1);
+    let mut shown = None;
+    for i in (0..=steps).map(|k| k * last / steps) {
+        if shown.replace(i) == Some(i) {
+            continue;
+        }
+        let q = at(i);
+        let value = text(format!("{:.0}", values[i]), p().text);
+        let r = Rect::from_center_size(q - egui::vec2(0.0, 11.0), egui::vec2(value.size().x.max(18.0) + 8.0, 14.0));
+        pt.circle_filled(q, 2.5, color);
+        pt.rect(r, CornerRadius::same(2), p().panel, Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
+        pt.galley(r.center() - value.size() / 2.0, value, p().text);
+        if let Some(l) = labels.get(i) {
+            pt.text(egui::pos2(q.x, plot.bottom() + 6.0), egui::Align2::CENTER_TOP, l, font.clone(), p().muted);
         }
     }
 }
@@ -513,6 +550,17 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!(delay >= BUSY_STEP / 2, "{delay:?}");
+    }
+
+    #[test]
+    fn thinned_charts_keep_every_peak() {
+        assert_eq!(thin(&[1.0, 2.0, 3.0], 100), [0, 1, 2], "few samples are all drawn");
+        assert!(thin(&[], 10).is_empty());
+        let mut v = vec![40.0f32; 4096];
+        (v[1234], v[3001]) = (71.0, 12.0);
+        let keep = thin(&v, 500);
+        assert!(keep.len() <= 2000 && keep.is_sorted());
+        assert!([0, 1234, 3001, 4095].iter().all(|i| keep.contains(i)));
     }
 
     #[test]
