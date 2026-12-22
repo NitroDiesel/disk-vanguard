@@ -2085,6 +2085,7 @@ pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &
         });
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.running = false;
+        st.error = rep.lost.as_ref().map(|e| format!("the drive stopped responding ({e}); the scan is not complete"));
         st.report = Some(rep);
         ctx.request_repaint();
     });
@@ -2337,7 +2338,9 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                         ui.label(t::mono(format!("{:.1} %", st.done as f64 * 100.0 / st.total.max(1) as f64), 13.0).color(p().accent));
                     } else if let Some(r) = &st.report {
                         let ok = r.bad_offsets.is_empty();
-                        t::tag(ui, if ok { "no unreadable blocks" } else { "unreadable blocks found" }, if ok { p().good } else { p().crit });
+                        if !ok || r.lost.is_none() {
+                            t::tag(ui, if ok { "no unreadable blocks" } else { "unreadable blocks found" }, if ok { p().good } else { p().crit });
+                        }
                     }
                 },
                 |ui| {

@@ -42,6 +42,9 @@ pub struct SurfaceReport {
     pub avg_mb_s: f64,
     pub elapsed: Duration,
     pub stopped_early: bool,
+    /// The drive went away during the scan (unplugged or no longer answering), with the system's error text. The scan
+    /// stops there; blocks after that point are not counted as unreadable.
+    pub lost: Option<String>,
 }
 
 /// Scan options.
@@ -69,6 +72,19 @@ pub struct Progress {
     pub bucket: u8,
 }
 
+/// Whether `e` says the drive itself is gone, rather than that one block cannot be read. Only codes that mean nothing
+/// else count; a general I/O error stays an unreadable block.
+pub fn device_gone(e: &io::Error) -> bool {
+    match e.raw_os_error() {
+        // ERROR_NOT_READY, DEV_NOT_EXIST, NO_SUCH_DEVICE, FILE_INVALID, NO_MEDIA_IN_DRIVE, DEVICE_NOT_CONNECTED,
+        // DEVICE_REMOVED
+        Some(c) if cfg!(windows) => matches!(c, 21 | 55 | 433 | 1006 | 1112 | 1167 | 1617),
+        // ENXIO, ENODEV, ENOMEDIUM
+        Some(c) if cfg!(target_os = "linux") => matches!(c, 6 | 19 | 123),
+        _ => false,
+    }
+}
+
 /// Reads the device and builds a [`SurfaceReport`]. `progress` is called after each block and may
 /// return `false` to stop.
 pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: impl FnMut(Progress) -> bool) -> SurfaceReport {
@@ -89,6 +105,7 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
         avg_mb_s: 0.0,
         elapsed: Duration::ZERO,
         stopped_early: false,
+        lost: None,
     };
     let start = Instant::now();
     let mut bytes_ok = 0u64;
@@ -104,6 +121,13 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
         let request = (size - off).min(bs as u64) as usize;
         let res = r.read(off, request);
         let dt = t0.elapsed();
+        if let Err(e) = &res
+            && device_gone(e)
+        {
+            rep.lost = Some(e.to_string());
+            rep.stopped_early = true;
+            break;
+        }
         rep.blocks_read += 1;
         let mut bucket = 5u8;
         match res {
@@ -268,6 +292,32 @@ mod tests {
         assert_eq!(r.bad_offsets, vec![5 << 20, 50 << 20]);
         assert_eq!(r.buckets.iter().sum::<u64>(), 100);
         assert!(!r.stopped_early);
+    }
+
+    #[test]
+    fn a_drive_that_goes_away_is_not_a_drive_full_of_bad_blocks() {
+        struct Unplugged(u64);
+        impl BlockRead for Unplugged {
+            fn size_bytes(&self) -> u64 {
+                100 << 20
+            }
+            fn read(&mut self, offset: u64, len: usize) -> io::Result<usize> {
+                if offset < self.0 {
+                    return Ok(len);
+                }
+                // "The device is not connected" / "No such device".
+                Err(io::Error::from_raw_os_error(if cfg!(windows) { 1167 } else { 19 }))
+            }
+        }
+        if cfg!(any(windows, target_os = "linux")) {
+            let r = surface_scan(&mut Unplugged(10 << 20), ScanOptions::default(), |_| true);
+            assert!(r.lost.is_some() && r.stopped_early && r.bad_offsets.is_empty(), "{r:?}");
+            assert_eq!((r.blocks_read, r.buckets[5]), (10, 0));
+        }
+        // Data errors, and errors that can mean many things, are still unreadable blocks.
+        for code in [5, 23, 31, 61, 121, 1117] {
+            assert!(!device_gone(&io::Error::from_raw_os_error(code)));
+        }
     }
 
     /// Reads that take a millisecond, with slow progress handling in between: the average must stay between the
