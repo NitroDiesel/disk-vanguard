@@ -846,9 +846,7 @@ fn overview(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
     ui.add_space(6.0);
     comment_row(app, ui, d.drive.id.0);
     ui.add_space(6.0);
-    ui.label(t::medium("Health (%)", 12.5).color(p().text2));
-    let (vals, labels) = series(&recs, |r| r.health.map(f32::from));
-    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 200.0, &vals, 100.0, p().accent, &labels));
+    time_chart(ui, "Health (%)", &samples(&recs, |r| r.health.map(f32::from)), PerDay::Lowest, 200.0, Some(100.0), p().accent);
     for n in &d.notes {
         ui.label(small(format!("Note: {n}"), p().muted));
     }
@@ -1230,7 +1228,7 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
                     {
                         // Older samples from the summary history, recorded before attribute snapshots existed.
                         let recs = history_records(app, d);
-                        let older: Vec<(u64, f32)> = recs.iter().filter_map(|r| pick(r).map(|v| (r.time_s, v))).collect();
+                        let older = samples(&recs, pick);
                         history_chart(ui, &if unit.is_empty() { format!("{k}: history") } else { format!("{k}: history ({unit})") }, &older, p().accent);
                     } else {
                         history_chart(ui, &format!("{k}: history"), &pts, p().accent);
@@ -1275,31 +1273,83 @@ fn attr_points(app: &mut App, d: &Detected, id: u8) -> Vec<(u64, u8, u64)> {
     app.attr_cache.as_ref().map(|c| c.2.clone()).unwrap_or_default()
 }
 
-/// Chart labels for sample times: the time of day when the samples span less than two days, the date otherwise.
-fn time_labels(times: &[u64]) -> Vec<String> {
-    let offset = utc_offset();
-    let short = times.last().zip(times.first()).is_some_and(|(l, f)| l - f < 2 * 86_400);
-    times
-        .iter()
-        .map(|t| {
-            let local = *t as i64 + offset;
-            if short {
-                let s = local.rem_euclid(86_400);
-                format!("{:02}:{:02}", s / 3600, s / 60 % 60)
-            } else {
-                let (_, m, dd) = civil(local.div_euclid(86_400));
-                format!("{dd}/{m}")
-            }
-        })
-        .collect()
+/// Which of a day's samples a chart shows when it draws one point per day.
+#[derive(Clone, Copy)]
+enum PerDay {
+    Lowest,
+    Highest,
+    Last,
 }
 
-/// A titled history chart of `(time, value)` points.
+impl PerDay {
+    fn pick(self, kept: f32, next: f32) -> f32 {
+        match self {
+            PerDay::Lowest => kept.min(next),
+            PerDay::Highest => kept.max(next),
+            PerDay::Last => next,
+        }
+    }
+
+    fn caption(self) -> &'static str {
+        match self {
+            PerDay::Lowest => "lowest of each day",
+            PerDay::Highest => "highest of each day",
+            PerDay::Last => "last reading of each day",
+        }
+    }
+}
+
+/// Values and x labels for `(time, value)` samples, oldest first, and whether they were reduced to one point per day.
+/// Samples spanning less than two days are all kept, labelled with their time of day. Longer histories get one point
+/// per local day, labelled "d/m", so that each date appears once and a day with many samples does not fill the chart.
+/// `offset` is the local offset from UTC in seconds.
+fn chart_points(pts: &[(u64, f32)], per_day: PerDay, offset: i64) -> (Vec<f32>, Vec<String>, bool) {
+    let local = |t: u64| t as i64 + offset;
+    if pts.last().zip(pts.first()).is_none_or(|(l, f)| l.0.saturating_sub(f.0) < 2 * 86_400) {
+        let (v, l) = pts
+            .iter()
+            .map(|&(t, v)| {
+                let s = local(t).rem_euclid(86_400);
+                (v, format!("{:02}:{:02}", s / 3600, s / 60 % 60))
+            })
+            .unzip();
+        return (v, l, false);
+    }
+    let mut days: Vec<(i64, f32)> = Vec::new();
+    for &(t, v) in pts {
+        let day = local(t).div_euclid(86_400);
+        match days.last_mut() {
+            Some(last) if last.0 == day => last.1 = per_day.pick(last.1, v),
+            _ => days.push((day, v)),
+        }
+    }
+    let (v, l) = days
+        .into_iter()
+        .map(|(day, v)| {
+            let (_, m, d) = civil(day);
+            (v, format!("{d}/{m}"))
+        })
+        .unzip();
+    (v, l, true)
+}
+
+/// A captioned line chart of `(time, value)` samples, oldest first (see [`chart_points`]). `max` is the top of the
+/// scale; without one, a round value above the highest point is used.
+fn time_chart(ui: &mut Ui, title: &str, pts: &[(u64, f32)], per_day: PerDay, height: f32, max: Option<f32>, color: Color32) {
+    let (vals, labels, daily) = chart_points(pts, per_day, utc_offset());
+    ui.horizontal(|ui| {
+        ui.label(t::medium(title, 12.5).color(p().text2));
+        if daily {
+            ui.label(small(format!("({})", per_day.caption()), p().muted));
+        }
+    });
+    let max = max.unwrap_or_else(|| nice_max(vals.iter().copied().fold(0.0, f32::max)));
+    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, height, &vals, max, color, &labels));
+}
+
+/// A titled history chart of an attribute's `(time, value)` samples.
 fn history_chart(ui: &mut Ui, title: &str, pts: &[(u64, f32)], color: Color32) {
-    let vals: Vec<f32> = pts.iter().map(|p| p.1).collect();
-    let labels = time_labels(&pts.iter().map(|p| p.0).collect::<Vec<_>>());
-    ui.label(t::medium(title, 12.5).color(p().text2));
-    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 180.0, &vals, nice_max(vals.iter().copied().fold(0.0, f32::max)), color, &labels));
+    time_chart(ui, title, pts, PerDay::Last, 180.0, None, color);
 }
 
 /// "Count in health" and offset controls for one attribute (`key`), whose counter currently reads `count`.
@@ -1924,20 +1974,9 @@ fn history_records(app: &mut App, d: &Detected) -> Vec<dv_history::Record> {
     app.history.as_ref().map(|h| h.1.clone()).unwrap_or_default()
 }
 
-/// Values and day/month labels for a chart, from history records.
-fn series(recs: &[dv_history::Record], f: impl Fn(&dv_history::Record) -> Option<f32>) -> (Vec<f32>, Vec<String>) {
-    let mut v = Vec::new();
-    let mut l = Vec::new();
-    // Date labels in local time.
-    let offset = utc_offset();
-    for r in recs {
-        if let Some(x) = f(r) {
-            v.push(x);
-            let (_, m, d) = civil((r.time_s as i64 + offset).div_euclid(86_400));
-            l.push(format!("{d}/{m}"));
-        }
-    }
-    (v, l)
+/// `(time, value)` samples for a chart, from the history records that have a value.
+fn samples(recs: &[dv_history::Record], f: impl Fn(&dv_history::Record) -> Option<f32>) -> Vec<(u64, f32)> {
+    recs.iter().filter_map(|r| f(r).map(|v| (r.time_s, v))).collect()
 }
 
 /// The OS TRIM setting, read once per run.
@@ -2022,13 +2061,9 @@ fn history(app: &mut App, ui: &mut Ui, d: &Detected) {
         kv("Highest temperature", tmax.map(|v| format!("{v} °C")).unwrap_or_else(|| "—".into()));
     });
     ui.add_space(6.0);
-    ui.label(t::medium("Health (%)", 12.5).color(p().text2));
-    let (hv, hl) = series(&recs, |r| r.health.map(f32::from));
-    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 180.0, &hv, 100.0, p().accent, &hl));
+    time_chart(ui, "Health (%)", &samples(&recs, |r| r.health.map(f32::from)), PerDay::Lowest, 180.0, Some(100.0), p().accent);
     ui.add_space(6.0);
-    ui.label(t::medium("Temperature (°C)", 12.5).color(p().text2));
-    let (tv, tl) = series(&recs, |r| r.temp_c.map(f32::from));
-    egui::Frame::new().stroke(Stroke::new(1.0, p().border)).show(ui, |ui| t::line_chart(ui, 180.0, &tv, 80.0, p().crit, &tl));
+    time_chart(ui, "Temperature (°C)", &samples(&recs, |r| r.temp_c.map(f32::from)), PerDay::Highest, 180.0, Some(80.0), p().crit);
 }
 
 // ------------------------------------------------------------------------------------------------ diagnostics
@@ -2804,6 +2839,36 @@ pub fn repair_dialog(app: &mut App, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::tests::disk;
+
+    #[test]
+    fn charts_show_each_date_once() {
+        // 2026-11-26 00:00 UTC, as in the history that showed "26/11" eight times: eleven samples that day, one on 2/12
+        // and three on 22/12.
+        let day = 20_783 * 86_400;
+        let mut pts: Vec<(u64, f32)> = (0..11).map(|i| (day + 3600 + i * 600, 30.0 + i as f32)).collect();
+        pts.push((day + 6 * 86_400 + 7200, 39.0));
+        pts.extend([(day + 26 * 86_400 + 100, 37.0), (day + 26 * 86_400 + 200, 41.0), (day + 26 * 86_400 + 300, 32.0)]);
+        let (v, l, daily) = chart_points(&pts, PerDay::Highest, 0);
+        assert!(daily);
+        assert_eq!(l, ["26/11", "2/12", "22/12"]);
+        assert_eq!(v, [40.0, 39.0, 41.0]);
+        assert_eq!(chart_points(&pts, PerDay::Lowest, 0).0, [30.0, 39.0, 32.0]);
+        assert_eq!(chart_points(&pts, PerDay::Last, 0).0, [40.0, 39.0, 32.0]);
+        // Days follow local time: at UTC+9 the first sample (01:00 UTC) is already 10:00 on 26/11, and one at 20:00 UTC
+        // on 26/11 belongs to 27/11.
+        let (_, l, _) = chart_points(&[(day + 3600, 1.0), (day + 72_000, 2.0), (day + 3 * 86_400, 3.0)], PerDay::Last, 9 * 3600);
+        assert_eq!(l, ["26/11", "27/11", "29/11"]);
+    }
+
+    #[test]
+    fn short_histories_keep_every_sample_with_its_time() {
+        let day = 20_783 * 86_400;
+        let (v, l, daily) = chart_points(&[(day + 3600, 99.0), (day + 3600 + 1800, 99.0), (day + 86_400 + 60, 98.0)], PerDay::Lowest, 0);
+        assert!(!daily);
+        assert_eq!(v, [99.0, 99.0, 98.0]);
+        assert_eq!(l, ["01:00", "01:30", "00:01"]);
+        assert_eq!(chart_points(&[], PerDay::Lowest, 0), (vec![], vec![], false));
+    }
 
     #[test]
     fn self_test_confirmation_is_for_the_drive_that_was_opened() {

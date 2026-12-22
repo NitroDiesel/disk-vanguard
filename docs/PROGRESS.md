@@ -101,7 +101,9 @@ The Overview page:
   - For an SSD, the box also says whether the drive supports TRIM (ATA IDENTIFY word 169, NVMe ONCS bit 2).
 - Power-on time and estimated remaining lifetime. SSDs show **lifetime writes**; HDDs show the start/stop count.
 - A per-disk comment line, saved in the settings file under `comment.<device id>`.
-- The health chart.
+- The health chart. History charts (health, temperature, attributes) show every sample, labelled with its time of day,
+  while the history spans less than two days. After that they show one point per local day, labelled with its date:
+  the lowest health, the highest temperature or the last attribute reading of that day, as the caption says.
 - The status bar shows the local date and time of the last scan.
 
 - On Windows the TRIM line also says whether the OS sends TRIM (the NTFS `DisableDeleteNotification` setting). Chart
@@ -111,6 +113,10 @@ The Overview page:
   only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-12-22, chart dates, unreleased.** History charts spaced their points by sample, so a day with many samples
+  repeated its date along the axis ("26/11" eight times in the History picture). Longer histories now show one point
+  per day, each date once. The README pictures were retaken.
 
 - **2026-12-22, sleeping disks, new pictures and an [independent review](REVIEW-2026-12-22.md#after-an-independent-review),
   unreleased.** Merged #23 to #31.
