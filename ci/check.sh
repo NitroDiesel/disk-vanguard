@@ -4,6 +4,7 @@
 #  2. the core crates build for a target without std (proves they stay no_std)
 #  3. `unsafe` appears only in the platform crates (dv-win, dv-linux, later dv-uefi)
 #  4. the Linux backend type-checks and passes clippy from any host
+#  5. the Linux package scripts handle the units every version wrote
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -42,5 +43,8 @@ done
 echo "== pre-OS (UEFI) edition"
 # Needs: rustup target add x86_64-unknown-uefi. Read-only, no_std; reuses dv-proto, dv-core, dv-safety, dv-transport.
 (cd preos/dv-uefi && cargo clippy --quiet --release -- -D warnings)
+
+echo "== Linux package scripts"
+bash ci/test-linux-packaging.sh
 
 echo "OK"

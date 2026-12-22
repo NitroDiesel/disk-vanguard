@@ -5,7 +5,8 @@ unit=/etc/systemd/system/disk-vanguard.service
 # Leave custom units and separately installed portable copies alone.
 [ -f "$unit" ] && [ ! -L "$unit" ] || exit 0
 grep -Fxq 'Description=Disk Vanguard storage monitor' "$unit" || exit 0
-grep -q '^ExecStart="/usr/bin/dvg" watch --interval ' "$unit" || exit 0
+# Version 0.4.0 wrote the program without quotes.
+grep -q '^ExecStart="\{0,1\}/usr/bin/dvg"\{0,1\} watch --interval ' "$unit" || exit 0
 if [ -d /run/systemd/system ]; then
     systemctl disable --now disk-vanguard.service || exit 1
 else
