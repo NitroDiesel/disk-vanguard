@@ -1898,7 +1898,8 @@ fn read_history(path: &std::path::Path) -> (Vec<dv_history::Record>, Option<Stri
     }
     match dv_history::Ring::open(path, dv_history::DEFAULT_CAPACITY).and_then(|mut r| r.read_all()) {
         Ok(recs) => (recs, None),
-        Err(e) => (Vec::new(), Some(format!("{}: {e}", path.display()))),
+        // Without the path: its file name holds the serial, which `--redact` must be able to hide.
+        Err(e) => (Vec::new(), Some(e.to_string())),
     }
 }
 
