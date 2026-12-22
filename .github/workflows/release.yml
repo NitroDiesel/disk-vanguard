@@ -48,8 +48,8 @@ jobs:
           $setup = "target\installer\DiskVanguard-$env:VERSION-setup-x64.exe"
           $dir = Join-Path $env:RUNNER_TEMP "Disk Vanguard"
           $old = Join-Path $env:RUNNER_TEMP "previous.exe"
-          Invoke-WebRequest "https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.5.0/DiskVanguard-0.5.0-setup-x64.exe" -OutFile $old
-          if ((Get-FileHash $old).Hash -ne 'e4207653e816bd967165c39ec82858d75ec03bd4be811207cf6c23678a722c2e') { throw "previous installer checksum mismatch" }
+          Invoke-WebRequest "https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.6.0/DiskVanguard-0.6.0-setup-x64.exe" -OutFile $old
+          if ((Get-FileHash $old).Hash -ne '7eb6138e1274c85907df30b067fb13adc3b1c5217b3fa308274c045842123917') { throw "previous installer checksum mismatch" }
           foreach ($installer in $old, $setup) {
             $process = Start-Process $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=addtopath", "/DIR=`"$dir`""
             if ($process.ExitCode -ne 0) { throw "installation failed ($($process.ExitCode))" }
@@ -141,8 +141,8 @@ jobs:
       # Install, check the files and the version, then remove and check everything is gone.
       - name: Test Debian upgrade, desktop startup, monitor and removal
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous.deb" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.5.0/DiskVanguard-0.5.0-amd64.deb
-          echo "e97985fde7e80addab4fffb79f9bf42b5a9452e26a95fe411d1aaa5b5916d6d9  $RUNNER_TEMP/previous.deb" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous.deb" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.6.0/DiskVanguard-0.6.0-amd64.deb
+          echo "f73164bc2b568d4413cb9c2d7f6f01afc8ddb49096aca1650d51231a0eac92c3  $RUNNER_TEMP/previous.deb" | sha256sum -c -
           sudo apt-get install -y -q "$RUNNER_TEMP/previous.deb"
           # A monitor set up by the old version must run the new program after the upgrade.
           sudo /usr/bin/dvg service install
@@ -195,15 +195,16 @@ jobs:
             test ! -e /usr/bin/diskvanguard-tray
             echo 'rpm install and removal OK'"
 
-      # A real upgrade needs systemd to run the monitor, so Fedora boots in its container.
+      # A real upgrade needs systemd to run the monitor, so Fedora boots in its container. Installing systemd there can
+      # take minutes when Fedora's mirrors are slow; its output is shown if it does not finish.
       - name: Test the .rpm upgrade with a running monitor (Fedora)
         run: |
           mkdir "$RUNNER_TEMP/previous"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous/previous.rpm" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.5.0/DiskVanguard-0.5.0-x86_64.rpm
-          echo "3be45656a3d29f6bc26ef67d7de0aebbef60ae76f27c4236f322483770c04604  $RUNNER_TEMP/previous/previous.rpm" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/previous/previous.rpm" https://github.com/NitroDiesel/disk-vanguard/releases/download/v0.6.0/DiskVanguard-0.6.0-x86_64.rpm
+          echo "58dd0698af14532569e67356ae3991e8486101adcd06c31056750e65b6c8a859  $RUNNER_TEMP/previous/previous.rpm" | sha256sum -c -
           docker run -d --name fedora --privileged --tmpfs /run -v "$PWD/target/installer:/pkg:ro" -v "$RUNNER_TEMP/previous:/previous:ro" \
-            fedora:latest sh -c 'dnf install -y -q systemd && exec /usr/lib/systemd/systemd'
-          for i in {1..180}; do ! docker exec fedora systemctl -q is-active multi-user.target 2>/dev/null || break; sleep 1; done
+            fedora:latest sh -c 'dnf install -y systemd && exec /usr/lib/systemd/systemd'
+          for i in {1..600}; do ! docker exec fedora systemctl -q is-active multi-user.target 2>/dev/null || break; sleep 1; done
           docker exec fedora systemctl is-active multi-user.target || { docker logs fedora; exit 1; }
           cat > "$RUNNER_TEMP/previous/test.sh" <<'TEST'
           dnf install -y -q /previous/previous.rpm
