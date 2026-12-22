@@ -193,15 +193,19 @@ mod tests {
     }
 
     #[test]
-    fn a_program_in_the_users_own_folder_is_found() {
+    fn a_program_ordinary_users_can_change_is_found() {
         let dir = std::env::temp_dir().join(format!("dv-trust-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("dvg.exe");
         std::fs::write(&exe, b"").unwrap();
-        // The temp folder of a user is theirs, so at least one part of the path is reported.
+        // The temp folder of the built-in Administrator, as on a CI machine, is safe by itself. So let Users change this one.
+        let icacls = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/icacls.exe");
+        let granted = std::process::Command::new(icacls).arg(&dir).args(["/grant", "*S-1-5-32-545:(OI)(CI)M"]).output().unwrap();
         let found = changeable_by_users(&exe);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!found.unwrap().is_empty());
+        assert!(granted.status.success(), "{granted:?}");
+        let found = found.unwrap();
+        assert!(found.contains(&exe) && found.contains(&dir), "{found:?}");
         assert!(changeable_by_users(&exe).is_err(), "a program that does not exist");
     }
 }
