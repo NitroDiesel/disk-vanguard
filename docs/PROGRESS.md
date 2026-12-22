@@ -74,16 +74,24 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 
 ## Still to verify on real hardware
 
-1. Linux on a physical PC: SATA through libata SAT, NVMe, USB enclosures.
-2. The UEFI app on physical firmware: NVMe and AHCI pass-through.
-3. An Intel RST or AMD RAID system: CSMI and RST NVMe.
-4. Legacy USB-ATA bridges and USB NVMe bridges.
-5. A real NAS over SSH.
-6. macOS or BSD with smartmontools.
-7. The tray agent on a Linux desktop (StatusNotifierItem, notifications), with the monitor writing to
-   `/var/lib/disk-vanguard`.
+1. Linux on a physical PC: SATA through libata SAT, SAS, NVMe including multipath, USB enclosures, also as the
+   monitor opens them (read-only).
+2. A hard disk that spins down: that the monitor leaves it asleep and shows it as asleep.
+3. A drive that really fails, or is unplugged, during a surface scan or a refresh (so far simulated disks and a
+   detached virtual disk only).
+4. A SAS drive on the S.M.A.R.T. page.
+5. The Windows installer by hand: upgrading over a released version while its tray runs, and going back before
+   installing.
+6. The desktop app on a graphical Linux desktop, and moved between monitors with different scaling.
+7. The UEFI app on physical firmware: NVMe and AHCI pass-through.
+8. An Intel RST or AMD RAID system: CSMI and RST NVMe.
+9. Legacy USB-ATA bridges and USB NVMe bridges.
+10. A real NAS over SSH.
+11. macOS or BSD with smartmontools.
+12. The tray agent on a Linux desktop (StatusNotifierItem, notifications), with the monitor writing to
+    `/var/lib/disk-vanguard`.
 
-See also the shorter list in the [December 22 review](REVIEW-2026-12-22.md#still-needs-hardware-or-a-manual-test).
+Items 1 to 6 come from the [December 22 review](REVIEW-2026-12-22.md#still-needs-hardware-or-a-manual-test).
 
 Cloud-session validation prompt: [LINUX-VALIDATION.md](LINUX-VALIDATION.md). The same list is in the README under "Needs testing"; keep the two in step.
 

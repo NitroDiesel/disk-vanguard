@@ -160,8 +160,16 @@ Reports from other hardware are very welcome.
 Everything below is implemented and covered by unit tests or virtual machines, but has not yet been run on the real
 thing:
 
-- [ ] **Linux on a physical PC:** SATA through libata SAT, NVMe, and USB enclosures. A cloud test run on Linux is
-      planned; the prompt is in [docs/LINUX-VALIDATION.md](docs/LINUX-VALIDATION.md).
+- [ ] **Linux on a physical PC:** SATA through libata SAT, SAS, NVMe including multipath, and USB enclosures, also as
+      the monitor opens them (read-only). A cloud test run on Linux is planned; the prompt is in
+      [docs/LINUX-VALIDATION.md](docs/LINUX-VALIDATION.md).
+- [ ] **A hard disk that spins down:** that the monitor leaves it asleep and shows it as asleep (new in 0.6.0).
+- [ ] **A drive that really fails, or is unplugged, during a surface scan or a refresh.** So far only simulated disks
+      and a virtual disk detached during a scan were used.
+- [ ] **A SAS drive** on the S.M.A.R.T. page.
+- [ ] **The Windows installer by hand:** upgrading over a released version while its tray runs, and going back in
+      the installer before installing.
+- [ ] **The desktop app on a graphical Linux desktop**, and moved between monitors with different scaling.
 - [ ] **Intel RST or AMD RAID:** SATA members through CSMI, and NVMe members of RST and VROC volumes.
 - [ ] **Real USB bridges:** legacy USB-ATA bridges (JMicron, Cypress, Sunplus, I-O DATA, Logitec, Prolific) and USB
       NVMe bridges (JMicron, ASMedia, Realtek).
