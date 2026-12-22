@@ -265,27 +265,7 @@ fn smart(d: &Detected) -> String {
             }
         }
         SmartSource::Scsi(s) => {
-            let num = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
-            let temp = |v: Option<i16>| v.map(|c| format!("{c} °C")).unwrap_or_else(|| "-".into());
-            let exception = match (s.ie_asc, s.ie_ascq) {
-                (None, _) => "-".to_string(),
-                (Some(0), _) => "none".into(),
-                (Some(0x5D), _) => "failure predicted".into(),
-                (Some(0x0B), _) => "warning".into(),
-                (Some(asc), q) => format!("ASC 0x{asc:02X}, ASCQ 0x{:02X}", q.unwrap_or(0)),
-            };
-            let rows: [(&str, String); 9] = [
-                ("Informational exception", exception),
-                ("Uncorrected read errors", num(s.uncorrected_read)),
-                ("Uncorrected write errors", num(s.uncorrected_write)),
-                ("Uncorrected verify errors", num(s.uncorrected_verify)),
-                ("Endurance used", s.percent_used.map(|p| format!("{p} %")).unwrap_or_else(|| "-".into())),
-                ("Temperature", temp(s.temperature_c)),
-                ("Reference temperature", temp(s.reference_temperature_c)),
-                ("Power-on hours", num(s.power_on_hours)),
-                ("Start/stop cycles", num(s.start_stop_cycles)),
-            ];
-            for (k, v) in rows {
+            for (k, v) in dv_report::scsi_rows(s) {
                 let _ = writeln!(o, "  {k:<30} {v}");
             }
         }
