@@ -1891,11 +1891,24 @@ fn alerts_page(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
 
 // ------------------------------------------------------------------------------------------------ history
 
+/// The samples in a history file, and why it could not be read. No file means no samples yet.
+fn read_history(path: &std::path::Path) -> (Vec<dv_history::Record>, Option<String>) {
+    if !path.exists() {
+        return (Vec::new(), None);
+    }
+    match dv_history::Ring::open(path, dv_history::DEFAULT_CAPACITY).and_then(|mut r| r.read_all()) {
+        Ok(recs) => (recs, None),
+        // Without the path: its file name holds the serial, which `--redact` must be able to hide.
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    }
+}
+
 /// History samples of the selected drive (loaded once per selection).
 fn history_records(app: &mut App, d: &Detected) -> Vec<dv_history::Record> {
     if app.history.as_ref().map(|h| h.0) != Some(app.selected) {
         let path = dv_report::history_path(d);
-        let recs = if path.exists() { dv_history::Ring::open(&path, dv_history::DEFAULT_CAPACITY).and_then(|mut r| r.read_all()).unwrap_or_default() } else { Vec::new() };
+        let recs;
+        (recs, app.history_error) = read_history(&path);
         app.history = Some((app.selected, recs));
     }
     app.history.as_ref().map(|h| h.1.clone()).unwrap_or_default()
@@ -1967,6 +1980,12 @@ fn lifetime(recs: &[dv_history::Record], d: &Detected) -> Option<(u64, bool, boo
 
 fn history(app: &mut App, ui: &mut Ui, d: &Detected) {
     let recs = history_records(app, d);
+    if let Some(e) = &app.history_error {
+        ui.label(t::bold("The history of this disk could not be read.", 13.0));
+        ui.label(RichText::new(e).color(p().text2));
+        ui.label(RichText::new("It is read again after the next scan.").color(p().text2));
+        return;
+    }
     if recs.is_empty() {
         ui.label(t::bold("No history recorded yet.", 13.0));
         ui.label(RichText::new("Start the background monitor (dvg watch, or dvg service install) to log health and temperature over time. Each disk keeps a fixed-size, checksummed history file.").color(p().text2));
@@ -2772,6 +2791,26 @@ mod tests {
         let mut other = disk(1, "");
         other.drive.identity.capacity_bytes += 512;
         assert!(!same_disk(&d, &other), "capacity within the same MiB");
+    }
+
+    #[test]
+    fn an_unreadable_history_is_not_called_empty() {
+        let path = std::env::temp_dir().join(format!("dv-gui-history-{}.dvh", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_history(&path), (vec![], None));
+        std::fs::write(&path, "not a history file, and longer than a header").unwrap();
+        let (recs, error) = read_history(&path);
+        std::fs::remove_file(path).unwrap();
+        assert!(recs.is_empty() && error.is_some());
+
+        let ctx = egui::Context::default();
+        let mut app = App::idle(&ctx, Tab::History, 0, false);
+        app.drives = vec![disk(0, "FAKE-A")];
+        app.history = Some((0, vec![]));
+        assert!(texts(&ctx, &mut app, vec![]).contains("No history recorded yet."));
+        app.history_error = error;
+        let t = texts(&ctx, &mut app, vec![]);
+        assert!(t.contains("could not be read") && !t.contains("No history recorded yet."), "{t}");
     }
 
     #[test]

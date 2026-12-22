@@ -130,6 +130,8 @@ pub struct App {
     tab: Tab,
     test: Arc<Mutex<TestState>>,
     history: Option<(usize, Vec<dv_history::Record>)>,
+    /// Why the history file of the selected drive could not be read.
+    history_error: Option<String>,
     /// Test to start once drives are known (`--run quick|full|bench`, used for demos and screenshots).
     pending_run: Option<&'static str>,
     capture: Option<capture::Capture>,
@@ -325,6 +327,7 @@ impl App {
             tab,
             test: Arc::new(Mutex::new(TestState::default())),
             history: None,
+            history_error: None,
             pending_run: None,
             capture: None,
             anim_start: Instant::now(),
