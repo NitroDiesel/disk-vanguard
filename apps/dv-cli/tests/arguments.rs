@@ -23,3 +23,13 @@ fn malformed_report_options_are_refused_before_export() {
     assert_usage_error(&["report", "--out", "-", "--redct"]);
     assert_usage_error(&["report", "--out", "-", "--format"]);
 }
+
+#[test]
+fn watch_requires_complete_options() {
+    for flag in ["--exec", "--remote", "--webhook"] {
+        assert_usage_error(&["watch", "--once", flag]);
+        assert_usage_error(&["watch", flag, "--once"]);
+    }
+    assert_usage_error(&["watch", "--once", "--interval", "10", "--interval", "20"]);
+    assert_usage_error(&["watch", "--once", "--webhook", "https://example.invalid", "--service-webhook"]);
+}
