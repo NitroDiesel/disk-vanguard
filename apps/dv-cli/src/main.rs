@@ -627,10 +627,12 @@ fn check_drives(
             continue;
         }
         if d.via == "ssh" && !d.notes.is_empty() {
-            failed = true;
-            // An unreadable remote disk has no serial; recording it would create a bogus history file.
             eprintln!("{}: {}", d.path, d.notes.join("; "));
-            continue;
+            // Failed SSH reads have no SMART payload. ATA firmware advisories also add notes to valid samples.
+            if matches!(d.drive.smart, dv_core::SmartSource::None) {
+                failed = true;
+                continue;
+            }
         }
         let r = health_of(&d);
         let t = dv_report::evaluate_temp(&d);
