@@ -111,7 +111,8 @@ mod imp {
         } else if let Some(t) = set.sat.as_mut() {
             crate::read_ata(t, Some(&identify)).map_err(|e| e.to_string())?
         } else {
-            return Err("no pass-through transport answered (run as Administrator)".into());
+            let hint = if crate::elevated() { "" } else { " (run as Administrator)" };
+            return Err(format!("no pass-through transport answered{hint}"));
         };
         set.set_device_id(drive.id);
         Ok(Control { set, drive })

@@ -381,7 +381,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
             }
             if !app.drives.is_empty() && app.drives.iter().all(|d| d.via == "descriptor") {
                 ui.separator();
-                ui.label(small("Run as Administrator for S.M.A.R.T. data", p().warn_text));
+                ui.label(small("S.M.A.R.T. data unavailable", p().warn_text));
             }
             let text = small("Pre-OS edition: UEFI app and bootable Linux image (preview)", p().muted);
             let note = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small);
@@ -408,7 +408,7 @@ pub fn drive_list(app: &mut App, ui: &mut Ui) {
             ui.spacing_mut().item_spacing.y = 4.0;
             if app.drives.is_empty() {
                 t::panel(ui, 10, |ui| {
-                    ui.label(small(if app.loading.is_some() { "Detecting disks…" } else { "No disks found. Raw access needs Administrator or root." }, p().text2));
+                    ui.label(small(if app.loading.is_some() { "Detecting disks…" } else { "No disks found." }, p().text2));
                 });
             }
             let mut last_group = "";
@@ -693,7 +693,7 @@ fn indicator_text(i: Indicator) -> String {
 /// The explanation shown in the note box: what was found, and what to do.
 fn explanation(d: &Detected, r: &HealthReport) -> (Vec<String>, String) {
     if r.health.is_none() {
-        return (vec!["Disk Vanguard could not read this drive's health data.".into(), "Run it as Administrator (Windows) or root (Linux); USB enclosures and RAID controllers may need the extended compatibility backend.".into()], String::new());
+        return (vec!["Disk Vanguard could not read this drive's health data.".into(), "USB enclosures and RAID controllers may need the extended compatibility backend. Virtual disks may omit health data.".into()], String::new());
     }
     let ssd = d.drive.is_ssd();
     let mut lines: Vec<String> = Vec::new();
@@ -874,7 +874,7 @@ fn temp_limit_controls(app: &mut App, ui: &mut Ui, d: &Detected) {
 
 /// The limit fields. Returns what to save, once per change: a dragged value when the drag ends and a typed one when
 /// it is entered, not each step on the way (which the monitor could alert on). `Some(None)` is a return to the
-/// drive's own limits.
+/// default limits.
 fn temp_limit_fields(ui: &mut Ui, own: (Option<i64>, Option<i64>), drive: dv_core::TempLimits) -> Option<Option<(i64, i64)>> {
     let saved = (own.0.unwrap_or(drive.warning_c.into()), own.1.unwrap_or(drive.critical_c.into()));
     let draft = ui.scope_id().with("draft");
@@ -891,10 +891,10 @@ fn temp_limit_fields(ui: &mut Ui, own: (Option<i64>, Option<i64>), drive: dv_cor
         ui.label(small("critical", p().text2));
         field(ui, &mut crit, 130);
         if own != (None, None) {
-            ui.label(small(format!("(your own; the drive's are {} / {} °C)", drive.warning_c, drive.critical_c), p().muted));
-            reset = ui.small_button("Use the drive's limits").clicked();
+            ui.label(small(format!("(custom, defaults {} / {} °C)", drive.warning_c, drive.critical_c), p().muted));
+            reset = ui.small_button("Use defaults").clicked();
         } else {
-            ui.label(small("(from the drive; change them to set your own)", p().muted));
+            ui.label(small("(default limits for this disk)", p().muted));
         }
     });
     if dragging {
@@ -1256,7 +1256,7 @@ fn smart(app: &mut App, ui: &mut Ui, d: &Detected) {
             });
         }
         SmartSource::None => {
-            ui.label(RichText::new("No S.M.A.R.T. data. Run Disk Vanguard as Administrator or root.").color(p().warn_text));
+            ui.label(RichText::new("S.M.A.R.T. data unavailable for this disk.").color(p().warn_text));
         }
     }
 }
@@ -2097,7 +2097,7 @@ pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &
             Err(e) => {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.running = false;
-                st.error = Some(format!("Cannot open disk {index}: {e} (run as Administrator)"));
+                st.error = Some(format!("Cannot open disk {index}: {e}"));
                 ctx.request_repaint();
                 return;
             }
@@ -2116,15 +2116,13 @@ pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &
         }
         let stride = if kind == "quick" { 100 } else { 1 };
         let mut last = Instant::now();
-        let rep = dv_tests::surface_scan(&mut reader, dv_tests::ScanOptions { stride, ..Default::default() }, |pr| {
+        let options = dv_tests::ScanOptions { stride, ..Default::default() };
+        let blocks = dv_tests::BlockRead::size_bytes(&reader).div_ceil(options.block_bytes as u64);
+        let rep = dv_tests::surface_scan(&mut reader, options, |pr| {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.done = pr.done;
             st.total = pr.total;
-            let cell = (pr.done.saturating_sub(1) * MAP_CELLS as u64 / pr.total.max(1)) as usize;
-            if st.map.len() <= cell {
-                st.map.resize(cell + 1, 0);
-            }
-            st.map[cell] = st.map[cell].max(pr.bucket);
+            record_sample(&mut st.map, (pr.done - 1) * stride, blocks, pr.bucket);
             let cancel = st.cancel;
             drop(st);
             if last.elapsed().as_millis() > 100 {
@@ -2141,12 +2139,27 @@ pub(crate) fn start_test(app: &mut App, ctx: &egui::Context, index: u32, kind: &
     });
 }
 
+fn record_sample(map: &mut Vec<Option<u8>>, block: u64, blocks: u64, bucket: u8) {
+    // Small disks span several cells per block. On large disks many blocks share one cell.
+    let boundary = |i: u64| (i * MAP_CELLS as u64 / blocks) as usize;
+    let start = boundary(block);
+    let end = boundary(block + 1).max(start + 1);
+    if map.len() < end {
+        map.resize(end, None);
+    }
+    for cell in &mut map[start..end] {
+        *cell = (*cell).max(Some(bucket));
+    }
+}
+
 /// The tag above a finished surface scan. Only a scan that reached the end can say that nothing is unreadable.
 fn scan_verdict(r: &dv_tests::SurfaceReport) -> (&'static str, Color32) {
     if !r.bad_offsets.is_empty() {
         ("unreadable blocks found", p().crit)
     } else if r.stopped_early {
         ("not complete", p().warn)
+    } else if r.blocks_read < r.blocks_total {
+        ("sampled blocks readable", p().good)
     } else {
         ("no unreadable blocks", p().good)
     }
@@ -2360,7 +2373,7 @@ fn test_row(ui: &mut Ui, ic: &str, title: &str, body: &str, primary: bool, enabl
     go
 }
 
-fn surface_map(ui: &mut Ui, map: &[u8]) {
+fn surface_map(ui: &mut Ui, map: &[Option<u8>]) {
     let cols = 128usize;
     let rows = MAP_CELLS / cols;
     let cell = (ui.available_width() / cols as f32).floor().max(3.0);
@@ -2371,7 +2384,7 @@ fn surface_map(ui: &mut Ui, map: &[u8]) {
         let (r, c) = (i / cols, i % cols);
         let min = rect.min + egui::vec2(c as f32 * cell, r as f32 * cell);
         let cr = egui::Rect::from_min_size(min, egui::vec2(cell - 1.0, cell - 1.0));
-        let col = map.get(i).map(|b| t::BUCKET_COLORS[usize::from((*b).min(5))]).unwrap_or(p().track);
+        let col = map.get(i).copied().flatten().map(|b| t::BUCKET_COLORS[usize::from(b)]).unwrap_or(p().track);
         pt.rect_filled(cr, CornerRadius::ZERO, col);
     }
 }
@@ -2423,6 +2436,9 @@ fn tests(app: &mut App, ui: &mut Ui, ctx: &egui::Context, d: &Detected) {
                 },
                 |ui| {
                     surface_map(ui, &st.map);
+                    if st.kind == "quick" {
+                        ui.label(small("Each colored region shows its slowest sample. Gray regions were not sampled.", p().text2));
+                    }
                     ui.horizontal(|ui| {
                         for (col, l) in t::BUCKET_COLORS.iter().zip(["≤5 ms", "≤20 ms", "≤50 ms", "≤150 ms", "≤500 ms", "slow / unreadable"]) {
                             let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
@@ -2919,6 +2935,35 @@ mod tests {
         }
         fn read(&mut self, offset: u64, len: usize) -> std::io::Result<usize> {
             if self.0.contains(&(offset >> 20)) { Err(std::io::Error::other("unreadable")) } else { Ok(len) }
+        }
+    }
+
+    #[test]
+    fn quick_scan_marks_only_sampled_regions() {
+        let mut map = Vec::new();
+        let options = dv_tests::ScanOptions { stride: 100, ..Default::default() };
+        let report = dv_tests::surface_scan(&mut Surface(vec![]), options, |pr| {
+            record_sample(&mut map, (pr.done - 1) * 100, 200, pr.bucket);
+            true
+        });
+        assert_eq!(scan_verdict(&report).0, "sampled blocks readable");
+        assert_eq!(map.iter().flatten().count(), 2 * (MAP_CELLS / 200));
+        assert!(map[0].is_some() && map[MAP_CELLS / 2].is_some());
+        assert!(map[MAP_CELLS / 4].is_none());
+        record_sample(&mut map, 0, 200, 5);
+        record_sample(&mut map, 0, 200, 0);
+        assert_eq!(map[0], Some(5));
+    }
+
+    #[test]
+    fn full_scan_covers_the_map_on_small_and_large_disks() {
+        for blocks in [101, MAP_CELLS as u64, 10_000] {
+            let mut map = Vec::new();
+            for block in 0..blocks {
+                record_sample(&mut map, block, blocks, 0);
+            }
+            assert_eq!(map.len(), MAP_CELLS);
+            assert!(map.iter().all(|cell| *cell == Some(0)));
         }
     }
 
