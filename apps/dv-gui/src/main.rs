@@ -53,8 +53,8 @@ pub struct TestState {
     pub kind: &'static str,
     pub done: u64,
     pub total: u64,
-    /// Latency bucket per scanned block, in scan order (bounded: at most `MAP_CELLS`).
-    pub map: Vec<u8>,
+    /// Worst latency per disk region. None means no block in the region was sampled.
+    pub map: Vec<Option<u8>>,
     pub report: Option<dv_tests::SurfaceReport>,
     pub bench: Option<(dv_tests::BenchResult, dv_tests::BenchResult)>,
     pub error: Option<String>,

@@ -129,6 +129,8 @@ pub fn set_dark(ctx: &egui::Context, dark: bool) {
     DARK_MODE.store(dark, Ordering::Relaxed);
     #[cfg(test)]
     DARK_MODE.with(|d| d.store(dark, Ordering::Relaxed));
+    // Keep native widgets on the same palette even when the OS reports a different theme on the first frame.
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     visuals(ctx);
 }
 
@@ -561,6 +563,19 @@ mod tests {
         let keep = thin(&v, 500);
         assert!(keep.len() <= 2000 && keep.is_sorted());
         assert!([0, 1234, 3001, 4095].iter().all(|i| keep.contains(i)));
+    }
+
+    #[test]
+    fn system_theme_does_not_replace_the_selected_widget_palette() {
+        let ctx = egui::Context::default();
+        for dark in [true, false] {
+            set_dark(&ctx, dark);
+            let system_theme = Some(if dark { egui::Theme::Light } else { egui::Theme::Dark });
+            ctx.begin_pass(egui::RawInput { system_theme, ..Default::default() });
+            assert_eq!(ctx.global_style().visuals.override_text_color, Some(p().text));
+            assert_eq!(ctx.global_style().visuals.widgets.inactive.weak_bg_fill, p().panel);
+            ctx.end_pass().textures_delta.clear();
+        }
     }
 
     #[test]

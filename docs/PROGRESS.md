@@ -65,7 +65,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Surface repair, refresh, overwrite | ◐ | Revised writer tested on VHDX and Linux virtio with injected EIO. Windows EFI, mounted Linux and shared NVMe checks passed. Refresh writes the data again when a write fails, and never gives up in the middle of a block (simulated drives). Real-device hotplug remains open |
 | History, lifetime estimate, alerts, service | ◐ | Windows one-shot remote failure handling, locking, disappearance alerts, credential and removal checks passed. Undelivered webhook alerts are sent again. Sleeping hard disks are left asleep by default; that is not tried on a real hard disk yet. Reboot still needs validation |
 | Reports with redaction | ✅ | HTML, JSON and Markdown exports checked on Windows, including paths with spaces |
-| Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
+| Desktop app, classic disk-utility layout, light and dark | ✅ | Verified both palettes at 900×560 and sparse and full surface maps on Windows |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
 | Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. The kernel and initramfs, and the ISO itself under BIOS and under UEFI, boot in QEMU and list the NVMe and SATA disks with their health. Not yet run on physical hardware |
 | Windows installer and Linux packages | ◐ | Built and tested by the release workflow, which upgrades from the latest release (0.6.0) while its monitor runs: installer on Windows, .deb on Ubuntu 22.04, .rpm on Fedora. Upgrading while the tray runs was checked on Windows with a stand-in program only |
@@ -121,6 +121,12 @@ The Overview page:
   only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-12-24, desktop and scan results.** A Windows VirtIO disk with 101 blocks showed green in unsampled
+  regions. Quick scans now identify sampled results and draw only regions with readings. Redacted off-screen
+  checks showed two regions for two samples and all 4096 cells for a full scan. Verified both palettes,
+  unavailable health and temperature defaults. The selected theme now also controls native egui widgets.
+  `bash ci/check.sh` passed with 367 tests passed and four ignored.
 
 - **2026-12-24, monitoring.** Verified that `watch --once` exits with 1 for an invalid remote host while
   retaining local results, and 2 for missing remote, webhook or command values. Verified both sleeping disk

@@ -153,8 +153,8 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
                 rep.buckets[5] += 1;
                 rep.bad_offsets.push(off);
                 if rep.bad_offsets.len() >= opt.max_errors {
+                    // Publish the final unreadable block to the map before stopping.
                     rep.stopped_early = true;
-                    break;
                 }
             }
         }
@@ -170,6 +170,8 @@ pub fn surface_scan<R: BlockRead>(r: &mut R, opt: ScanOptions, mut progress: imp
         }
         if !progress(Progress { done: rep.blocks_read, total: to_read, bucket }) {
             rep.stopped_early = true;
+        }
+        if rep.stopped_early {
             break;
         }
         i = i.saturating_add(stride);
@@ -382,7 +384,13 @@ mod tests {
         assert_eq!(r.blocks_read, 10);
         let bad: Vec<u64> = (0..10).map(|i| i << 20).collect();
         let mut m = Mem { size: 100 << 20, bad, reads: 0 };
-        let r = surface_scan(&mut m, ScanOptions { max_errors: 3, ..Default::default() }, |_| true);
+        let mut samples = Vec::new();
+        let r = surface_scan(&mut m, ScanOptions { max_errors: 3, ..Default::default() }, |p| {
+            samples.push((p.done, p.bucket));
+            true
+        });
+        assert_eq!(samples, [(1, 5), (2, 5), (3, 5)]);
+        assert_eq!(m.reads, 3);
         assert!(r.stopped_early);
         assert_eq!(r.bad_offsets.len(), 3);
     }

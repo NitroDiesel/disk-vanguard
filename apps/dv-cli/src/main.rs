@@ -323,6 +323,8 @@ fn surface(pick: Option<u32>, quick: bool) -> ExitCode {
     let _ = writeln!(o, "throughput   avg {:.0} MB/s, min {:.0} MB/s, max {:.0} MB/s, {:.1} s", rep.avg_mb_s, rep.min_mb_s, rep.max_mb_s, rep.elapsed.as_secs_f64());
     if let Some(e) = &rep.lost {
         let _ = writeln!(o, "result       the drive stopped responding ({e}); the scan is not complete");
+    } else if rep.bad_offsets.is_empty() && rep.blocks_read < rep.blocks_total {
+        let _ = writeln!(o, "result       no unreadable blocks in the sample");
     } else if rep.bad_offsets.is_empty() {
         let _ = writeln!(o, "result       no unreadable blocks");
     }
