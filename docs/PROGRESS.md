@@ -3,7 +3,7 @@
 The running record of what Disk Vanguard can do, what has been verified and how, and what is still open. Agents
 update this file at the end of every work session. Newest entries go first in the log.
 
-Updated 2026-12-22, version 0.6.0.
+Updated 2026-12-24, version 0.6.0.
 
 ## Goal
 
@@ -64,7 +64,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Self-tests (ATA, NVMe, SCSI) | ◐ | Encoders tested; started on real hardware only with consent |
 | Surface repair, refresh, overwrite | ◐ | Revised writer tested on VHDX and Linux virtio with injected EIO. Windows EFI, mounted Linux and shared NVMe checks passed. Refresh writes the data again when a write fails, and never gives up in the middle of a block (simulated drives). Real-device hotplug remains open |
 | History, lifetime estimate, alerts, service | ◐ | Locking, disappearance alerts, credential and removal checks passed. Undelivered webhook alerts are sent again. Sleeping hard disks are left asleep by default; that is not tried on a real hard disk yet. Reboot still needs validation |
-| Reports with redaction | ✅ | |
+| Reports with redaction | ✅ | HTML, JSON and Markdown exports checked on Windows, including paths with spaces |
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
 | Pre-OS bootable Linux image | ◐ | `preos/linux/build.sh` remasters the Alpine standard ISO. The kernel and initramfs, and the ISO itself under BIOS and under UEFI, boot in QEMU and list the NVMe and SATA disks with their health. Not yet run on physical hardware |
@@ -121,6 +121,11 @@ The Overview page:
   only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-12-24, CLI diagnostics.** On Windows with two VirtIO disks, a mistyped index printed both disks and
+  a missing report filename could create a file called `--redact`. Invalid selectors and report options now exit
+  with 2 before detection. A missing disk exits with 1. Verified exports, the quick scan, raw reads, mixed and
+  read-only temporary benchmarks, tray self-test and `bash ci/check.sh`. VirtIO did not expose self-test status.
 
 - **2026-12-22, version 0.6.0.** Released the changes of 2026-12-22 (#1 to #33), with
   [release notes](releases/v0.6.0.md). The release workflow was run on the release branch without publishing before
