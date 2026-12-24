@@ -29,8 +29,13 @@ fn main() -> ExitCode {
     }
     match cmd {
         "list" | "ls" => print(&list(&detect_all())),
-        "info" => print(&each(pick, info)),
-        "smart" => print(&each(pick, smart)),
+        "info" | "smart" => {
+            if args.len() > 2 || (args.len() == 2 && pick.is_none()) {
+                eprintln!("usage: dvg {cmd} [N]");
+                return ExitCode::from(2);
+            }
+            return each(pick, if cmd == "info" { info } else { smart });
+        }
         "json" => print(&json(&detect_all())),
         "surface" | "scan" => return surface(pick, args.iter().any(|a| a == "--quick")),
         "bench" => return bench(pick),
@@ -67,17 +72,17 @@ fn print(s: &str) {
     print!("{s}");
 }
 
-fn each(pick: Option<u32>, f: fn(&Detected) -> String) -> String {
-    let all = detect_all();
-    let mut out = String::new();
-    for d in all.iter().filter(|d| pick.is_none_or(|n| n == d.index)) {
-        out.push_str(&f(d));
-        out.push('\n');
+fn each(pick: Option<u32>, render: fn(&Detected) -> String) -> ExitCode {
+    let mut found = false;
+    for d in detect_all().iter().filter(|d| pick.is_none_or(|n| n == d.index)) {
+        println!("{}", render(d));
+        found = true;
     }
-    if out.is_empty() {
-        out.push_str("no matching drive\n");
+    if !found {
+        eprintln!("no matching drive");
+        return ExitCode::FAILURE;
     }
-    out
+    ExitCode::SUCCESS
 }
 
 fn gb(bytes: u64) -> String {
@@ -1064,9 +1069,37 @@ fn selftest(pick: Option<u32>, args: &[String]) -> ExitCode {
     }
 }
 
+/// Check the entire option list before probing disks or creating output files.
+fn validate_options(args: &[String], switches: &[&str], values: &[&str], repeatable: &[&str]) -> Result<(), String> {
+    let mut options = args.iter().skip(1).map(String::as_str);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = options.next() {
+        if !repeatable.contains(&flag) && !seen.insert(flag) {
+            return Err(format!("duplicate option {flag}"));
+        }
+        if switches.contains(&flag) {
+            continue;
+        }
+        if !values.contains(&flag) {
+            return Err(format!("unknown option for {}", args[0]));
+        }
+        if options.next().is_none_or(|v| v.starts_with("--") || v.trim().is_empty()) {
+            return Err(format!("{flag} needs a value"));
+        }
+    }
+    Ok(())
+}
+
 /// Writes a report of every drive (default: HTML to dvg-report-<time>.html).
 fn report(args: &[String]) -> ExitCode {
-    let fmt = arg_value(args, "--format").and_then(dv_report::Format::parse).unwrap_or(dv_report::Format::Html);
+    if let Err(e) = validate_options(args, &["--redact"], &["--format", "--out"], &[]) {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
+    let Some(fmt) = dv_report::Format::parse(arg_value(args, "--format").unwrap_or("html")) else {
+        eprintln!("--format takes html, json or md");
+        return ExitCode::from(2);
+    };
     let opts = dv_report::Options { redact_serials: args.iter().any(|a| a == "--redact"), generated_at: now_s() };
     let text = dv_report::render(&detect_all(), fmt, &opts);
     let out = arg_value(args, "--out").map(String::from).unwrap_or_else(|| format!("dvg-report-{}.{}", opts.generated_at, fmt.extension()));
