@@ -508,6 +508,16 @@ fn now_s() -> u64 {
 
 /// Polls every drive, appends one sample per drive to its ring file and prints/executes alerts on changes.
 fn watch(args: &[String]) -> ExitCode {
+    let switches = ["--once", "--sudo", "--service-webhook"];
+    let values = ["--interval", "--sleeping-disks", "--exec", "--webhook", "--remote"];
+    if let Err(e) = validate_options(args, &switches, &values, &["--remote"]) {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
+    if args.iter().any(|a| a == "--service-webhook") && args.iter().any(|a| a == "--webhook") {
+        eprintln!("choose only one webhook source");
+        return ExitCode::from(2);
+    }
     let interval = match number::<u64>(args, "--interval") {
         Ok(n) => n.unwrap_or(600).max(10),
         Err(e) => {
@@ -564,13 +574,18 @@ fn watch(args: &[String]) -> ExitCode {
         let started = now_s();
         let leave = sleeping.unwrap_or_else(SleepingDisks::load) == SleepingDisks::Leave;
         let mut all = dv_detect::detect(&|slot| leave && !baseline.is_ssd(slot));
+        let mut remote_failed = false;
         for (i, h) in hosts.iter().enumerate() {
             match remote_drives(h, sudo, i as u32) {
                 Ok(v) => all.extend(v),
-                Err(e) => eprintln!("remote {h}: {e}"),
+                Err(e) => {
+                    eprintln!("remote {h}: {e}");
+                    remote_failed = true;
+                }
             }
         }
         let (mut drives, mut failed) = check_drives(all, &mut baseline, &saved, &mut |status, serial, time_s| monitor::deliver(exec, outbox.as_mut(), status, serial, time_s));
+        failed |= remote_failed;
         for (status, serial) in baseline.finish_poll() {
             eprintln!("ALERT: last seen as drive {} {}: {}", status.index, status.model, status.events.join("; "));
             monitor::deliver(exec, outbox.as_mut(), &status, &serial, now_s());
@@ -596,7 +611,7 @@ fn watch(args: &[String]) -> ExitCode {
 
 /// One check: a history sample, the changes since the last one and a line of output for every drive that was read. A disk
 /// that is asleep gets none of these and keeps its last-known values. Returns the status of every drive and whether
-/// something could not be saved.
+/// a remote disk could not be read or a result could not be saved.
 fn check_drives(
     all: Vec<Detected>,
     baseline: &mut monitor::Baseline,
@@ -614,9 +629,12 @@ fn check_drives(
             continue;
         }
         if d.via == "ssh" && !d.notes.is_empty() {
-            // An unreadable remote disk has no serial; recording it would create a bogus history file.
             eprintln!("{}: {}", d.path, d.notes.join("; "));
-            continue;
+            // Failed SSH reads have no SMART payload. ATA firmware advisories also add notes to valid samples.
+            if matches!(d.drive.smart, dv_core::SmartSource::None) {
+                failed = true;
+                continue;
+            }
         }
         let r = health_of(&d);
         let t = dv_report::evaluate_temp(&d);

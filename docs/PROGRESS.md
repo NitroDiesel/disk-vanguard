@@ -63,7 +63,7 @@ CrystalDiskMark and GSmartControl together, with a smaller footprint and a defau
 | Volume benchmark (presets, mix, best-of-N, network shares) | ✅ | True queue depth: an I/O completion port on Windows, native AIO on Linux. On Windows, within about 0–13 % of DiskSpd run with CrystalDiskMark's arguments. Linux engine run on kernel 6.18 in QEMU |
 | Self-tests (ATA, NVMe, SCSI) | ◐ | Encoders tested; started on real hardware only with consent |
 | Surface repair, refresh, overwrite | ◐ | Revised writer tested on VHDX and Linux virtio with injected EIO. Windows EFI, mounted Linux and shared NVMe checks passed. Refresh writes the data again when a write fails, and never gives up in the middle of a block (simulated drives). Real-device hotplug remains open |
-| History, lifetime estimate, alerts, service | ◐ | Locking, disappearance alerts, credential and removal checks passed. Undelivered webhook alerts are sent again. Sleeping hard disks are left asleep by default; that is not tried on a real hard disk yet. Reboot still needs validation |
+| History, lifetime estimate, alerts, service | ◐ | Windows one-shot remote failure handling, locking, disappearance alerts, credential and removal checks passed. Undelivered webhook alerts are sent again. Sleeping hard disks are left asleep by default; that is not tried on a real hard disk yet. Reboot still needs validation |
 | Reports with redaction | ✅ | HTML, JSON and Markdown exports checked on Windows, including paths with spaces |
 | Desktop app, classic disk-utility layout, light and dark | ✅ | See the UI notes below |
 | Pre-OS UEFI app | ◐ | Verified under OVMF in QEMU; no physical firmware yet |
@@ -121,6 +121,10 @@ The Overview page:
   only reported under systemd, because other systems may trim from cron.
 
 ## Log
+
+- **2026-12-24, monitoring.** Verified that `watch --once` exits with 1 for an invalid remote host while
+  retaining local results, and 2 for missing remote, webhook or command values. Verified both sleeping disk
+  policies, history and the status snapshot with two Windows VirtIO disks. `bash ci/check.sh` passed.
 
 - **2026-12-24, CLI diagnostics.** On Windows with two VirtIO disks, a mistyped index printed both disks and
   a missing report filename could create a file called `--redact`. Invalid selectors and report options now exit
